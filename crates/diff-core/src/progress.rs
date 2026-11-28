@@ -34,6 +34,7 @@ struct Inner {
     entry_current: AtomicU64,
     last_render: Mutex<Instant>,
     spinner: AtomicUsize,
+    drawn_lines: AtomicUsize,
     ticker: Mutex<Option<Ticker>>,
 }
 
@@ -75,6 +76,7 @@ impl ProgressHandle {
                 entry_current: AtomicU64::new(0),
                 last_render: Mutex::new(Instant::now() - Duration::from_secs(1)),
                 spinner: AtomicUsize::new(0),
+                drawn_lines: AtomicUsize::new(0),
                 ticker: Mutex::new(None),
             }),
         }
@@ -287,9 +289,7 @@ impl ProgressHandle {
         self.inner.entry_active.store(false, Ordering::Relaxed);
         self.inner.entry_total.store(0, Ordering::Relaxed);
         self.inner.entry_current.store(0, Ordering::Relaxed);
-        let mut stderr = std::io::stderr().lock();
-        let _ = write!(stderr, "\r{}\r", " ".repeat(100));
-        let _ = stderr.flush();
+        clear_progress_lines(&self.inner);
     }
 
     /// Clear counters and the label before a new phase (for example downloads
@@ -364,109 +364,200 @@ fn render_inner(inner: &Inner, force: bool) {
     let label = inner
         .label
         .lock()
-        .map(|label| label.clone())
+        .map(|label| label.chars().take(40).collect::<String>())
         .unwrap_or_default();
     let root_label = inner
         .root_label
         .lock()
-        .map(|label| label.clone())
+        .map(|label| label.chars().take(18).collect::<String>())
         .unwrap_or_default();
     let spinner = ["|", "/", "-", "\\"][inner.spinner.fetch_add(1, Ordering::Relaxed) % 4];
-    let label: String = label.chars().take(40).collect();
     let entry_active = inner.entry_active.load(Ordering::Relaxed);
-    let line = if entry_active {
-        let entry_label = inner
-            .entry_label
-            .lock()
-            .map(|label| label.chars().take(22).collect::<String>())
-            .unwrap_or_default();
-        let entry_total = inner.entry_total.load(Ordering::Relaxed);
-        let entry_current = inner.entry_current.load(Ordering::Relaxed).min(entry_total);
-        let count_total = inner.total.load(Ordering::Relaxed);
-        let count_current = inner.current.load(Ordering::Relaxed).min(count_total);
-        let mut line = if entry_total > 0 {
-            const BAR_WIDTH: usize = 10;
-            let filled =
-                ((entry_current as u128 * BAR_WIDTH as u128) / entry_total as u128) as usize;
-            let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled));
-            let percent = ((entry_current as u128 * 100) / entry_total as u128) as usize;
-            format!(
-                "{spinner} {entry_label:<22} {bar} {}/{} {percent:>3}%",
-                format_bytes(entry_current),
-                format_bytes(entry_total)
-            )
-        } else {
-            format!("{spinner} {entry_label}")
-        };
-        if count_total > 0 {
-            const BAR_WIDTH: usize = 10;
-            let filled = (count_current * BAR_WIDTH)
-                .checked_div(count_total)
-                .unwrap_or(0);
-            let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled));
-            let percent = (count_current * 100).checked_div(count_total).unwrap_or(0);
-            line.push_str(&format!(
-                " | entries {bar} {count_current}/{count_total} {percent:>3}%"
-            ));
+    let root_active = inner.root_active.load(Ordering::Relaxed);
+    let count_total = inner.total.load(Ordering::Relaxed);
+    let count_current = inner.current.load(Ordering::Relaxed).min(count_total);
+    let entry_total = inner.entry_total.load(Ordering::Relaxed);
+    let entry_current = inner.entry_current.load(Ordering::Relaxed).min(entry_total);
+    let entry_label = inner
+        .entry_label
+        .lock()
+        .map(|label| label.chars().take(24).collect::<String>())
+        .unwrap_or_default();
+
+    let entries_bar = if count_total > 0 {
+        let (bar, percent) = progress_bar(count_current as u64, count_total as u64, 10);
+        format!("entries {bar} {count_current}/{count_total} {percent:>3}%")
+    } else {
+        String::new()
+    };
+    let root_bar = if root_active && inner.root_total.load(Ordering::Relaxed) > 0 {
+        let total = inner.root_total.load(Ordering::Relaxed);
+        let current = inner.root_current.load(Ordering::Relaxed).min(total);
+        let (bar, percent) = progress_bar(current, total, 10);
+        Some(format!("{root_label} {bar} {percent:>3}%"))
+    } else {
+        None
+    };
+
+    let overall = if count_total > 0 {
+        match root_bar {
+            Some(root) => format!("{spinner} {root} | {entries_bar}"),
+            None => format!("{spinner} {label:<40} {entries_bar}"),
         }
-        line
     } else if inner.file_mode.load(Ordering::Relaxed) {
         let total = inner.file_total.load(Ordering::Relaxed);
         let current = inner.file_current.load(Ordering::Relaxed).min(total);
         if total > 0 {
-            const BAR_WIDTH: usize = 20;
-            let filled = ((current as u128 * BAR_WIDTH as u128) / total as u128) as usize;
-            let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled));
-            let percent = ((current as u128 * 100) / total as u128) as usize;
+            let (bar, percent) = progress_bar(current, total, 20);
             format!(
-                "{spinner} {label:<40}  {bar}  {:.1}/{:.1} MB  {percent:>3}%",
-                current as f64 / (1024.0 * 1024.0),
-                total as f64 / (1024.0 * 1024.0)
+                "{spinner} {label:<40} {bar} {}/{} {percent:>3}%",
+                format_bytes(current),
+                format_bytes(total)
             )
         } else {
             format!("{spinner} {label}")
         }
+    } else if entry_active {
+        // No archive counter yet; show the active entry on the first line.
+        entry_line(
+            spinner,
+            entry_label.as_str(),
+            entry_current,
+            entry_total,
+            true,
+        )
     } else {
-        let current = inner.current.load(Ordering::Relaxed);
-        let total = inner.total.load(Ordering::Relaxed);
-        if total > 0 {
-            const BAR_WIDTH: usize = 10;
-            let current = current.min(total);
-            let filled = (current * BAR_WIDTH) / total;
-            let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled));
-            let percent = (current * 100) / total;
-            if inner.root_active.load(Ordering::Relaxed) {
-                let root_total = inner.root_total.load(Ordering::Relaxed);
-                let root_current = inner.root_current.load(Ordering::Relaxed).min(root_total);
-                let root_percent = if root_total == 0 {
-                    0
-                } else {
-                    ((root_current as u128 * 100) / root_total as u128) as usize
-                };
-                let root_filled = if root_total == 0 {
-                    0
-                } else {
-                    ((root_current as u128 * BAR_WIDTH as u128) / root_total as u128) as usize
-                };
-                let root_bar = format!(
-                    "[{}{}]",
-                    "#".repeat(root_filled),
-                    "-".repeat(BAR_WIDTH - root_filled)
-                );
-                let root_label: String = root_label.chars().take(18).collect();
-                let entry_label: String = label.chars().take(24).collect();
-                format!(
-                    "{spinner} {root_label:<18} {root_bar} {root_percent:>3}% | {entry_label:<24} {bar} {current}/{total} {percent:>3}%"
-                )
-            } else {
-                format!("{spinner} {label:<40}  {bar}  {current}/{total}  {percent:>3}%")
-            }
-        } else {
-            format!("{spinner} {label}")
-        }
+        format!("{spinner} {label}")
     };
-    let line: String = line.chars().take(100).collect();
+
+    let entry = if entry_active {
+        Some(entry_line(
+            spinner,
+            entry_label.as_str(),
+            entry_current,
+            entry_total,
+            false,
+        ))
+    } else {
+        None
+    };
+
+    let terminal = std::io::stderr().is_terminal();
+    let two_lines = terminal && count_total > 0 && (entry.is_some() || root_active);
+    let lines = if two_lines {
+        vec![
+            overall,
+            entry.unwrap_or_else(|| {
+                if label.is_empty() {
+                    format!("{spinner} preparing next entry")
+                } else {
+                    format!("{spinner} {label}")
+                }
+            }),
+        ]
+    } else {
+        vec![overall]
+    };
+    draw_progress_lines(inner, &lines, terminal);
+}
+
+fn progress_bar(current: u64, total: u64, width: usize) -> (String, usize) {
+    if total == 0 {
+        return ("[]".to_string(), 0);
+    }
+    let filled = ((current as u128 * width as u128) / total as u128) as usize;
+    let percent = ((current as u128 * 100) / total as u128) as usize;
+    (
+        format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled)),
+        percent,
+    )
+}
+
+fn entry_line(
+    spinner: &str,
+    label: &str,
+    current: u64,
+    total: u64,
+    include_spinner: bool,
+) -> String {
+    let prefix = if include_spinner {
+        format!("{spinner} ")
+    } else {
+        String::new()
+    };
+    if total > 0 {
+        let (bar, percent) = progress_bar(current, total, 12);
+        let suffix = if current >= total { " (analyzing)" } else { "" };
+        format!(
+            "{prefix}{label:<24} {bar} {}/{} {percent:>3}%{suffix}",
+            format_bytes(current),
+            format_bytes(total)
+        )
+    } else {
+        format!("{prefix}{label}")
+    }
+}
+
+fn draw_progress_lines(inner: &Inner, lines: &[String], terminal: bool) {
+    let drawn = inner.drawn_lines.load(Ordering::Relaxed);
     let mut stderr = std::io::stderr().lock();
-    let _ = write!(stderr, "\r{line:<100}");
+    if !terminal {
+        let joined = lines.join(" | ");
+        let joined: String = joined.chars().take(100).collect();
+        let _ = write!(stderr, "\r{joined:<100}");
+        let _ = stderr.flush();
+        return;
+    }
+    if drawn > 0 {
+        let _ = write!(stderr, "\r");
+        for _ in 1..drawn {
+            let _ = write!(stderr, "\x1b[1A");
+        }
+    }
+    let count = drawn.max(lines.len());
+    for index in 0..count {
+        let _ = write!(stderr, "\x1b[2K");
+        if let Some(line) = lines.get(index) {
+            let line: String = line.chars().take(100).collect();
+            let _ = write!(stderr, "{line:<100}");
+        }
+        if index + 1 < count {
+            let _ = writeln!(stderr);
+        }
+    }
+    if drawn > lines.len() {
+        for _ in 0..(drawn - lines.len()) {
+            let _ = write!(stderr, "\x1b[1A");
+        }
+    }
+    inner.drawn_lines.store(lines.len(), Ordering::Relaxed);
+    let _ = stderr.flush();
+}
+
+fn clear_progress_lines(inner: &Inner) {
+    let drawn = inner.drawn_lines.swap(0, Ordering::Relaxed);
+    let terminal = std::io::stderr().is_terminal();
+    let mut stderr = std::io::stderr().lock();
+    if !terminal {
+        let _ = write!(stderr, "\r{}\r", " ".repeat(100));
+        let _ = stderr.flush();
+        return;
+    }
+    if drawn > 0 {
+        let _ = write!(stderr, "\r");
+        for _ in 1..drawn {
+            let _ = write!(stderr, "\x1b[1A");
+        }
+        for index in 0..drawn {
+            let _ = write!(stderr, "\x1b[2K");
+            if index + 1 < drawn {
+                let _ = writeln!(stderr);
+            }
+        }
+        for _ in 0..drawn.saturating_sub(1) {
+            let _ = write!(stderr, "\x1b[1A");
+        }
+        let _ = write!(stderr, "\r");
+    }
     let _ = stderr.flush();
 }

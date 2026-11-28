@@ -8,7 +8,7 @@
 
 ## Release Verification (v1.2.2 - Toyger)
 
-- Single top-level files larger than 2 MiB report byte-oriented progress while reading, with a background ticker that keeps the spinner moving during CPU-heavy parsing. Archives keep the root file bar and add a per-entry byte bar for the actively unpacked ZIP entry (nested archives replace the outer entry bar); directory comparisons keep their entry-count progress. Entries below 128 KiB skip the per-entry bar to avoid overhead on huge entry counts.
+- Single top-level files larger than 2 MiB report byte-oriented progress while reading, with a background ticker that keeps the spinner moving during CPU-heavy parsing. Archives use two progress lines: the root file bar plus entry counter on top, and the actively unpacked ZIP entry byte bar below (nested archives replace the lower entry bar); directory comparisons keep their entry-count progress. Entries below 128 KiB skip the per-entry bar to avoid overhead on huge entry counts.
 - Binary diffs collapse a common-prefix-only tail into one summary line such as `left has 1047552 extra byte(s) at 0x00000400 (all 0xff)` instead of emitting thousands of empty right-side hex rows.
 - `--no-decompile` keeps `--detail full` while skipping expensive built-in DEX/native decompilation, providing a fast APK comparison path.
 - `.cargo/config.toml` pins Cargo output to `target/` so release artifacts stay in `target/release/`.
@@ -24,7 +24,7 @@ scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 faile
 ```
 
 
-Release artifact: `target/release/diff-everything.exe`, 60,276,224 bytes (57.48 MiB), SHA-256 `402806E87B1FE5AF3A169A6783A050B7B72D3E31DF42C009CBEE7366E34C03B4`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from the 1.2.2 source tree.
+Release artifact: `target/release/diff-everything.exe`, 60,253,184 bytes (57.46 MiB), SHA-256 `4875960D03B1F12768630D2097540DE3B37B19EE865F472C81236ED4E0EA20BA`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from the 1.2.2 source tree.
 
 ## Release Verification (v1.2.1 - Toyger)
 
