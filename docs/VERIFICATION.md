@@ -6,9 +6,9 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
-## Development Verification (unreleased, after v1.3.0)
+## Release Verification (v1.3.1 - Toyger)
 
-This follow-up tightens resource accounting and semantic normalization discovered after the 1.3.0 release:
+DiffEverything 1.3.1 tightens resource accounting and semantic normalization:
 
 - Document-part reads in `Package::read` now read the ZIP entry's declared uncompressed size, atomically reserve that amount from the shared `ResourceBudget` (preferring one extra byte to detect a lying header, and falling back to the declared size when the entry exactly fits the remaining budget), read in bounded chunks without exceeding the reservation, and settle the unused reservation to the actual byte count. `Package::hash_entry` reserves the same way before hashing. A budget failure therefore happens before decompression or allocation, including when `--no-file-size-limit` relaxes the per-entry cap. A stream larger than its declared size is rejected instead of silently truncated whenever the probe byte is available.
 - Native disassembly normalization now replaces only direct control-flow targets, PC-relative references and absolute memory addresses. Integer immediates such as `mov eax, 0x12345678` and ordinary memory offsets such as `[rax + 0x1234]` are preserved, so immediate-only changes still change block and function hashes. The same normalizer is used for the textual disassembly diff.
@@ -35,6 +35,8 @@ cargo test -p diff-core --lib native_semantic        passed: 8 tests
 cargo test -p diff-core --lib dex_semantic           passed: 5 tests
 cargo test -p diff-core --test integration docx_parts_are_charged passed: 1 test
 ```
+
+Release artifact: `target/release/diff-everything.exe`, size/SHA-256 and compile time recorded after the release build.
 
 ## Release Verification (v1.3.0 - Toyger)
 
