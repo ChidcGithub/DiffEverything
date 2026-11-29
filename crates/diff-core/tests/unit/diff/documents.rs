@@ -59,6 +59,41 @@ fn shape(name: &str, text: &str) -> ParsedShape {
     }
 }
 
+fn table(path: &str, text: &str) -> ParsedTableRows {
+    ParsedTableRows {
+        path: path.to_string(),
+        rows: vec![vec!["header".to_string()], vec![text.to_string()]],
+    }
+}
+
+#[test]
+fn docx_tables_align_by_content_instead_of_index() {
+    let left = vec![table("body/tbl[1]", "old"), table("body/tbl[2]", "stable")];
+    let right = vec![
+        table("body/tbl[1]", "brand new"),
+        table("body/tbl[2]", "second new"),
+        table("body/tbl[3]", "stable"),
+    ];
+    let diffs = compare_docx_tables(&left, &right, 100);
+    assert_eq!(diffs.len(), 3, "{diffs:?}");
+    let mut kinds = Vec::new();
+    for diff in &diffs {
+        for row in &diff.table.rows {
+            kinds.push(row.kind);
+        }
+    }
+    assert!(kinds.contains(&RowChangeKind::Removed), "{kinds:?}");
+    assert!(kinds.contains(&RowChangeKind::Added), "{kinds:?}");
+    assert_eq!(
+        diffs
+            .iter()
+            .filter(|diff| diff.path == "body/tbl[3]")
+            .count(),
+        0,
+        "the unchanged stable table must not be reported"
+    );
+}
+
 #[test]
 fn oversized_docx_media_marks_the_document_incomplete() {
     let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>same</w:t></w:r></w:p></w:body></w:document>"#;

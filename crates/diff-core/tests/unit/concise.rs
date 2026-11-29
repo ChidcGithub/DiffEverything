@@ -236,7 +236,7 @@ fn concise_archive_drops_equal_entries() {
         DiffBody::Archive(diff) => {
             assert_eq!(diff.entries.len(), 1);
             assert_eq!(diff.entries[0].label, "text");
-            assert_eq!(diff.total_entries, 1);
+            assert_eq!(diff.total_entries, 2);
         }
         other => panic!("{other:?}"),
     }

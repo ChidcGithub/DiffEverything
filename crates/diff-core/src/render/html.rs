@@ -12,6 +12,23 @@ pub fn render_summary(report: &DiffReport) -> String {
     render_impl(report, true)
 }
 
+pub fn render_name_only(report: &DiffReport) -> String {
+    let entries = changed_entries(&report.root);
+    let mut out = String::from(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>DiffEverything changed paths</title></head><body>\n<ul class=\"changes\">\n",
+    );
+    for (marker, path) in entries {
+        let path = if path == "<root>" {
+            format!("{} -> {}", esc(&report.left.path), esc(&report.right.path))
+        } else {
+            esc(&path)
+        };
+        let _ = writeln!(out, "<li><code>{marker}</code> {path}</li>");
+    }
+    out.push_str("</ul>\n</body></html>\n");
+    out
+}
+
 fn render_impl(report: &DiffReport, summary_only: bool) -> String {
     let mut out = String::new();
     out.push_str(

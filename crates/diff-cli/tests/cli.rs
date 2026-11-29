@@ -248,6 +248,25 @@ fn full_detail_without_yes_skips_decompile_when_noninteractive() {
 }
 
 #[test]
+fn quiet_still_writes_an_explicit_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("report.json");
+    let output = run_str(&[
+        fixture("text/old.txt").to_str().unwrap(),
+        fixture("text/new.txt").to_str().unwrap(),
+        "--format",
+        "json",
+        "--quiet",
+        "--output",
+        report.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    let value: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(value["status"], "different");
+}
+
+#[test]
 fn binary_three_way_merge_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let output_path = dir.path().join("merged.bin");
@@ -450,9 +469,10 @@ fn pe_with_section_name(bytes: &[u8], name: &[u8; 8]) -> Vec<u8> {
     bytes
 }
 
-fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+fn zip_bytes_with_comment(entries: &[(&str, &[u8])], comment: &str) -> Vec<u8> {
     use std::io::Write as _;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer.set_comment(comment);
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name, data) in entries {
@@ -461,6 +481,48 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     }
     writer.finish().unwrap().into_inner()
 }
+
+fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    zip_bytes_with_comment(entries, "")
+}
+
+#[test]
+fn zip_comments_are_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.zip");
+    let right = dir.path().join("right.zip");
+    std::fs::write(
+        &left,
+        zip_bytes_with_comment(&[("a.txt", b"same\n")], "old comment"),
+    )
+    .unwrap();
+    std::fs::write(
+        &right,
+        zip_bytes_with_comment(&[("a.txt", b"same\n")], "new comment"),
+    )
+    .unwrap();
+    let output = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains(ZIP_COMMENT_MARKER),
+        "{}",
+        stdout(&output)
+    );
+
+    std::fs::write(
+        &right,
+        zip_bytes_with_comment(&[("a.txt", b"same\n")], "old comment"),
+    )
+    .unwrap();
+    let equal = run_str(&[left.to_str().unwrap(), right.to_str().unwrap(), "--quiet"]);
+    assert_eq!(equal.status.code(), Some(0), "{}", stderr(&equal));
+}
+
+const ZIP_COMMENT_MARKER: &str = ".__diff_everything_zip_comment__";
 
 #[test]
 fn max_depth_limits_nested_archives_and_validates_zero() {
@@ -1768,6 +1830,44 @@ fn unified_head_selects_changed_lines() {
 }
 
 #[test]
+fn name_only_uses_the_requested_format() {
+    let old = fixture("text/old.txt");
+    let new = fixture("text/new.txt");
+    let markdown = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "markdown",
+        "--name-only",
+    ]);
+    assert!(
+        stdout(&markdown).starts_with("- `~`"),
+        "{}",
+        stdout(&markdown)
+    );
+
+    let html = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "html",
+        "--name-only",
+    ]);
+    let text = stdout(&html);
+    assert!(text.starts_with("<!doctype html>"), "{text}");
+    assert!(text.contains("<ul class=\"changes\">"), "{text}");
+
+    let unified = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "unified",
+        "--name-only",
+    ]);
+    assert!(stdout(&unified).starts_with("# ~"), "{}", stdout(&unified));
+}
+
+#[test]
 fn name_only_json_is_valid_json() {
     let output = run_str(&[
         fixture("text/old.txt").to_str().unwrap(),
@@ -1903,6 +2003,29 @@ fn missing_key_column_is_warned_about() {
                 .is_some_and(|text| text.contains("key column")))),
         "{value}"
     );
+}
+
+#[test]
+fn empty_directory_presence_is_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    std::fs::create_dir_all(left.join("only-left")).unwrap();
+    std::fs::create_dir_all(right.join("only-right")).unwrap();
+    let output = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("only-left"), "{text}");
+    assert!(text.contains("only-right"), "{text}");
+
+    std::fs::create_dir_all(right.join("only-left")).unwrap();
+    std::fs::remove_dir_all(right.join("only-right")).unwrap();
+    let same = run_str(&[left.to_str().unwrap(), right.to_str().unwrap(), "--quiet"]);
+    assert_eq!(same.status.code(), Some(0), "{}", stderr(&same));
 }
 
 #[test]

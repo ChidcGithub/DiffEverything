@@ -197,7 +197,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 - `sync` walks both directory trees and builds Copy/Delete plans based on content equality.
 - Plans are printed only by default; `--sync-apply` executes them. `--backup-dir` backs up files before overwrite/delete.
 - Mirror modes delete extra files on the target and remove empty directories.
-- `--save-session` stores paths and the full `DiffOptions`; `--load-session` restores them and compares immediately.
+- `--save-session` stores paths (URL passwords are stripped), the full `DiffOptions`, and the comparison options; `--load-session` restores them and compares immediately. An explicit `--detail` on the load command overrides the saved detail level.
 
 ## Document and Workbook Formats
 

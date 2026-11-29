@@ -139,6 +139,11 @@ impl RemoteSpec {
                 fs::create_dir_all(destination)?;
                 download_smb_dir(&mut client, &mut tree, &remote_path, destination, 0).await?;
             } else {
+                if info.size > MAX_REMOTE_FILE_BYTES {
+                    anyhow::bail!(
+                        "SMB file {remote_path} exceeds the {MAX_REMOTE_FILE_BYTES} byte limit"
+                    );
+                }
                 let data = client
                     .read_file(&mut tree, &remote_path)
                     .await
@@ -258,6 +263,11 @@ async fn download_smb_dir(
             ))
             .await?;
         } else {
+            if entry.size > MAX_REMOTE_FILE_BYTES {
+                anyhow::bail!(
+                    "SMB file {child_remote} exceeds the {MAX_REMOTE_FILE_BYTES} byte limit"
+                );
+            }
             let data = client
                 .read_file(tree, &child_remote)
                 .await

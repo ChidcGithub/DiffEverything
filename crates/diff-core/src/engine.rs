@@ -165,12 +165,15 @@ struct EntryStamp {
 struct ZipStream<'a> {
     archive: Mutex<ZipArchive<std::io::Cursor<&'a [u8]>>>,
     entries: BTreeMap<String, ZipEntryMeta>,
+    comment: Vec<u8>,
     charged: Mutex<BTreeSet<String>>,
     stamps: Mutex<BTreeMap<String, EntryStamp>>,
     stopped: AtomicBool,
     max_file_bytes: u64,
     label: String,
 }
+
+const ZIP_COMMENT_ENTRY: &str = ".__diff_everything_zip_comment__";
 
 trait StreamEntries {
     fn names(&self) -> Vec<&str>;
@@ -236,6 +239,12 @@ impl ZipStream<'_> {
     ) -> Result<Option<Vec<u8>>> {
         if self.stopped.load(Ordering::Relaxed) {
             return Ok(None);
+        }
+        if name == ZIP_COMMENT_ENTRY && self.entries.contains_key(name) {
+            if let Some(progress) = progress {
+                progress.add_entry_bytes(self.comment.len() as u64);
+            }
+            return Ok(Some(self.comment.clone()));
         }
         let Some(meta) = self.entries.get(name).copied() else {
             return Ok(None);
@@ -2601,6 +2610,35 @@ impl DiffEngine {
             .cloned()
             .collect();
 
+        // Empty directories do not appear in either file map. Compare their
+        // presence (and emptiness) explicitly so removing an empty folder is
+        // not reported as EQUAL.
+        let mut dir_extras: BTreeMap<String, DirExtra> = BTreeMap::new();
+        for key in left_walk.dirs.iter().chain(right_walk.dirs.iter()) {
+            if left_files.contains_key(key)
+                || right_files.contains_key(key)
+                || unscanned.contains(key)
+            {
+                continue;
+            }
+            let in_left = left_walk.dirs.contains(key);
+            let in_right = right_walk.dirs.contains(key);
+            let left_empty = left_walk.empty_dirs.contains(key);
+            let right_empty = right_walk.empty_dirs.contains(key);
+            match (in_left, in_right) {
+                (true, true) if left_empty != right_empty => {
+                    dir_extras.insert(key.clone(), DirExtra::EmptyMismatch);
+                }
+                (true, false) if left_empty => {
+                    dir_extras.insert(key.clone(), DirExtra::LeftEmpty);
+                }
+                (false, true) if right_empty => {
+                    dir_extras.insert(key.clone(), DirExtra::RightEmpty);
+                }
+                _ => {}
+            }
+        }
+
         let left_only: Vec<String> = left_files
             .keys()
             .filter(|key| !right_files.contains_key(*key))
@@ -2617,6 +2655,7 @@ impl DiffEngine {
         let mut keys = merged_keys(left_files, right_files);
         keys.retain(|key| !renamed_right.contains(key));
         keys.extend(unscanned.iter().cloned());
+        keys.extend(dir_extras.keys().cloned());
         keys.sort();
         keys.dedup();
         let comparison = self.compare_entry_sets(
@@ -2626,6 +2665,44 @@ impl DiffEngine {
             "directory",
             ctx,
             |key, local| {
+                if let Some(extra) = dir_extras.get(key) {
+                    return match extra {
+                        DirExtra::LeftEmpty => {
+                            local.summary.files_removed += 1;
+                            Ok(DiffNode::new(
+                                key,
+                                DiffStatus::Different,
+                                DiffBody::OneSided(OneSidedInfo {
+                                    side: PresenceSide::LeftOnly,
+                                    kind: FileKind::Directory,
+                                    size: 0,
+                                }),
+                            ))
+                        }
+                        DirExtra::RightEmpty => {
+                            local.summary.files_added += 1;
+                            Ok(DiffNode::new(
+                                key,
+                                DiffStatus::Different,
+                                DiffBody::OneSided(OneSidedInfo {
+                                    side: PresenceSide::RightOnly,
+                                    kind: FileKind::Directory,
+                                    size: 0,
+                                }),
+                            ))
+                        }
+                        DirExtra::EmptyMismatch => {
+                            local.summary.files_changed += 1;
+                            Ok(DiffNode::new(
+                                key,
+                                DiffStatus::Different,
+                                DiffBody::Unsupported(UnsupportedInfo {
+                                    note: "directory is empty on only one side".to_string(),
+                                }),
+                            ))
+                        }
+                    };
+                }
                 if unscanned.contains(key) {
                     let in_left = left_walk.unscanned.iter().any(|candidate| candidate == key);
                     let in_right = right_walk
@@ -2815,9 +2892,24 @@ impl DiffEngine {
                 display_label(label)
             ));
         }
+        // ZIP comments are metadata too: two archives whose entries match but
+        // whose comments differ are not identical.
+        let comment = archive.comment().to_vec();
+        if !comment.is_empty() && !entries.contains_key(ZIP_COMMENT_ENTRY) {
+            entries.insert(
+                ZIP_COMMENT_ENTRY.to_string(),
+                ZipEntryMeta {
+                    index: 0,
+                    size: comment.len() as u64,
+                    compressed_size: comment.len() as u64,
+                    is_lzma: false,
+                },
+            );
+        }
         Ok(ZipStream {
             archive: Mutex::new(archive),
             entries,
+            comment,
             charged: Mutex::new(BTreeSet::new()),
             stamps: Mutex::new(BTreeMap::new()),
             stopped: AtomicBool::new(false),
@@ -4617,12 +4709,16 @@ impl DiffEngine {
                 Ok(entry) => {
                     let is_dir = entry.file_type().is_dir();
                     if is_dir {
+                        if entry.depth() == 0 {
+                            continue;
+                        }
+                        let Some(key) = self.relative_key(entry.path(), root, ctx) else {
+                            continue;
+                        };
+                        walked.dirs.insert(key.clone());
                         // walkdir does not descend into a directory that sits
                         // at the depth limit, so its contents are never seen.
-                        if entry.depth() > 0
-                            && entry.depth() >= self.options.max_depth
-                            && let Some(key) = self.relative_key(entry.path(), root, ctx)
-                        {
+                        if entry.depth() >= self.options.max_depth {
                             walked.unscanned.push(key);
                         }
                         continue;
@@ -4652,6 +4748,32 @@ impl DiffEngine {
                 }
             }
         }
+
+        // A directory is empty when no file or subdirectory has it as an
+        // ancestor. Unscanned deep directories are unknown, not empty.
+        let mut non_empty: BTreeSet<String> = BTreeSet::new();
+        for key in walked.files.keys().chain(walked.dirs.iter()) {
+            let mut parts = key.split('/').peekable();
+            let mut prefix = String::new();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    break;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                non_empty.insert(prefix.clone());
+            }
+        }
+        let empty_dirs = walked
+            .dirs
+            .iter()
+            .filter(|dir| !non_empty.contains(*dir))
+            .filter(|dir| !walked.unscanned.iter().any(|key| key == *dir))
+            .cloned()
+            .collect();
+        walked.empty_dirs = empty_dirs;
 
         Ok(walked)
     }
@@ -5230,11 +5352,23 @@ fn parser_for(kind: FileKind) -> Option<&'static dyn FormatParser> {
 #[derive(Default)]
 struct WalkedFiles {
     files: BTreeMap<String, PathBuf>,
+    /// All non-root directories (after exclusions).
+    dirs: BTreeSet<String>,
+    /// Directories with no entries beneath them. Their presence is still a
+    /// difference when one side has the directory and the other does not.
+    empty_dirs: BTreeSet<String>,
     /// Directories at the depth limit whose contents were not scanned.
     unscanned: Vec<String>,
     /// True when the walk stopped at the directory entry limit before the
     /// tree was fully enumerated.
     scan_truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DirExtra {
+    LeftEmpty,
+    RightEmpty,
+    EmptyMismatch,
 }
 
 #[derive(Default)]

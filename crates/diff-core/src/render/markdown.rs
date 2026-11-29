@@ -13,6 +13,27 @@ pub fn render_summary(report: &DiffReport) -> String {
     render_impl(report, true)
 }
 
+pub fn render_name_only(report: &DiffReport) -> String {
+    let entries = changed_entries(&report.root);
+    if entries.is_empty() {
+        return "no differences\n".to_string();
+    }
+    let mut out = String::new();
+    for (marker, path) in entries {
+        if path == "<root>" {
+            let _ = writeln!(
+                out,
+                "- `{marker}` {} -> {}",
+                inline_code(&report.left.path),
+                inline_code(&report.right.path)
+            );
+        } else {
+            let _ = writeln!(out, "- `{marker}` {}", escape_inline(&path));
+        }
+    }
+    out
+}
+
 fn render_impl(report: &DiffReport, summary_only: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# DiffEverything report\n");
@@ -467,7 +488,7 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 let _ = writeln!(
                     out,
                     "- `{marker}` slide {position} **{}**{}",
-                    slide.title.as_deref().unwrap_or("(untitled)"),
+                    escape_inline(slide.title.as_deref().unwrap_or("(untitled)")),
                     if slide.change == ChangeKind::Moved {
                         " (moved)"
                     } else {
@@ -480,7 +501,7 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                         ChangeKind::Removed => "-",
                         ChangeKind::Changed | ChangeKind::Moved => "~",
                     };
-                    let _ = writeln!(out, "  - `{marker}` {}", shape.name);
+                    let _ = writeln!(out, "  - `{marker}` {}", escape_inline(&shape.name));
                 }
             }
         }
@@ -515,7 +536,9 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 let _ = writeln!(
                     out,
                     "- Column **{}** moved: {} -> {}",
-                    column.name, column.left_index, column.right_index
+                    escape_inline(&column.name),
+                    column.left_index,
+                    column.right_index
                 );
             }
             for row in &diff.rows {
@@ -566,30 +589,33 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 if diff.truncated { " (truncated)" } else { "" }
             );
             for name in &diff.sheets_added {
-                let _ = writeln!(out, "- `+` sheet **{name}** added");
+                let _ = writeln!(out, "- `+` sheet **{}** added", escape_inline(name));
             }
             for name in &diff.sheets_removed {
-                let _ = writeln!(out, "- `-` sheet **{name}** removed");
+                let _ = writeln!(out, "- `-` sheet **{}** removed", escape_inline(name));
             }
             for sheet in &diff.sheets_moved {
                 let _ = writeln!(
                     out,
                     "- `~` sheet **{}** moved: {} -> {}",
-                    sheet.name, sheet.left_index, sheet.right_index
+                    escape_inline(&sheet.name),
+                    sheet.left_index,
+                    sheet.right_index
                 );
             }
             for rename in &diff.sheets_renamed {
                 let _ = writeln!(
                     out,
                     "- `~` sheet **{}** renamed to **{}**",
-                    rename.from, rename.to
+                    escape_inline(&rename.from),
+                    escape_inline(&rename.to)
                 );
             }
             for name in &diff.defined_names {
                 let _ = writeln!(
                     out,
                     "- `~` defined name **{}**: `{}` -> `{}`",
-                    name.path,
+                    escape_inline(&name.path),
                     name.left.as_deref().unwrap_or("-"),
                     name.right.as_deref().unwrap_or("-")
                 );

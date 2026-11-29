@@ -614,6 +614,17 @@ impl From<SyncModeArg> for diff_core::sync::SyncMode {
     }
 }
 
+fn strip_url_password(text: &str) -> String {
+    let Ok(mut url) = url::Url::parse(text) else {
+        return text.to_string();
+    };
+    if url.password().is_none() {
+        return text.to_string();
+    }
+    let _ = url.set_password(None);
+    url.to_string()
+}
+
 fn redact_credentials(text: &str) -> String {
     let Ok(mut url) = url::Url::parse(text) else {
         return text.to_string();
@@ -1164,11 +1175,12 @@ fn run() -> Result<i32> {
     }
 
     if let Some(session_path) = &cli.save_session {
-        let session = diff_core::session::Session::new(
-            left_spec.clone(),
-            right_spec.clone(),
-            options.clone(),
-        );
+        // Do not persist URL passwords in a plain-text session file. The
+        // username remains so the user can supply --remote-password on load.
+        let left_session = PathBuf::from(strip_url_password(&left_spec.to_string_lossy()));
+        let right_session = PathBuf::from(strip_url_password(&right_spec.to_string_lossy()));
+        let session =
+            diff_core::session::Session::new(left_session, right_session, options.clone());
         diff_core::session::save_session(session_path, &session)
             .with_context(|| format!("failed to save session to {}", session_path.display()))?;
     }
@@ -1437,28 +1449,32 @@ fn run() -> Result<i32> {
         }
     }
 
-    if cli.quiet {
+    if cli.quiet && cli.output.is_none() {
         return Ok(exit_code(&report));
     }
 
     if cli.name_only {
-        let text = if cli.format == Format::Json {
-            let entries = diff_core::render::changed_entries(&report.root)
-                .into_iter()
-                .map(|(marker, path)| {
-                    serde_json::json!({"marker": marker.to_string(), "path": path})
-                })
-                .collect::<Vec<_>>();
-            serde_json::to_string_pretty(&serde_json::json!({
-                "tool": report.tool,
-                "version": report.version,
-                "left": report.left,
-                "right": report.right,
-                "status": report.status,
-                "changed_paths": entries,
-            }))?
-        } else {
-            changed_paths_text(&report)
+        let text = match cli.format {
+            Format::Json => {
+                let entries = diff_core::render::changed_entries(&report.root)
+                    .into_iter()
+                    .map(|(marker, path)| {
+                        serde_json::json!({"marker": marker.to_string(), "path": path})
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "tool": report.tool,
+                    "version": report.version,
+                    "left": report.left,
+                    "right": report.right,
+                    "status": report.status,
+                    "changed_paths": entries,
+                }))?
+            }
+            Format::Markdown => render::markdown::render_name_only(&report),
+            Format::Html => render::html::render_name_only(&report),
+            Format::Unified => render::unified::render_name_only(&report),
+            Format::Ansi | Format::Tui => changed_paths_text(&report),
         };
         emit(&text, &cli.output)?;
         return Ok(exit_code(&report));

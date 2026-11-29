@@ -124,20 +124,12 @@ fn filter_node(node: &mut DiffNode, filter: &ContentFilter, parent_keep_all: boo
         DiffBody::Image(diff) => filter_image(diff, filter, keep_all),
         DiffBody::Audio(diff) => filter_audio(diff, filter, keep_all),
         DiffBody::Binary(diff) => filter_binary(diff, filter, keep_all),
-        DiffBody::Directory(diff) => filter_entries(
-            &mut diff.entries,
-            &mut diff.total_entries,
-            &mut diff.truncated,
-            filter,
-            keep_all,
-        ),
-        DiffBody::Archive(diff) => filter_entries(
-            &mut diff.entries,
-            &mut diff.total_entries,
-            &mut diff.truncated,
-            filter,
-            keep_all,
-        ),
+        DiffBody::Directory(diff) => {
+            filter_entries(&mut diff.entries, &mut diff.truncated, filter, keep_all)
+        }
+        DiffBody::Archive(diff) => {
+            filter_entries(&mut diff.entries, &mut diff.truncated, filter, keep_all)
+        }
         DiffBody::OneSided(_) | DiffBody::Equal(_) | DiffBody::Unsupported(_) => {
             keep_all || !filter.has_patterns()
         }
@@ -146,7 +138,6 @@ fn filter_node(node: &mut DiffNode, filter: &ContentFilter, parent_keep_all: boo
 
 fn filter_entries(
     entries: &mut Vec<DiffNode>,
-    total_entries: &mut usize,
     truncated: &mut bool,
     filter: &ContentFilter,
     keep_all: bool,
@@ -162,7 +153,6 @@ fn filter_entries(
         *truncated = true;
     }
     let selected: Vec<DiffNode> = kept.drain(start..end).collect();
-    *total_entries = selected.len();
     *entries = selected;
     !entries.is_empty() || keep_all
 }

@@ -54,6 +54,27 @@ pub fn render(report: &DiffReport) -> String {
     out
 }
 
+pub fn render_name_only(report: &DiffReport) -> String {
+    let entries = changed_entries(&report.root);
+    if entries.is_empty() {
+        return "# no differences\n".to_string();
+    }
+    let mut out = String::new();
+    for (marker, path) in entries {
+        if path == "<root>" {
+            let _ = writeln!(
+                out,
+                "# {marker} {} -> {}",
+                sanitize_controls(&report.left.path),
+                sanitize_controls(&report.right.path)
+            );
+        } else {
+            let _ = writeln!(out, "# {marker} {}", sanitize_controls(&path));
+        }
+    }
+    out
+}
+
 pub fn render_summary(report: &DiffReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# DiffEverything summary");

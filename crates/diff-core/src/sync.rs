@@ -228,7 +228,7 @@ pub(crate) fn collect_files(
             .strip_prefix(root)
             .map_err(|error| DiffError::Invalid(format!("strip prefix: {error}")))?;
         let key = relative.to_string_lossy().replace('\\', "/");
-        if excludes.is_match(key.as_str()) {
+        if is_excluded(excludes, &key) {
             continue;
         }
         if files.len() >= max_entries {
@@ -239,6 +239,23 @@ pub(crate) fn collect_files(
         files.insert(key, entry.path().to_path_buf());
     }
     Ok(files)
+}
+
+fn is_excluded(excludes: &GlobSet, key: &str) -> bool {
+    if excludes.is_match(key) {
+        return true;
+    }
+    let mut prefix = String::new();
+    for part in key.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if excludes.is_match(&prefix) {
+            return true;
+        }
+    }
+    false
 }
 
 fn relative_path(key: &str) -> PathBuf {

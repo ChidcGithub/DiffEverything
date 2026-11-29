@@ -2,8 +2,8 @@ use crate::diff::package::Package;
 use crate::diff::{table, text};
 use crate::engine::ResourceBudget;
 use crate::model::{
-    BlockChange, ChangeKind, DocumentDiff, DocumentTableDiff, FieldChange, MediaChange,
-    PresentationDiff, ShapeChange, SlideChange,
+    BlockChange, CellChange, ChangeKind, DocumentDiff, DocumentTableDiff, FieldChange, MediaChange,
+    PresentationDiff, RowChangeKind, ShapeChange, SlideChange, TableDiff, TableRowChange,
 };
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -1909,24 +1909,169 @@ fn compare_blocks_positionally(left: &[ParsedBlock], right: &[ParsedBlock]) -> V
     changes
 }
 
+fn table_signature(table: &ParsedTableRows) -> String {
+    let mut hasher = Sha256::new();
+    for row in &table.rows {
+        for cell in row {
+            hasher.update(cell.as_bytes());
+            hasher.update([0x1f]);
+        }
+        hasher.update([0x1e]);
+    }
+    hex_digest(&hasher.finalize())
+}
+
+fn one_sided_table(
+    path: &str,
+    rows: &[Vec<String>],
+    left_side: bool,
+    max_rows: usize,
+) -> DocumentTableDiff {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let kinds = if left_side {
+        RowChangeKind::Removed
+    } else {
+        RowChangeKind::Added
+    };
+    let changes = rows
+        .iter()
+        .take(max_rows)
+        .enumerate()
+        .map(|(row_index, row)| TableRowChange {
+            key: format!("row {}", row_index + 1),
+            kind: kinds,
+            cells: (0..columns)
+                .map(|column| {
+                    let value = row.get(column).cloned().unwrap_or_default();
+                    CellChange {
+                        column: format!("column {}", column + 1),
+                        left: left_side.then(|| value.clone()),
+                        right: (!left_side).then_some(value),
+                        left_formula: None,
+                        right_formula: None,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    DocumentTableDiff {
+        path: path.to_string(),
+        table: TableDiff {
+            format: "docx-table".to_string(),
+            delimiter: ',',
+            left_rows: if left_side { rows.len() } else { 0 },
+            right_rows: if left_side { 0 } else { rows.len() },
+            columns_added: Vec::new(),
+            columns_removed: Vec::new(),
+            columns_moved: Vec::new(),
+            implicit_key: None,
+            rows: changes,
+            duplicate_keys: Vec::new(),
+            truncated: rows.len() > max_rows,
+            input_truncated: false,
+            key_missing: false,
+        },
+    }
+}
+
 fn compare_docx_tables(
     left: &[ParsedTableRows],
     right: &[ParsedTableRows],
     max_rows: usize,
 ) -> Vec<DocumentTableDiff> {
-    let mut tables = Vec::new();
-    for index in 0..left.len().min(right.len()) {
-        let left_rows = rows_to_csv(&left[index].rows);
-        let right_rows = rows_to_csv(&right[index].rows);
-        if let Ok(table) =
-            table::compare_tables(&left_rows, &right_rows, "docx-table", None, max_rows)
-        {
-            tables.push(DocumentTableDiff {
-                path: left[index].path.clone(),
-                table,
-            });
+    // Compare tables by content alignment rather than raw index. Inserting a
+    // table used to shift every later table and hide the real changes.
+    let left_sigs: Vec<String> = left.iter().map(table_signature).collect();
+    let right_sigs: Vec<String> = right.iter().map(table_signature).collect();
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    if left_sigs.len().saturating_mul(right_sigs.len()) <= 4_000_000 {
+        let mut table = vec![vec![0u32; right_sigs.len() + 1]; left_sigs.len() + 1];
+        for left_index in (0..left_sigs.len()).rev() {
+            for right_index in (0..right_sigs.len()).rev() {
+                table[left_index][right_index] = if left_sigs[left_index] == right_sigs[right_index]
+                {
+                    table[left_index + 1][right_index + 1] + 1
+                } else {
+                    table[left_index + 1][right_index].max(table[left_index][right_index + 1])
+                };
+            }
         }
+        let (mut left_index, mut right_index) = (0, 0);
+        while left_index < left_sigs.len() && right_index < right_sigs.len() {
+            if left_sigs[left_index] == right_sigs[right_index] {
+                matches.push((left_index, right_index));
+                left_index += 1;
+                right_index += 1;
+            } else if table[left_index + 1][right_index] >= table[left_index][right_index + 1] {
+                left_index += 1;
+            } else {
+                right_index += 1;
+            }
+        }
+    } else {
+        // Pathological table counts: compare positionally and report the rest
+        // as one-sided, avoiding a quadratic allocation.
+        let common = left.len().min(right.len());
+        matches.extend((0..common).map(|index| (index, index)));
     }
+
+    let mut tables = Vec::new();
+    let emit_gap = |tables: &mut Vec<DocumentTableDiff>,
+                    left_range: std::ops::Range<usize>,
+                    right_range: std::ops::Range<usize>| {
+        let left_len = left_range.end.saturating_sub(left_range.start);
+        let right_len = right_range.end.saturating_sub(right_range.start);
+        if left_len == right_len {
+            // A same-sized gap is most likely a modified table; keep cell-level
+            // detail by comparing positionally.
+            for (left_index, right_index) in left_range.zip(right_range) {
+                let left_rows = rows_to_csv(&left[left_index].rows);
+                let right_rows = rows_to_csv(&right[right_index].rows);
+                if let Ok(diff) =
+                    table::compare_tables(&left_rows, &right_rows, "docx-table", None, max_rows)
+                {
+                    tables.push(DocumentTableDiff {
+                        path: left[left_index].path.clone(),
+                        table: diff,
+                    });
+                }
+            }
+        } else {
+            for index in left_range {
+                tables.push(one_sided_table(
+                    &left[index].path,
+                    &left[index].rows,
+                    true,
+                    max_rows,
+                ));
+            }
+            for index in right_range {
+                tables.push(one_sided_table(
+                    &right[index].path,
+                    &right[index].rows,
+                    false,
+                    max_rows,
+                ));
+            }
+        }
+    };
+
+    let mut left_cursor = 0usize;
+    let mut right_cursor = 0usize;
+    for (left_match, right_match) in matches {
+        emit_gap(
+            &mut tables,
+            left_cursor..left_match,
+            right_cursor..right_match,
+        );
+        left_cursor = left_match + 1;
+        right_cursor = right_match + 1;
+    }
+    emit_gap(
+        &mut tables,
+        left_cursor..left.len(),
+        right_cursor..right.len(),
+    );
     tables
 }
 

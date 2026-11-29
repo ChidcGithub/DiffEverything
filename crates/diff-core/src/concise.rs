@@ -92,18 +92,8 @@ fn apply_node(node: &mut DiffNode, limit: usize) {
             }
         }
         DiffBody::Binary(diff) => cap(&mut diff.rows, limit, &mut diff.truncated),
-        DiffBody::Directory(diff) => concise_entries(
-            &mut diff.entries,
-            &mut diff.total_entries,
-            &mut diff.truncated,
-            limit,
-        ),
-        DiffBody::Archive(diff) => concise_entries(
-            &mut diff.entries,
-            &mut diff.total_entries,
-            &mut diff.truncated,
-            limit,
-        ),
+        DiffBody::Directory(diff) => concise_entries(&mut diff.entries, &mut diff.truncated, limit),
+        DiffBody::Archive(diff) => concise_entries(&mut diff.entries, &mut diff.truncated, limit),
         DiffBody::OneSided(_) | DiffBody::Equal(_) | DiffBody::Unsupported(_) => {}
     }
 }
@@ -182,12 +172,7 @@ fn rebuild_hunk(hunk: &mut TextHunk) {
     hunk.new_len = new_lines.len();
 }
 
-fn concise_entries(
-    entries: &mut Vec<DiffNode>,
-    total_entries: &mut usize,
-    truncated: &mut bool,
-    limit: usize,
-) {
+fn concise_entries(entries: &mut Vec<DiffNode>, truncated: &mut bool, limit: usize) {
     let mut kept = Vec::new();
     for mut entry in std::mem::take(entries) {
         apply_node(&mut entry, limit);
@@ -200,7 +185,6 @@ fn concise_entries(
         kept.truncate(limit);
         *truncated = true;
     }
-    *total_entries = kept.len();
     *entries = kept;
 }
 
