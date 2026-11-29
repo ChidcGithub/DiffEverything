@@ -1,5 +1,6 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
+use std::io::Read as _;
 use std::path::PathBuf;
 
 fn fixture(relative: &str) -> PathBuf {
@@ -18,12 +19,155 @@ fn decompiles_dex_to_java() {
 }
 
 #[test]
-fn collapses_unchanged_dex_classes() {
+fn labels_unmapped_obfuscated_classes() {
+    assert_eq!(class_label("Lc/k/a;", None), "Lc/k/a; [obfuscated]");
+    assert_eq!(
+        class_label("Lcom/example/MainActivity;", None),
+        "Lcom/example/MainActivity;"
+    );
+}
+
+#[test]
+fn identical_dex_has_no_changes() {
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let diff = compare_dex(&left, &left, 3, 200, None).unwrap();
+    assert_eq!(diff.added_lines, 0, "{:?}", diff.hunks);
+    assert_eq!(diff.removed_lines, 0, "{:?}", diff.hunks);
+    assert!(diff.hunks.is_empty(), "{:?}", diff.hunks);
+}
+
+#[test]
+fn detects_changed_string_constant_semantically() {
     let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
     let right = std::fs::read(fixture("dex/test2.dex")).unwrap();
+    let diff = compare_dex(&left, &right, 3, 200, None).unwrap();
+    assert!(
+        diff.added_lines > 0 || diff.removed_lines > 0,
+        "{:?}",
+        diff.hunks
+    );
+    let text = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("2015"), "{text}");
+    assert!(text.contains("2016"), "{text}");
+}
 
-    let diff = compare_dex(&left, &right, 3, 200).unwrap();
-    assert_eq!(diff.added_lines, 0);
-    assert_eq!(diff.removed_lines, 0);
-    assert!(diff.hunks.is_empty());
+fn apk_dex(path: &PathBuf) -> Vec<u8> {
+    let file = std::fs::File::open(path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut entry = archive.by_name("classes.dex").unwrap();
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn compares_apk_dex_without_noise_for_debug_names() {
+    let left = apk_dex(&fixture("apk/code-old.apk"));
+    let right = apk_dex(&fixture("apk/code-new.apk"));
+    let diff = compare_dex(&left, &right, 3, 200, None).unwrap();
+    let text = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("DEX class summary"), "{text}");
+    assert!(text.contains("class Lc/k/BuildConfig;"), "{text}");
+}
+
+#[test]
+fn compares_dex_with_semantic_method_view() {
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let right = std::fs::read(fixture("dex/test2.dex")).unwrap();
+    let diff = compare_dex(&left, &right, 400, 200, None).unwrap();
+    let text = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("method-level semantic comparison"), "{text}");
+    assert!(text.contains("ConstString"), "{text}");
+}
+
+fn rename_descriptor(bytes: &mut [u8], from: &str, to: &str) {
+    assert_eq!(from.len(), to.len(), "descriptor rename must keep length");
+    let from = from.as_bytes();
+    let to = to.as_bytes();
+    let mut position = 0;
+    while let Some(offset) = bytes[position..]
+        .windows(from.len())
+        .position(|window| window == from)
+    {
+        let start = position + offset;
+        bytes[start..start + to.len()].copy_from_slice(to);
+        position = start + to.len();
+    }
+}
+
+fn fix_dex_checksum(bytes: &mut [u8]) {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for byte in &bytes[12..] {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    bytes[8..12].copy_from_slice(&((b << 16) | a).to_le_bytes());
+}
+
+#[test]
+fn matches_renamed_class_structurally() {
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let mut right = left.clone();
+    rename_descriptor(
+        &mut right,
+        "Lcom/example/MainActivity;",
+        "Lcom/example/RenamedMainA;",
+    );
+    fix_dex_checksum(&mut right);
+    let diff = compare_dex(&left, &right, 400, 200, None).unwrap();
+    let text = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("common=7 changed=1 only-left=0 only-right=0"),
+        "{text}"
+    );
+    assert!(text.contains("structurally matched"), "{text}");
+}
+
+#[test]
+fn applies_proguard_mapping_to_class_headers() {
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let right = std::fs::read(fixture("dex/test2.dex")).unwrap();
+    // In mapping.txt the left side is the original name and the right side is
+    // the name found in the APK. These fixtures use original-looking names, so
+    // map that descriptor to a synthetic original to exercise the lookup.
+    let mapping = ProguardMapping::parse(
+        "x.y -> com.example.MainActivity:\n    void processData(android.os.Bundle) -> onCreate\n",
+    )
+    .unwrap();
+    let diff = compare_dex(&left, &right, 400, 200, Some(&mapping)).unwrap();
+    let text = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("Lx/y;"), "{text}");
+    assert!(text.contains("processData(Landroid/os/Bundle;)V"), "{text}");
+    assert!(text.contains("[mapped]"), "{text}");
 }

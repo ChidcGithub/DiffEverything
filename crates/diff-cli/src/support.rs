@@ -415,10 +415,17 @@ const FORMATS: &[FormatInfo] = &[
         features: &[
             "Recursive ZIP comparison plus binary AndroidManifest semantics",
             "Full mode DEX-to-Java decompilation and embedded .so disassembly",
+            "Method-level DEX opcode semantics with synthetic/lambda and class-rename matching",
+            "Semantic `resources.arsc` diff by package, type, config and resource ID",
+            "Native function boundaries, symbols, call graph and basic-block hashes",
+            "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
             "Large one-sided class sets summarized by descriptor",
             "Packed/APK-shell detection with legal confirmation",
         ],
-        notes: &["Full DEX/native detail uses the decompilation prompt; `-y` accepts."],
+        notes: &[
+            "Full DEX/native detail uses the decompilation prompt; `-y` accepts.",
+            "Unmapped obfuscated names are kept and marked `[obfuscated]`.",
+        ],
     },
     FormatInfo {
         name: "deb",
@@ -548,10 +555,13 @@ const FORMATS: &[FormatInfo] = &[
         aliases: &["dex", "dalvik"],
         summary: "Dalvik executable files.",
         features: &[
-            "Class/method bytecode semantic diff",
+            "Method-level opcode diff with normalized registers, branches and pool refs",
+            "Stable synthetic/lambda matching by invokedynamic structure and ordinal",
+            "Structural class-rename matching by members and method signatures",
+            "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
             "Optional Java source decompilation in full mode",
         ],
-        notes: &[],
+        notes: &["Unmapped obfuscated names are kept and marked `[obfuscated]`."],
     },
     FormatInfo {
         name: "git-index",

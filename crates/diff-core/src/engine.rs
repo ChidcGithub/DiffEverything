@@ -1,7 +1,7 @@
 use crate::detect::{detect_bytes, detect_file};
 use crate::diff::{
-    binary, documents, documents_extra, executable, font, image as image_diff, sqlite, structured,
-    table, text, tokens, tree_diff, workbook,
+    arsc, binary, documents, documents_extra, executable, font, image as image_diff, mapping,
+    sqlite, structured, table, text, tokens, tree_diff, workbook,
 };
 use crate::error::{DiffError, Result};
 use crate::model::*;
@@ -575,6 +575,9 @@ pub struct DiffOptions {
     #[serde(default)]
     pub compare_formulas: bool,
     pub excludes: Vec<String>,
+    /// Optional ProGuard/R8 mapping.txt used by APK/DEX comparisons.
+    #[serde(default)]
+    pub mapping: Option<PathBuf>,
     pub mode: DiffMode,
     pub ignore_comments: bool,
     pub ignore_whitespace: bool,
@@ -643,6 +646,7 @@ impl Default for DiffOptions {
             numeric_tolerance: 0.0,
             compare_formulas: false,
             excludes: Vec::new(),
+            mapping: None,
             mode: DiffMode::Text,
             ignore_comments: false,
             ignore_whitespace: false,
@@ -663,6 +667,7 @@ pub struct DiffEngine {
     options: DiffOptions,
     progress: Option<ProgressHandle>,
     gate: InflightGate,
+    mapping: OnceLock<std::result::Result<Option<Arc<mapping::ProguardMapping>>, String>>,
 }
 
 impl DiffEngine {
@@ -672,6 +677,24 @@ impl DiffEngine {
             gate,
             options,
             progress: None,
+            mapping: OnceLock::new(),
+        }
+    }
+
+    fn proguard_mapping(&self) -> Result<Option<Arc<mapping::ProguardMapping>>> {
+        let loaded = self
+            .mapping
+            .get_or_init(|| match self.options.mapping.as_ref() {
+                Some(path) => mapping::ProguardMapping::from_file(path)
+                    .map(Arc::new)
+                    .map(Some)
+                    .map_err(|error| error.to_string()),
+                None => Ok(None),
+            });
+        match loaded {
+            Ok(Some(mapping)) => Ok(Some(mapping.clone())),
+            Ok(None) => Ok(None),
+            Err(error) => Err(DiffError::Invalid(format!("mapping: {error}"))),
         }
     }
 
@@ -698,6 +721,7 @@ impl DiffEngine {
 
     pub fn compare(&self, left: &Path, right: &Path) -> Result<DiffReport> {
         let started = Instant::now();
+        let _mapping = self.proguard_mapping()?;
         let left_kind = detect_file(left);
         let right_kind = detect_file(right);
         let mut ctx = Ctx {
@@ -1108,6 +1132,9 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
         let kind = effective_kind(left_kind, right_kind);
+        if is_arsc_name(hint) {
+            return self.compare_arsc_bytes(label, left, right, ctx);
+        }
         if left == right {
             return Ok(equal_node(label, kind, "contents are byte-identical"));
         }
@@ -1735,11 +1762,22 @@ impl DiffEngine {
             ));
             return self.compare_binary_bytes(label, left, right, ctx);
         }
+        let mapping = match self.proguard_mapping() {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                ctx.warn(format!(
+                    "{}: could not load ProGuard/R8 mapping: {error}",
+                    display_label(label)
+                ));
+                None
+            }
+        };
         match crate::diff::dex::compare_dex(
             left,
             right,
             self.options.context,
             self.options.max_hunks,
+            mapping.as_deref(),
         ) {
             Ok(diff) => {
                 ctx.summary.lines_added += diff.added_lines;
@@ -2486,6 +2524,46 @@ impl DiffEngine {
                     display_label(label)
                 ));
                 self.compare_binary_bytes(label, left, right, ctx)
+            }
+        }
+    }
+
+    fn compare_arsc_bytes(
+        &self,
+        label: &str,
+        left: &[u8],
+        right: &[u8],
+        ctx: &mut Ctx,
+    ) -> Result<DiffNode> {
+        match (arsc::parse(left), arsc::parse(right)) {
+            (Ok(left), Ok(right)) => {
+                let diff = structured::compare_values(
+                    "arsc",
+                    &left,
+                    &right,
+                    self.options.max_json_changes,
+                );
+                let status = if diff.changes.is_empty() {
+                    DiffStatus::Equal
+                } else {
+                    DiffStatus::Different
+                };
+                let truncated = diff.truncated;
+                Ok(complete_unless(
+                    DiffNode::new(label, status, DiffBody::Structured(diff)),
+                    truncated,
+                ))
+            }
+            (left_result, right_result) => {
+                let reason = left_result
+                    .err()
+                    .or_else(|| right_result.err())
+                    .unwrap_or_default();
+                ctx.warn(format!(
+                    "{}: could not parse resources.arsc ({reason}); falling back to binary",
+                    display_label(label)
+                ));
+                Ok(self.compare_binary_bytes(label, left, right, ctx))
             }
         }
     }
@@ -4330,6 +4408,21 @@ impl DiffEngine {
         depth: usize,
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
+        if is_arsc_name(key) {
+            let mut node = self.compare_arsc_bytes(key, left_data, right_data, ctx)?;
+            if let Some(renamed) = renamed_from {
+                node.label = renamed.to_string();
+                node.renamed_from = Some(key.to_string());
+                node.status = DiffStatus::Different;
+            }
+            ctx.summary.files_compared += 1;
+            if node.status == DiffStatus::Equal {
+                ctx.summary.files_equal += 1;
+            } else {
+                ctx.summary.files_changed += 1;
+            }
+            return Ok(node);
+        }
         let left_kind = detect_bytes(key, left_data);
         let right_kind = detect_bytes(key, right_data);
         let mut node = self.compare_bytes_internal(
@@ -5936,6 +6029,12 @@ fn effective_kind(left: FileKind, right: FileKind) -> FileKind {
         return left;
     }
     FileKind::Binary
+}
+
+fn is_arsc_name(name: &str) -> bool {
+    name.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("resources.arsc"))
 }
 
 fn equal_node(label: &str, kind: FileKind, note: &str) -> DiffNode {

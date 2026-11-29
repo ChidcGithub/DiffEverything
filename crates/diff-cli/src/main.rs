@@ -155,6 +155,10 @@ struct Cli {
     #[arg(help_heading = "Comparison", long = "exclude", value_name = "GLOB")]
     exclude: Vec<String>,
 
+    /// ProGuard/R8 mapping.txt used to restore obfuscated APK/DEX names
+    #[arg(help_heading = "Comparison", long, value_name = "FILE")]
+    mapping: Option<PathBuf>,
+
     /// Compare the history of two Git repositories or repository URLs
     #[arg(help_heading = "Comparison", long)]
     git_history: bool,
@@ -706,6 +710,11 @@ fn run() -> Result<i32> {
     if cli.scan_timeout == 0 {
         anyhow::bail!("--scan-timeout must be at least 1 second");
     }
+    if let Some(path) = &cli.mapping
+        && !path.is_file()
+    {
+        anyhow::bail!("mapping file not found: {}", path.display());
+    }
     if cli.download_timeout == 0 {
         anyhow::bail!("--download-timeout must be at least 1 second");
     }
@@ -733,6 +742,7 @@ fn run() -> Result<i32> {
         numeric_tolerance: cli.numeric_tolerance,
         compare_formulas: cli.compare_formulas,
         excludes: cli.exclude.clone(),
+        mapping: cli.mapping.clone(),
         mode: match cli.mode {
             Mode::Text => DiffMode::Text,
             Mode::Token => DiffMode::Token,
@@ -836,6 +846,9 @@ fn run() -> Result<i32> {
         let session = diff_core::session::load_session(session_path)
             .with_context(|| format!("failed to load session {}", session_path.display()))?;
         options = session.options;
+        if let Some(mapping) = &cli.mapping {
+            options.mapping = Some(mapping.clone());
+        }
         // An explicit --detail on the command line overrides the session's
         // saved detail level (otherwise `--detail concise` cannot turn off
         // decompilation from a full-detail session).

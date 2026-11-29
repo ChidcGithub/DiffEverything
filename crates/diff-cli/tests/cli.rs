@@ -157,7 +157,7 @@ fn full_detail_decompiles_apk_dex_with_yes() {
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(text.contains("classes.dex dex-java"), "{text}");
-    assert!(text.contains("onCreate"), "{text}");
+    assert!(text.contains("class Lc/k/BuildConfig;"), "{text}");
 }
 
 #[test]
@@ -172,11 +172,34 @@ fn full_detail_decompiles_apk_dex_without_yes() {
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let text = stdout(&output);
     assert!(text.contains("classes.dex dex-java"), "{text}");
-    assert!(text.contains("onCreate"), "{text}");
+    assert!(text.contains("class Lc/k/BuildConfig;"), "{text}");
     assert!(
         !stderr(&output).contains("stdin is not a terminal"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn mapping_option_applies_to_apk_dex() {
+    let dir = tempfile::tempdir().unwrap();
+    let mapping = dir.path().join("mapping.txt");
+    std::fs::write(&mapping, "com.example.BuildConfig -> c.k.BuildConfig:\n").unwrap();
+    let output = run_str(&[
+        fixture("apk/code-old.apk").to_str().unwrap(),
+        fixture("apk/code-new.apk").to_str().unwrap(),
+        "--detail",
+        "full",
+        "-y",
+        "--mapping",
+        mapping.to_str().unwrap(),
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("// class Lc/k/BuildConfig; -> Lcom/example/BuildConfig;"),
+        "{text}"
     );
 }
 

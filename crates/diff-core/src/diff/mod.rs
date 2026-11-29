@@ -1,6 +1,8 @@
 pub mod android_xml;
+pub mod arsc;
 pub mod binary;
 pub mod dex;
+pub mod dex_semantic;
 pub mod documents;
 pub mod documents_extra;
 pub mod executable;
@@ -10,7 +12,9 @@ pub mod git_index;
 pub mod ico;
 pub mod image;
 pub mod java_class;
+pub mod mapping;
 pub mod media;
+pub mod native_semantic;
 pub mod notebook;
 pub mod openssh_key;
 pub mod package;

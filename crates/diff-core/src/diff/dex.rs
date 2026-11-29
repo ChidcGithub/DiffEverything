@@ -1,9 +1,12 @@
+use crate::diff::dex_semantic::DexSemanticModel;
+use crate::diff::mapping::ProguardMapping;
 use crate::diff::text;
 use crate::model::TextDiff;
 use droidsaw_dex::DexFile;
 use droidsaw_dex::classes::decompile_class;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Decompile every class in a DEX file to Java source using droidsaw-dex.
@@ -89,67 +92,111 @@ pub fn compare_dex(
     right_bytes: &[u8],
     context: usize,
     max_hunks: usize,
+    mapping: Option<&ProguardMapping>,
 ) -> Result<TextDiff, String> {
     let left_dex =
         DexFile::parse(left_bytes, None).map_err(|error| format!("DEX parse (left): {error:?}"))?;
     let right_dex = DexFile::parse(right_bytes, None)
         .map_err(|error| format!("DEX parse (right): {error:?}"))?;
-    let left_classes = class_indices(&left_dex);
-    let right_classes = class_indices(&right_dex);
+    let left_classes = class_indices(&left_dex, mapping);
+    let right_classes = class_indices(&right_dex, mapping);
+    let left_model = DexSemanticModel::build(left_bytes, mapping)?;
+    let right_model = DexSemanticModel::build(right_bytes, mapping)?;
 
-    let common: Vec<(String, usize, usize)> = left_classes
+    let mut pairs: Vec<DexClassPair> = left_classes
         .iter()
-        .filter_map(|(descriptor, left_index)| {
-            right_classes
-                .get(descriptor)
-                .map(|right_index| (descriptor.clone(), *left_index, *right_index))
+        .filter_map(|(key, left)| {
+            right_classes.get(key).map(|right| DexClassPair {
+                left_key: key.clone(),
+                right_key: key.clone(),
+                left_index: left.index,
+                right_index: right.index,
+                left_descriptor: left.descriptor.clone(),
+                right_descriptor: right.descriptor.clone(),
+            })
         })
         .collect();
+    let mut paired_left: BTreeSet<String> =
+        pairs.iter().map(|pair| pair.left_key.clone()).collect();
+    let mut paired_right: BTreeSet<String> =
+        pairs.iter().map(|pair| pair.right_key.clone()).collect();
+
+    // When a mapping is unavailable, a class rename changes the descriptor and
+    // used to become an add+remove pair. Match remaining classes by stable
+    // member/method structure instead.
+    for (left_key, right_key) in left_model.structural_matches(&right_model) {
+        if paired_left.contains(&left_key) || paired_right.contains(&right_key) {
+            continue;
+        }
+        let (Some(left), Some(right)) =
+            (left_classes.get(&left_key), right_classes.get(&right_key))
+        else {
+            continue;
+        };
+        pairs.push(DexClassPair {
+            left_key: left_key.clone(),
+            right_key: right_key.clone(),
+            left_index: left.index,
+            right_index: right.index,
+            left_descriptor: left.descriptor.clone(),
+            right_descriptor: right.descriptor.clone(),
+        });
+        paired_left.insert(left_key);
+        paired_right.insert(right_key);
+    }
+    pairs.sort_by(|left, right| left.left_key.cmp(&right.left_key));
+
     let only_left: Vec<String> = left_classes
         .keys()
-        .filter(|descriptor| !right_classes.contains_key(*descriptor))
+        .filter(|key| !paired_left.contains(*key))
         .cloned()
         .collect();
     let only_right: Vec<String> = right_classes
         .keys()
-        .filter(|descriptor| !left_classes.contains_key(*descriptor))
+        .filter(|key| !paired_right.contains(*key))
+        .cloned()
+        .collect();
+    let changed: Vec<DexClassPair> = pairs
+        .iter()
+        .filter(|pair| {
+            let left = left_model.classes.get(&pair.left_key);
+            let right = right_model.classes.get(&pair.right_key);
+            match (left, right) {
+                (Some(left), Some(right)) => !left.equivalent(right),
+                _ => true,
+            }
+        })
         .cloned()
         .collect();
 
     let left_full_source = only_left.len() <= FULL_SOURCE_CLASS_LIMIT;
     let right_full_source = only_right.len() <= FULL_SOURCE_CLASS_LIMIT;
 
-    let mut left_jobs: Vec<usize> = common.iter().map(|(_, left, _)| *left).collect();
-    let mut right_jobs: Vec<usize> = common.iter().map(|(_, _, right)| *right).collect();
+    let mut left_jobs: Vec<usize> = changed.iter().map(|pair| pair.left_index).collect();
+    let mut right_jobs: Vec<usize> = changed.iter().map(|pair| pair.right_index).collect();
     if left_full_source {
         left_jobs.extend(
             only_left
                 .iter()
-                .filter_map(|descriptor| left_classes.get(descriptor).copied()),
+                .filter_map(|key| left_classes.get(key).map(|class| class.index)),
         );
     }
     if right_full_source {
         right_jobs.extend(
             only_right
                 .iter()
-                .filter_map(|descriptor| right_classes.get(descriptor).copied()),
+                .filter_map(|key| right_classes.get(key).map(|class| class.index)),
         );
     }
 
     let left_sources = decompile_indices(&left_dex, left_bytes, &left_jobs);
     let right_sources = decompile_indices(&right_dex, right_bytes, &right_jobs);
-    let changed: Vec<(String, usize, usize)> = common
-        .iter()
-        .filter(|(descriptor, _, _)| left_sources.get(descriptor) != right_sources.get(descriptor))
-        .cloned()
-        .collect();
-
     let total = left_classes.len() + only_right.len();
     let mut summary = format!(
         "// DEX class summary: total={} common={} changed={} only-left={} only-right={}\n\
          // unchanged classes are omitted from this report\n",
         total,
-        common.len(),
+        pairs.len(),
         changed.len(),
         only_left.len(),
         only_right.len()
@@ -167,16 +214,24 @@ pub fn compare_dex(
         left_view.push_str(&header);
         right_view.push_str(&header);
         if left_full_source {
-            for descriptor in &only_left {
-                if let Some(source) = left_sources.get(descriptor) {
-                    push_class(&mut left_view, &format!("// class {descriptor}\n"), source);
+            for key in &only_left {
+                if let Some(class) = left_classes.get(key)
+                    && let Some(source) = left_sources.get(&class.descriptor)
+                {
+                    push_class(
+                        &mut left_view,
+                        &class_header(&class.descriptor, mapping),
+                        source,
+                    );
                 }
             }
         } else {
-            for descriptor in only_left.iter().take(MAX_LISTED_CLASSES) {
-                left_view.push_str("// ");
-                left_view.push_str(descriptor);
-                left_view.push('\n');
+            for key in only_left.iter().take(MAX_LISTED_CLASSES) {
+                if let Some(class) = left_classes.get(key) {
+                    left_view.push_str("// ");
+                    left_view.push_str(&class_label(&class.descriptor, mapping));
+                    left_view.push('\n');
+                }
             }
             if only_left.len() > MAX_LISTED_CLASSES {
                 let note = format!(
@@ -194,16 +249,24 @@ pub fn compare_dex(
         left_view.push_str(&header);
         right_view.push_str(&header);
         if right_full_source {
-            for descriptor in &only_right {
-                if let Some(source) = right_sources.get(descriptor) {
-                    push_class(&mut right_view, &format!("// class {descriptor}\n"), source);
+            for key in &only_right {
+                if let Some(class) = right_classes.get(key)
+                    && let Some(source) = right_sources.get(&class.descriptor)
+                {
+                    push_class(
+                        &mut right_view,
+                        &class_header(&class.descriptor, mapping),
+                        source,
+                    );
                 }
             }
         } else {
-            for descriptor in only_right.iter().take(MAX_LISTED_CLASSES) {
-                right_view.push_str("// ");
-                right_view.push_str(descriptor);
-                right_view.push('\n');
+            for key in only_right.iter().take(MAX_LISTED_CLASSES) {
+                if let Some(class) = right_classes.get(key) {
+                    right_view.push_str("// ");
+                    right_view.push_str(&class_label(&class.descriptor, mapping));
+                    right_view.push('\n');
+                }
             }
             if only_right.len() > MAX_LISTED_CLASSES {
                 let note = format!(
@@ -220,12 +283,20 @@ pub fn compare_dex(
         let header = format!("// changed classes: {}\n", changed.len());
         left_view.push_str(&header);
         right_view.push_str(&header);
-        for (descriptor, _, _) in changed.iter().take(MAX_CHANGED_CLASSES) {
-            if let Some(source) = left_sources.get(descriptor) {
-                push_class(&mut left_view, &format!("// class {descriptor}\n"), source);
+        for pair in changed.iter().take(MAX_CHANGED_CLASSES) {
+            if let Some(source) = left_sources.get(&pair.left_descriptor) {
+                push_class(
+                    &mut left_view,
+                    &class_header(&pair.left_descriptor, mapping),
+                    source,
+                );
             }
-            if let Some(source) = right_sources.get(descriptor) {
-                push_class(&mut right_view, &format!("// class {descriptor}\n"), source);
+            if let Some(source) = right_sources.get(&pair.right_descriptor) {
+                push_class(
+                    &mut right_view,
+                    &class_header(&pair.right_descriptor, mapping),
+                    source,
+                );
             }
         }
         if changed.len() > MAX_CHANGED_CLASSES {
@@ -235,6 +306,32 @@ pub fn compare_dex(
             );
             left_view.push_str(&note);
             right_view.push_str(&note);
+        }
+
+        // Method-level semantic snapshot. The Java source above is optimized
+        // for humans; this view normalizes register numbers, branch targets and
+        // constant-pool references, then compares opcode sequences.
+        let semantic_header = "// --- method-level semantic comparison (normalized registers/branches/pool refs) ---\n";
+        left_view.push_str(semantic_header);
+        right_view.push_str(semantic_header);
+        for pair in changed.iter().take(MAX_CHANGED_CLASSES) {
+            let (Some(left), Some(right)) = (
+                left_model.classes.get(&pair.left_key),
+                right_model.classes.get(&pair.right_key),
+            ) else {
+                continue;
+            };
+            let label = if pair.left_key == pair.right_key {
+                class_label(&pair.left_descriptor, mapping)
+            } else {
+                format!(
+                    "{} <-> {} (structurally matched)",
+                    class_label(&pair.left_descriptor, mapping),
+                    class_label(&pair.right_descriptor, mapping)
+                )
+            };
+            left_view.push_str(&left.snapshot(&label));
+            right_view.push_str(&right.snapshot(&label));
         }
     }
 
@@ -246,16 +343,78 @@ pub fn compare_dex(
     Ok(diff)
 }
 
-fn class_indices(dex: &DexFile) -> BTreeMap<String, usize> {
-    dex.class_defs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, class_def)| {
-            dex.get_type_descriptor(class_def.class_idx)
-                .ok()
-                .map(|descriptor| (descriptor.to_string(), index))
-        })
-        .collect()
+#[derive(Debug, Clone)]
+struct DexClassRef {
+    index: usize,
+    descriptor: String,
+}
+
+#[derive(Debug, Clone)]
+struct DexClassPair {
+    left_key: String,
+    right_key: String,
+    left_index: usize,
+    right_index: usize,
+    left_descriptor: String,
+    right_descriptor: String,
+}
+
+fn class_name(
+    descriptor: &str,
+    mapping: Option<&ProguardMapping>,
+) -> crate::diff::mapping::MappedName {
+    mapping
+        .map(|mapping| mapping.class_name(descriptor))
+        .unwrap_or_else(|| crate::diff::mapping::MappedName::unmapped(descriptor))
+}
+
+fn class_header(descriptor: &str, mapping: Option<&ProguardMapping>) -> String {
+    let name = class_name(descriptor, mapping);
+    if name.mapped {
+        format!("// class {descriptor} -> {}\n", name.name)
+    } else if name.obfuscated {
+        format!("// class {} [obfuscated]\n", name.name)
+    } else {
+        format!("// class {descriptor}\n")
+    }
+}
+
+fn class_label(descriptor: &str, mapping: Option<&ProguardMapping>) -> String {
+    let name = class_name(descriptor, mapping);
+    if name.mapped {
+        name.name
+    } else if name.obfuscated {
+        format!("{} [obfuscated]", name.name)
+    } else {
+        descriptor.to_string()
+    }
+}
+
+fn class_indices(
+    dex: &DexFile,
+    mapping: Option<&ProguardMapping>,
+) -> BTreeMap<String, DexClassRef> {
+    let mut classes = BTreeMap::new();
+    for (index, class_def) in dex.class_defs.iter().enumerate() {
+        let Ok(descriptor) = dex.get_type_descriptor(class_def.class_idx) else {
+            continue;
+        };
+        let mut key = mapping
+            .map(|mapping| mapping.class_name(descriptor).name)
+            .unwrap_or_else(|| descriptor.to_string());
+        if let std::collections::btree_map::Entry::Occupied(entry) = classes.entry(key.clone()) {
+            let _ = entry;
+            key = format!("{key}#{descriptor}");
+        }
+        classes.insert(
+            key,
+            DexClassRef {
+                index,
+                descriptor: descriptor.to_string(),
+            },
+        );
+    }
+    classes
 }
 
 fn decompile_indices(dex: &DexFile, bytes: &[u8], indices: &[usize]) -> BTreeMap<String, String> {

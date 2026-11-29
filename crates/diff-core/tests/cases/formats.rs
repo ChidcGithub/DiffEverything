@@ -760,7 +760,7 @@ fn compares_apk_dex_decompiled_code() {
                         text.hunks
                             .iter()
                             .flat_map(|hunk| &hunk.lines)
-                            .any(|line| line.text.contains("onCreate")),
+                            .any(|line| line.text.contains("class Lc/k/BuildConfig;")),
                         "{:?}",
                         text.hunks
                     );

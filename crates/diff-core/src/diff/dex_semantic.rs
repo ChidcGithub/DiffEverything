@@ -1,0 +1,922 @@
+use crate::diff::mapping::{MappedName, ProguardMapping, looks_obfuscated_member};
+use droidsaw_dex::DexFile;
+use droidsaw_dex::annotation::EncodedValue;
+use droidsaw_dex::decode::{PoolIndex, parse_class_data, parse_code_item};
+use droidsaw_dex::ids::{FieldIdx, MethodIdx, ProtoIdx, TypeIdx};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+const SYNTHETIC_FLAG: u32 = 0x1000;
+
+#[derive(Debug, Clone)]
+pub struct MethodBody {
+    pub lines: Vec<String>,
+    pub calls: BTreeSet<String>,
+    pub blocks: Vec<String>,
+    pub hash: String,
+    pub lambdas: Vec<LambdaSite>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LambdaSite {
+    pub implementation: String,
+    pub bootstrap: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodSemantics {
+    pub key: String,
+    pub display: String,
+    pub mapped: bool,
+    pub obfuscated: bool,
+    pub synthetic: bool,
+    pub access_flags: u32,
+    pub signature: String,
+    pub raw_reference: String,
+    pub body: Option<MethodBody>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldSemantics {
+    pub key: String,
+    pub display: String,
+    pub mapped: bool,
+    pub obfuscated: bool,
+    pub field_type: String,
+    pub access_flags: u32,
+    /// Initial value of a static field, with constants resolved through the
+    /// DEX pools so pool reordering does not look like a value change.
+    pub static_value: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassSemantics {
+    pub descriptor: String,
+    pub key: String,
+    pub display: String,
+    pub mapped: bool,
+    pub obfuscated: bool,
+    pub access_flags: u32,
+    pub superclass: Option<String>,
+    pub interfaces: Vec<String>,
+    pub structure_key: String,
+    pub fields: BTreeMap<String, FieldSemantics>,
+    pub methods: BTreeMap<String, MethodSemantics>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DexSemanticModel {
+    pub classes: BTreeMap<String, ClassSemantics>,
+}
+
+impl DexSemanticModel {
+    pub fn build(bytes: &[u8], mapping: Option<&ProguardMapping>) -> Result<Self, String> {
+        let dex = DexFile::parse(bytes, None).map_err(|error| format!("DEX parse: {error:?}"))?;
+        let mut classes = BTreeMap::new();
+        for class_def in &dex.class_defs {
+            let descriptor = dex
+                .get_type_descriptor(class_def.class_idx)
+                .unwrap_or("L?;")
+                .to_string();
+            let class_name = mapping
+                .map(|mapping| mapping.class_name(&descriptor))
+                .unwrap_or_else(|| MappedName {
+                    name: descriptor.clone(),
+                    mapped: false,
+                    obfuscated: looks_obfuscated_descriptor(&descriptor),
+                });
+            let key = class_name.name.clone();
+            let superclass = class_def
+                .superclass_idx
+                .and_then(|index| dex.get_type_descriptor(index).ok())
+                .map(|descriptor| map_descriptor(mapping, descriptor));
+            let interfaces = dex
+                .type_lists
+                .get(&class_def.interfaces_off)
+                .map(|types| {
+                    types
+                        .iter()
+                        .filter_map(|index| dex.get_type_descriptor(*index).ok())
+                        .map(|descriptor| map_descriptor(mapping, descriptor))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let class_data = if class_def.class_data_off == 0 {
+                None
+            } else {
+                parse_class_data(bytes, class_def.class_data_off).ok()
+            };
+            let mut fields = BTreeMap::new();
+            let mut methods = BTreeMap::new();
+            if let Some(class_data) = class_data {
+                let static_values = dex
+                    .encoded_arrays
+                    .get(&class_def.static_values_off)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for (position, encoded) in class_data.static_fields.iter().enumerate() {
+                    if let Some(field) =
+                        build_field(&dex, encoded, static_values.get(position), mapping)
+                    {
+                        fields.insert(field.key.clone(), field);
+                    }
+                }
+                for encoded in &class_data.instance_fields {
+                    if let Some(field) = build_field(&dex, encoded, None, mapping) {
+                        fields.insert(field.key.clone(), field);
+                    }
+                }
+                for encoded in class_data
+                    .direct_methods
+                    .iter()
+                    .chain(class_data.virtual_methods.iter())
+                {
+                    if let Some(method) = build_method(
+                        &dex,
+                        bytes,
+                        encoded.method_idx,
+                        encoded.access_flags,
+                        encoded.code_off,
+                        mapping,
+                    ) {
+                        methods.insert(method.key.clone(), method);
+                    }
+                }
+            }
+
+            // Pass 2: replace synthetic lambda names with stable enclosing
+            // method + bootstrap + ordinal keys. Without a mapping the class
+            // name may change across builds, so use a structural outer-class
+            // fingerprint instead of the obfuscated descriptor.
+            let base_structure = structure_key(
+                class_def.access_flags,
+                &superclass,
+                &interfaces,
+                &fields,
+                &methods,
+            );
+            let outer_id = if class_name.mapped {
+                class_name.name.clone()
+            } else {
+                format!("class:{}", &hex_digest(base_structure.as_bytes())[..16])
+            };
+            let mut lambda_keys: BTreeMap<String, String> = BTreeMap::new();
+            for method in methods.values() {
+                if let Some(body) = &method.body {
+                    for (ordinal, site) in body.lambdas.iter().enumerate() {
+                        lambda_keys
+                            .entry(site.implementation.clone())
+                            .or_insert_with(|| {
+                                lambda_key(&outer_id, &method.key, ordinal, &site.bootstrap)
+                            });
+                    }
+                }
+            }
+            for method in methods.values_mut() {
+                if method.synthetic
+                    && let Some(stable) = lambda_keys.get(&method.raw_reference)
+                {
+                    method.key = stable.clone();
+                }
+            }
+            // Rebuild after lambda re-keying so the map key matches the new
+            // stable key.
+            let methods: BTreeMap<String, MethodSemantics> = methods
+                .into_values()
+                .map(|method| (method.key.clone(), method))
+                .collect();
+
+            let structure_key = structure_key(
+                class_def.access_flags,
+                &superclass,
+                &interfaces,
+                &fields,
+                &methods,
+            );
+            classes.insert(
+                key.clone(),
+                ClassSemantics {
+                    descriptor,
+                    key,
+                    display: class_name.name,
+                    mapped: class_name.mapped,
+                    obfuscated: class_name.obfuscated,
+                    access_flags: class_def.access_flags,
+                    superclass,
+                    interfaces,
+                    structure_key,
+                    fields,
+                    methods,
+                },
+            );
+        }
+        Ok(Self { classes })
+    }
+
+    pub fn structural_matches(&self, other: &Self) -> Vec<(String, String)> {
+        let mut right_by_structure: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (key, class) in &other.classes {
+            right_by_structure
+                .entry(class.structure_key.as_str())
+                .or_default()
+                .push(key);
+        }
+        let mut pairs = Vec::new();
+        for (left_key, left) in &self.classes {
+            if other.classes.contains_key(left_key) {
+                continue;
+            }
+            let Some(candidates) = right_by_structure.get(left.structure_key.as_str()) else {
+                continue;
+            };
+            if candidates.len() == 1 {
+                pairs.push((left_key.clone(), candidates[0].to_string()));
+            }
+        }
+        pairs
+    }
+}
+
+impl ClassSemantics {
+    pub fn equivalent(&self, other: &Self) -> bool {
+        if self.access_flags != other.access_flags
+            || self.superclass != other.superclass
+            || self.interfaces != other.interfaces
+            || self.fields.len() != other.fields.len()
+            || self.methods.len() != other.methods.len()
+        {
+            return false;
+        }
+        for (key, field) in &self.fields {
+            let Some(other) = other.fields.get(key) else {
+                return false;
+            };
+            if field.field_type != other.field_type
+                || field.access_flags != other.access_flags
+                || field.static_value != other.static_value
+            {
+                return false;
+            }
+        }
+        for (key, method) in &self.methods {
+            let Some(other) = other.methods.get(key) else {
+                return false;
+            };
+            if method.access_flags != other.access_flags
+                || method.body.as_ref().map(|body| &body.hash)
+                    != other.body.as_ref().map(|body| &body.hash)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn snapshot(&self, header: &str) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "// semantic class {header}");
+        let _ = writeln!(
+            out,
+            "//   class {} [{}] flags=0x{:x}",
+            self.display,
+            if self.mapped {
+                "mapped"
+            } else if self.obfuscated {
+                "obfuscated"
+            } else {
+                "original"
+            },
+            self.access_flags
+        );
+        for field in self.fields.values() {
+            let _ = writeln!(
+                out,
+                "//   field {} [{}] flags=0x{:x}{}",
+                field.display,
+                state_label(field.mapped, field.obfuscated),
+                field.access_flags,
+                field
+                    .static_value
+                    .as_ref()
+                    .map(|value| format!(" = {value}"))
+                    .unwrap_or_default()
+            );
+        }
+        for method in self.methods.values() {
+            let _ = writeln!(
+                out,
+                "//   method {} [{}] flags=0x{:x}{}",
+                method.display,
+                state_label(method.mapped, method.obfuscated),
+                method.access_flags,
+                if method.synthetic { " synthetic" } else { "" }
+            );
+            if let Some(body) = &method.body {
+                for line in body.lines.iter().take(500) {
+                    let _ = writeln!(out, "    {line}");
+                }
+                if body.lines.len() > 500 {
+                    let _ = writeln!(
+                        out,
+                        "    // ... {} more instructions omitted",
+                        body.lines.len() - 500
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "    // blocks={} calls={} hash={}",
+                    body.blocks.len(),
+                    body.calls.iter().cloned().collect::<Vec<_>>().join(","),
+                    body.hash
+                );
+            }
+        }
+        out
+    }
+}
+
+fn build_field(
+    dex: &DexFile,
+    encoded: &droidsaw_dex::decode::EncodedField,
+    static_value: Option<&EncodedValue>,
+    mapping: Option<&ProguardMapping>,
+) -> Option<FieldSemantics> {
+    let field = dex.fields.get(encoded.field_idx.0 as usize)?;
+    let class_descriptor = dex.get_type_descriptor(field.class_idx).unwrap_or("L?;");
+    let raw_name = dex.get_string(field.name_idx).unwrap_or("?");
+    let raw_type = dex.get_type_descriptor(field.type_idx).unwrap_or("?");
+    let mapped = mapping
+        .map(|mapping| mapping.field_name(class_descriptor, raw_name, raw_type))
+        .unwrap_or_else(|| fallback_member(raw_name));
+    let field_type = map_descriptor(mapping, raw_type);
+    let key = format!("{}:{}", mapped.name, field_type);
+    Some(FieldSemantics {
+        key,
+        display: format!("{} {}", field_type, mapped.name),
+        mapped: mapped.mapped,
+        obfuscated: mapped.obfuscated,
+        field_type,
+        access_flags: encoded.access_flags,
+        static_value: static_value.map(|value| encoded_value_summary(dex, value, mapping, 0)),
+    })
+}
+
+fn build_method(
+    dex: &DexFile,
+    bytes: &[u8],
+    method_idx: MethodIdx,
+    access_flags: u32,
+    code_off: u32,
+    mapping: Option<&ProguardMapping>,
+) -> Option<MethodSemantics> {
+    let method = dex.methods.get(method_idx.0 as usize)?;
+    let class_descriptor = dex.get_type_descriptor(method.class_idx).ok()?;
+    let raw_name = dex.get_string(method.name_idx).ok()?;
+    let proto = dex.protos.get(method.proto_idx.0 as usize)?;
+    let raw_return = dex.get_type_descriptor(proto.return_type_idx).ok()?;
+    let raw_parameters = dex
+        .type_lists
+        .get(&proto.parameters_off)
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|index| dex.get_type_descriptor(*index).ok())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mapped = mapping
+        .map(|mapping| mapping.method_name(class_descriptor, raw_name, &raw_parameters, raw_return))
+        .unwrap_or_else(|| fallback_member(raw_name));
+    let parameters = raw_parameters
+        .iter()
+        .map(|parameter| map_descriptor(mapping, parameter))
+        .collect::<Vec<_>>();
+    let return_type = map_descriptor(mapping, raw_return);
+    let signature = format!("({}){}", parameters.join(""), return_type);
+    let synthetic = access_flags & SYNTHETIC_FLAG != 0
+        || looks_obfuscated_member(raw_name)
+        || raw_name.starts_with("lambda$")
+        || raw_name.starts_with("access$");
+    let raw_reference = method_reference(dex, method_idx, mapping)
+        .unwrap_or_else(|| format!("{class_descriptor}->{raw_name}{signature}"));
+    let body = if code_off == 0 {
+        None
+    } else {
+        parse_code_item(bytes, code_off)
+            .ok()
+            .map(|code| normalize_body(&code, dex, mapping))
+    };
+    let key = if synthetic {
+        format!("synthetic:{signature}:{}", mapped.name)
+    } else {
+        format!("{}{}", mapped.name, signature)
+    };
+    Some(MethodSemantics {
+        key,
+        display: format!("{}{}", mapped.name, signature),
+        mapped: mapped.mapped,
+        obfuscated: mapped.obfuscated,
+        synthetic,
+        access_flags,
+        signature,
+        raw_reference,
+        body,
+    })
+}
+
+fn normalize_body(
+    code: &droidsaw_dex::decode::CodeItem,
+    dex: &DexFile,
+    mapping: Option<&ProguardMapping>,
+) -> MethodBody {
+    let address_index: BTreeMap<u32, usize> = code
+        .instructions
+        .iter()
+        .enumerate()
+        .map(|(index, instruction)| (instruction.addr, index))
+        .collect();
+    let mut registers: BTreeMap<u16, String> = BTreeMap::new();
+    let mut lines = Vec::new();
+    let mut calls = BTreeSet::new();
+    let mut lambdas = Vec::new();
+
+    for instruction in &code.instructions {
+        let mut register = |value: u16| {
+            if let Some(name) = registers.get(&value) {
+                return name.clone();
+            }
+            let name = format!("v{}", registers.len());
+            registers.insert(value, name.clone());
+            name
+        };
+        let mut parts = vec![format!("{:?}", instruction.op)];
+        if let Some(destination) = instruction.dst {
+            parts.push(format!("d={}", register(destination)));
+        }
+        for source in instruction.src.as_slice() {
+            parts.push(format!("s={}", register(*source)));
+        }
+        if instruction.literal != 0 {
+            parts.push(format!("lit={}", instruction.literal));
+        }
+        if let Some(target) = instruction.target {
+            let target = address_index
+                .get(&target)
+                .map(|index| format!("i{index}"))
+                .unwrap_or_else(|| format!("a{target}"));
+            parts.push(format!("target={target}"));
+        }
+        if let Some(pool) = instruction.pool_idx {
+            let reference = pool_reference(dex, pool, mapping, &mut calls, &mut lambdas);
+            if !reference.is_empty() {
+                parts.push(reference);
+            }
+        }
+        lines.push(parts.join(" "));
+    }
+
+    for (address, payload) in &code.payloads {
+        let index = address_index
+            .get(address)
+            .map(|index| format!("i{index}"))
+            .unwrap_or_else(|| format!("a{address}"));
+        lines.push(format!(
+            "payload:{index}={}",
+            payload_summary(payload, &address_index)
+        ));
+    }
+    for (index, handler) in code.catch_handlers.iter().enumerate() {
+        lines.push(format!(
+            "handler:{index}={}",
+            handler_summary(dex, handler, mapping, &address_index)
+        ));
+    }
+    for (index, try_item) in code.tries.iter().enumerate() {
+        let end = try_item
+            .start_addr
+            .saturating_add(u32::from(try_item.insn_count));
+        lines.push(format!(
+            "try:{index}=start={} end={} handler={}",
+            target_index(try_item.start_addr, &address_index),
+            target_index(end, &address_index),
+            try_item.handler_idx
+        ));
+    }
+
+    let blocks = instruction_blocks(&lines);
+    let mut hasher = Sha256::new();
+    for line in &lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    MethodBody {
+        lines,
+        calls,
+        blocks,
+        hash: hex_digest(&hasher.finalize()),
+        lambdas,
+    }
+}
+
+fn payload_summary(
+    payload: &droidsaw_dex::decode::PayloadData,
+    address_index: &BTreeMap<u32, usize>,
+) -> String {
+    match payload {
+        droidsaw_dex::decode::PayloadData::PackedSwitch { first_key, targets } => format!(
+            "PackedSwitch first_key={first_key} targets={}",
+            targets
+                .iter()
+                .map(|target| target_index(*target, address_index))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        droidsaw_dex::decode::PayloadData::SparseSwitch { keys, targets } => format!(
+            "SparseSwitch keys={} targets={}",
+            keys.iter()
+                .map(|key| key.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            targets
+                .iter()
+                .map(|target| target_index(*target, address_index))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        droidsaw_dex::decode::PayloadData::FillArrayData {
+            element_width,
+            data,
+        } => format!(
+            "FillArrayData width={element_width} bytes={} hash={}",
+            data.len(),
+            hex_digest(&Sha256::digest(data))
+        ),
+    }
+}
+
+fn handler_summary(
+    dex: &DexFile,
+    handler: &droidsaw_dex::decode::CatchHandler,
+    mapping: Option<&ProguardMapping>,
+    address_index: &BTreeMap<u32, usize>,
+) -> String {
+    let catches = handler
+        .catches
+        .iter()
+        .map(|catch| {
+            format!(
+                "{}:{}",
+                map_type(dex, catch.exception_type, mapping),
+                target_index(catch.handler_addr, address_index)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let catch_all = handler
+        .catch_all_addr
+        .map(|address| target_index(address, address_index))
+        .unwrap_or_else(|| "-".to_string());
+    format!("catches=[{catches}] catch_all={catch_all}")
+}
+
+fn target_index(address: u32, address_index: &BTreeMap<u32, usize>) -> String {
+    address_index
+        .get(&address)
+        .map(|index| format!("i{index}"))
+        .unwrap_or_else(|| format!("a{address}"))
+}
+
+fn pool_reference(
+    dex: &DexFile,
+    pool: PoolIndex,
+    mapping: Option<&ProguardMapping>,
+    calls: &mut BTreeSet<String>,
+    lambdas: &mut Vec<LambdaSite>,
+) -> String {
+    match pool {
+        PoolIndex::String(index) => format!("str={:?}", dex.get_string(index).unwrap_or("?")),
+        PoolIndex::Type(index) => format!("type={}", map_type(dex, index, mapping)),
+        PoolIndex::Field(index) => field_reference(dex, index, mapping)
+            .map(|reference| {
+                calls.insert(reference.clone());
+                format!("field={reference}")
+            })
+            .unwrap_or_default(),
+        PoolIndex::Method(index) => method_reference(dex, index, mapping)
+            .map(|reference| {
+                calls.insert(reference.clone());
+                format!("method={reference}")
+            })
+            .unwrap_or_default(),
+        PoolIndex::MethodAndProto(index, proto) => method_reference(dex, index, mapping)
+            .map(|reference| {
+                calls.insert(reference.clone());
+                format!(
+                    "method={reference}:proto={}",
+                    proto_reference(dex, proto, mapping)
+                )
+            })
+            .unwrap_or_default(),
+        PoolIndex::CallSite(index) => call_site_reference(dex, index, mapping)
+            .map(|(reference, implementation, bootstrap)| {
+                calls.insert(reference.clone());
+                lambdas.push(LambdaSite {
+                    implementation,
+                    bootstrap,
+                });
+                format!("call-site={reference}")
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn call_site_reference(
+    dex: &DexFile,
+    index: droidsaw_dex::ids::CallSiteIdx,
+    mapping: Option<&ProguardMapping>,
+) -> Option<(String, String, String)> {
+    let offset = *dex.call_site_ids.get(index.0 as usize)?;
+    let values = dex.encoded_arrays.get(&offset)?;
+    let bootstrap = match values.first()? {
+        droidsaw_dex::annotation::EncodedValue::MethodHandle(handle) => {
+            method_handle_reference(dex, *handle, mapping)?
+        }
+        _ => return None,
+    };
+    let sam = match values.get(1)? {
+        droidsaw_dex::annotation::EncodedValue::String(string) => {
+            dex.get_string(*string).unwrap_or("?")
+        }
+        _ => "?",
+    };
+    let implementation = values.get(4).and_then(|value| match value {
+        droidsaw_dex::annotation::EncodedValue::MethodHandle(handle) => {
+            method_handle_reference(dex, *handle, mapping)
+        }
+        _ => None,
+    })?;
+    Some((
+        format!("bootstrap={bootstrap} sam={sam} impl={implementation}"),
+        implementation,
+        bootstrap,
+    ))
+}
+
+fn method_handle_reference(
+    dex: &DexFile,
+    handle: droidsaw_dex::ids::MethodHandleIdx,
+    mapping: Option<&ProguardMapping>,
+) -> Option<String> {
+    let handle = dex.method_handles.get(handle.0 as usize)?;
+    if !(4..=8).contains(&handle.kind) {
+        return None;
+    }
+    method_reference(
+        dex,
+        MethodIdx(u32::from(handle.field_or_method_id)),
+        mapping,
+    )
+}
+
+fn method_reference(
+    dex: &DexFile,
+    index: MethodIdx,
+    mapping: Option<&ProguardMapping>,
+) -> Option<String> {
+    let method = dex.methods.get(index.0 as usize)?;
+    let class_descriptor = dex.get_type_descriptor(method.class_idx).ok()?;
+    let name = dex.get_string(method.name_idx).ok()?;
+    let proto = dex.protos.get(method.proto_idx.0 as usize)?;
+    let return_type = dex.get_type_descriptor(proto.return_type_idx).ok()?;
+    let parameters = dex
+        .type_lists
+        .get(&proto.parameters_off)
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|index| dex.get_type_descriptor(*index).ok())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mapped = mapping
+        .map(|mapping| mapping.method_name(class_descriptor, name, &parameters, return_type))
+        .unwrap_or_else(|| fallback_member(name));
+    Some(format!(
+        "{}->{}{}",
+        map_descriptor(mapping, class_descriptor),
+        mapped.name,
+        proto_reference(dex, method.proto_idx, mapping)
+    ))
+}
+
+fn field_reference(
+    dex: &DexFile,
+    index: FieldIdx,
+    mapping: Option<&ProguardMapping>,
+) -> Option<String> {
+    let field = dex.fields.get(index.0 as usize)?;
+    let class_descriptor = dex.get_type_descriptor(field.class_idx).ok()?;
+    let name = dex.get_string(field.name_idx).ok()?;
+    let field_type = dex.get_type_descriptor(field.type_idx).ok()?;
+    let mapped = mapping
+        .map(|mapping| mapping.field_name(class_descriptor, name, field_type))
+        .unwrap_or_else(|| fallback_member(name));
+    Some(format!(
+        "{}->{}:{}",
+        map_descriptor(mapping, class_descriptor),
+        mapped.name,
+        map_descriptor(mapping, field_type)
+    ))
+}
+
+fn encoded_value_summary(
+    dex: &DexFile,
+    value: &EncodedValue,
+    mapping: Option<&ProguardMapping>,
+    depth: usize,
+) -> String {
+    if depth > 16 {
+        return "...".to_string();
+    }
+    match value {
+        EncodedValue::Byte(value) => value.to_string(),
+        EncodedValue::Short(value) => value.to_string(),
+        EncodedValue::Char(value) => format!("'\\u{{{value:x}}}'"),
+        EncodedValue::Int(value) => value.to_string(),
+        EncodedValue::Long(value) => value.to_string(),
+        EncodedValue::Float(value) => format!("{value:?}"),
+        EncodedValue::Double(value) => format!("{value:?}"),
+        EncodedValue::String(index) => {
+            format!("{:?}", dex.get_string(*index).unwrap_or("?"))
+        }
+        EncodedValue::Type(index) => map_type(dex, *index, mapping),
+        EncodedValue::Field(index) | EncodedValue::Enum(index) => {
+            field_reference(dex, *index, mapping).unwrap_or_else(|| format!("field#{}", index.0))
+        }
+        EncodedValue::Method(index) => {
+            method_reference(dex, *index, mapping).unwrap_or_else(|| format!("method#{}", index.0))
+        }
+        EncodedValue::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|value| encoded_value_summary(dex, value, mapping, depth + 1))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        EncodedValue::Annotation(annotation) => {
+            let type_name = map_type(dex, annotation.type_idx, mapping);
+            let elements = annotation
+                .elements
+                .iter()
+                .map(|(name, value)| {
+                    format!(
+                        "{}={}",
+                        dex.get_string(*name).unwrap_or("?"),
+                        encoded_value_summary(dex, value, mapping, depth + 1)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("@{type_name}({elements})")
+        }
+        EncodedValue::Null => "null".to_string(),
+        EncodedValue::Boolean(value) => value.to_string(),
+        EncodedValue::MethodType(index) => proto_reference(dex, *index, mapping),
+        EncodedValue::MethodHandle(index) => method_handle_reference(dex, *index, mapping)
+            .unwrap_or_else(|| format!("handle#{}", index.0)),
+    }
+}
+
+fn proto_reference(dex: &DexFile, proto: ProtoIdx, mapping: Option<&ProguardMapping>) -> String {
+    let Some(proto) = dex.protos.get(proto.0 as usize) else {
+        return "()?".to_string();
+    };
+    let parameters = dex
+        .type_lists
+        .get(&proto.parameters_off)
+        .map(|types| {
+            types
+                .iter()
+                .filter_map(|index| dex.get_type_descriptor(*index).ok())
+                .map(|descriptor| map_descriptor(mapping, descriptor))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    format!(
+        "({}){}",
+        parameters.join(""),
+        map_type(dex, proto.return_type_idx, mapping)
+    )
+}
+
+fn map_type(dex: &DexFile, index: TypeIdx, mapping: Option<&ProguardMapping>) -> String {
+    dex.get_type_descriptor(index)
+        .map(|descriptor| map_descriptor(mapping, descriptor))
+        .unwrap_or_else(|_| "?".to_string())
+}
+
+fn map_descriptor(mapping: Option<&ProguardMapping>, descriptor: &str) -> String {
+    mapping
+        .map(|mapping| mapping.map_descriptor(descriptor))
+        .unwrap_or_else(|| descriptor.to_string())
+}
+
+fn fallback_member(name: &str) -> MappedName {
+    MappedName {
+        name: name.to_string(),
+        mapped: false,
+        obfuscated: looks_obfuscated_member(name),
+    }
+}
+
+fn state_label(mapped: bool, obfuscated: bool) -> &'static str {
+    if mapped {
+        "mapped"
+    } else if obfuscated {
+        "obfuscated"
+    } else {
+        "original"
+    }
+}
+
+/// Stable key for a synthetic lambda/anon class method. Deliberately excludes
+/// `$1`, `lambda$...$0` and other compiler-generated member names: the outer
+/// class identity, enclosing method signature, invokedynamic bootstrap and
+/// per-method ordinal are enough to recognize the same implementation.
+pub(crate) fn lambda_key(outer: &str, method: &str, ordinal: usize, bootstrap: &str) -> String {
+    format!("lambda:{outer}:{method}:{ordinal}:{bootstrap}")
+}
+
+fn structure_key(
+    access_flags: u32,
+    superclass: &Option<String>,
+    interfaces: &[String],
+    fields: &BTreeMap<String, FieldSemantics>,
+    methods: &BTreeMap<String, MethodSemantics>,
+) -> String {
+    let mut field_types: Vec<String> = fields
+        .values()
+        .map(|field| format!("{}:{}", field.field_type, field.access_flags))
+        .collect();
+    field_types.sort();
+    let mut method_types: Vec<String> = methods
+        .values()
+        .map(|method| {
+            format!(
+                "{}:{}:{}",
+                method.signature, method.access_flags, method.synthetic
+            )
+        })
+        .collect();
+    method_types.sort();
+    let mut interfaces = interfaces.to_vec();
+    interfaces.sort();
+    format!(
+        "flags={access_flags:#x};super={superclass:?};interfaces={interfaces:?};fields={field_types:?};methods={method_types:?}"
+    )
+}
+
+fn instruction_blocks(lines: &[String]) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current = String::new();
+    for line in lines {
+        current.push_str(line);
+        current.push('\n');
+        let opcode = line.split_whitespace().next().unwrap_or_default();
+        if opcode.starts_with("Goto")
+            || opcode.starts_with("If")
+            || opcode.starts_with("PackedSwitch")
+            || opcode.starts_with("SparseSwitch")
+            || opcode.starts_with("Return")
+            || opcode == "Throw"
+        {
+            blocks.push(hex_digest(&Sha256::digest(current.as_bytes())));
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(hex_digest(&Sha256::digest(current.as_bytes())));
+    }
+    blocks
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn looks_obfuscated_descriptor(descriptor: &str) -> bool {
+    crate::diff::mapping::looks_obfuscated_class(descriptor)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/diff/dex_semantic.rs"]
+mod tests;

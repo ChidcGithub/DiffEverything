@@ -1,3 +1,4 @@
+use crate::diff::native_semantic;
 use crate::diff::text;
 use crate::model::DecompilationDiff;
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
@@ -74,10 +75,20 @@ fn build_diff(
     right_output: String,
     options: &DisassemblyOptions,
 ) -> Result<DecompilationDiff, String> {
-    let (left_text, left_truncated, left_lines) =
+    let (mut left_text, left_truncated, left_lines) =
         normalize_output(left_output.as_bytes(), options.max_lines);
-    let (right_text, right_truncated, right_lines) =
+    let (mut right_text, right_truncated, right_lines) =
         normalize_output(right_output.as_bytes(), options.max_lines);
+    let left_semantics = native_semantic::summarize(&left_output);
+    let right_semantics = native_semantic::summarize(&right_output);
+    if !left_semantics.is_empty() {
+        left_text.push_str("\n// native function semantics (symbol/block/call hash)\n");
+        left_text.push_str(&left_semantics);
+    }
+    if !right_semantics.is_empty() {
+        right_text.push_str("\n// native function semantics (symbol/block/call hash)\n");
+        right_text.push_str(&right_semantics);
+    }
     let mut diff = text::compare_text(&left_text, &right_text, options.context, options.max_hunks);
     diff.format = "disassembly".to_string();
     diff.encoding_left = "utf-8".to_string();

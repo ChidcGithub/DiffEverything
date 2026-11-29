@@ -25,7 +25,7 @@ The design draws on diffoscope, Graphtage, difftastic, Open Diff, uni-diff, diff
 | Video / waveform | MP4 / M4V / MKV / WebM / MOV / AVI / WMV / FLV | Container tracks, codecs, dimensions, frame counts, packet counts/bytes and per-track packet hashes; audio-track RMS waveform; full mode shows more track/packet and waveform detail |
 | Disk images / packages | SquashFS / Snap / AppImage / Flatpak / DMG / MSIX / AAB / ext4 | SquashFS/Snap/AppImage entry trees, modes and contents; ext4 inodes, modes, owners, xattrs and file data; DMG UDIF/block-map metadata; MSIX manifest/block map; AAB protobuf bundle/manifests; Flatpak ref/commit metadata and payload hash |
 | Binary / patches | Any binary / directory | Hex line diff, exact differing byte count, first difference offset, single-file bsdiff, directory ZIP patch, pure-Rust HDIFF13 encode/apply (none/zstd/zlib/bzip2/lzma2), pure-Rust HDIFF19 directory patch encode/apply (fadler64 checksums, same-file dedup, optional compression, hpatchz-compatible) |
-| Android | `.apk`, binary `AndroidManifest.xml` | Recursive ZIP plus binary XML string-pool/chunk parsing; semantic element/namespace/attribute/typed-value diff; `--detail full` decompiles shared `classes.dex` classes to Java with the embedded decompiler (interactive approval prompt; headless APK runs auto-authorize it), summarizes large one-sided class sets by descriptor, and disassembles embedded `.so` files; damaged manifests fall back to binary |
+| Android | `.apk`, binary `AndroidManifest.xml`, `resources.arsc` | Recursive ZIP plus binary XML string-pool/chunk parsing; semantic element/namespace/attribute/typed-value diff; DEX method-level opcode semantics with normalized registers/branches/pool refs, stable synthetic/lambda matching and structural class-rename matching; `resources.arsc` compared by package/type/config/resource ID; native function boundaries, symbols, call graph and basic-block hashes; `--mapping mapping.txt` restores ProGuard/R8 names and unmapped names are marked `[obfuscated]`; `--detail full` decompiles shared `classes.dex` classes to Java with the embedded decompiler (interactive approval prompt; headless APK runs auto-authorize it), summarizes large one-sided class sets by descriptor, and disassembles embedded `.so` files; damaged inputs fall back to binary |
 | Executables | ELF / PE / Mach-O / COFF | Architecture, entry point, section digest, file offset, symbols, imports; fat Mach-O slices; damaged files fall back to binary; `--detail full` adds normalized disassembly for ELF/PE/Mach-O and `.so` (y/n prompt, `-y` accepts) |
 | Other formats | Java class / JAR, WebAssembly, TTF / OTF / TTC / WOFF / WOFF2, Git index, OpenSSH public keys, ICO / CUR, IPK | Class, Wasm, font, Git index and key semantics; WOFF/WOFF2 unpacked to SFNT; damaged inputs fall back to binary |
 | Archives / images / packages | ZIP (bzip2/LZMA/zstd), 7Z, TAR, TAR.GZ/BZ2/XZ/ZST/LZ4, CPIO, CAB, XAR, AR, IPK, GZ, ZST, BZ2, XZ, LZ4, DEB, RPM, ISO | Recursive unpacking and per-entry dispatch; DEB (ar) and RPM (header + payload); ISO9660 trees; CAB (MSZIP/LZX), XAR, AR and TAR links; single-file compressed inputs are decompressed and compared |
@@ -91,6 +91,9 @@ Common examples:
 
 # APK: full mode unpacks the ZIP, decompiles classes.dex and disassembles embedded .so files
 .\target\release\diff-everything.exe old.apk new.apk --detail full -y
+
+# APK with ProGuard/R8 mapping: restore original class/method/field names
+.\target\release\diff-everything.exe old.apk new.apk --mapping mapping.txt --detail full -y
 
 # Executable code comparison (prompts unless -y is passed)
 .\target\release\diff-everything.exe a.so b.so --detail full
@@ -279,6 +282,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | **Decompilation and external tools** | |
 | `-y, --yes` | Accept external decompilation, large-download (>100 MiB) and packed-application prompts; built-in DEX decompilation uses `--detail full` and prompts only when interactive |
 | `--no-decompile` | Keep `--detail full` but skip DEX/native code decompilation; useful for fast binary APK comparisons |
+| `--mapping <FILE>` | ProGuard/R8 `mapping.txt`; restores APK/DEX class, method and field names and marks unmapped obfuscated names `[obfuscated]` |
 | `--objdump <FILE>` | Optional external llvm-objdump/objdump; embedded pure-Rust disassemblers are the default |
 | `--external-tool <PROGRAM>` / `--external-arg <ARG>` | Delegate comparison to an external program; LEFT/RIGHT are appended |
 
