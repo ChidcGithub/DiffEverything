@@ -98,10 +98,10 @@ pub fn compare_dex(
         DexFile::parse(left_bytes, None).map_err(|error| format!("DEX parse (left): {error:?}"))?;
     let right_dex = DexFile::parse(right_bytes, None)
         .map_err(|error| format!("DEX parse (right): {error:?}"))?;
-    let left_classes = class_indices(&left_dex, mapping);
-    let right_classes = class_indices(&right_dex, mapping);
-    let left_model = DexSemanticModel::build(left_bytes, mapping)?;
-    let right_model = DexSemanticModel::build(right_bytes, mapping)?;
+    let left_model = DexSemanticModel::build_from_dex(&left_dex, left_bytes, mapping)?;
+    let right_model = DexSemanticModel::build_from_dex(&right_dex, right_bytes, mapping)?;
+    let left_classes = class_indices(&left_dex, mapping, &left_model);
+    let right_classes = class_indices(&right_dex, mapping, &right_model);
 
     let mut pairs: Vec<DexClassPair> = left_classes
         .iter()
@@ -393,15 +393,22 @@ fn class_label(descriptor: &str, mapping: Option<&ProguardMapping>) -> String {
 fn class_indices(
     dex: &DexFile,
     mapping: Option<&ProguardMapping>,
+    model: &DexSemanticModel,
 ) -> BTreeMap<String, DexClassRef> {
     let mut classes = BTreeMap::new();
     for (index, class_def) in dex.class_defs.iter().enumerate() {
         let Ok(descriptor) = dex.get_type_descriptor(class_def.class_idx) else {
             continue;
         };
-        let mut key = mapping
-            .map(|mapping| mapping.class_name(descriptor).name)
-            .unwrap_or_else(|| descriptor.to_string());
+        let mut key = model
+            .keys_by_descriptor
+            .get(descriptor)
+            .cloned()
+            .unwrap_or_else(|| {
+                mapping
+                    .map(|mapping| mapping.class_name(descriptor).name)
+                    .unwrap_or_else(|| descriptor.to_string())
+            });
         if let std::collections::btree_map::Entry::Occupied(entry) = classes.entry(key.clone()) {
             let _ = entry;
             key = format!("{key}#{descriptor}");

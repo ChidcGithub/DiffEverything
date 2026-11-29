@@ -124,6 +124,27 @@ fn fix_dex_checksum(bytes: &mut [u8]) {
 }
 
 #[test]
+fn matches_same_shaped_anonymous_classes_by_enclosing_ordinal() {
+    let left = std::fs::read(fixture("dex/anonymous.dex")).unwrap();
+    let mut right = left.clone();
+    rename_descriptor(&mut right, "Lanon/Host$1;", "Lanon/Host$a;");
+    rename_descriptor(&mut right, "Lanon/Host$2;", "Lanon/Host$b;");
+    fix_dex_checksum(&mut right);
+    let diff = compare_dex(&left, &right, 400, 200, None).unwrap();
+    let text = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("common=3"), "{text}");
+    assert!(text.contains("only-left=0 only-right=0"), "{text}");
+    assert!(text.contains("ordinal=0"), "{text}");
+    assert!(text.contains("ordinal=1"), "{text}");
+}
+
+#[test]
 fn matches_renamed_class_structurally() {
     let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
     let mut right = left.clone();

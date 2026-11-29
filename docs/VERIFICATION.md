@@ -13,7 +13,8 @@ This work adds advanced APK/DEX semantics without moving the `v1.2.23` tag:
 - `--mapping mapping.txt` parses ProGuard/R8 class, method and field mappings, translates descriptors back to original names, and labels unmapped obfuscated names `[obfuscated]`.
 - DEX `code_item` comparison normalizes first-use register numbers, branch targets to instruction indices, pool references, switch payload targets, try/catch ranges and handler addresses. Methods are compared by mapped signature/descriptor plus opcode, block and call-summary hashes.
 - `invokedynamic`/synthetic methods use stable `(outer class, enclosing method, bootstrap, ordinal)` keys instead of `$1` or `lambda$...$0` names.
-- Classes absent under their mapped/current key are paired by a structural fingerprint (superclass, interfaces, access flags, member types and method signatures), so a renamed class is reported as changed instead of only-left/only-right.
+- Class-level `EnclosingClass`, `EnclosingMethod` and `InnerClass` annotations are parsed. Anonymous/local classes are keyed by enclosing class, enclosing method and the ordinal of their `new-instance` site, with declaration order as a fallback; compiler names such as `Outer$1` are not part of the key.
+- Classes absent under their mapped/current key are paired by a structural fingerprint (superclass, interfaces, access flags, member types and method signatures), so a renamed class is reported as changed instead of only-left/only-right. The structural fingerprint remains the fallback when annotation metadata is missing.
 - `resources.arsc` is parsed by package/type/config/key and carries the numeric resource ID, so type/config shifts and value changes are semantic changes rather than opaque binary differences. Parse failures fall back to binary comparison with a warning.
 - Embedded and external native disassembly gains per-function symbol, instruction/block counts, resolved call graph and basic-block hashes. Absolute addresses are normalized out of block hashes.
 
@@ -22,7 +23,7 @@ Verification performed locally:
 ```text
 cargo fmt --all                                      passed
 cargo clippy --release --workspace --all-targets -- -D warnings passed
-cargo test --release --workspace                     passed: 473 tests
+cargo test --release --workspace                     passed: 475 tests
 cargo build --release                                passed
 scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 failed
 ```
@@ -30,15 +31,16 @@ scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 faile
 Targeted evidence commands:
 
 ```text
-cargo test --release -p diff-core diff::dex::tests   passed: 8 tests
-cargo test --release -p diff-core diff::dex_semantic::tests passed: 2 tests
+cargo test --release -p diff-core diff::dex::tests   passed: 9 tests
+cargo test --release -p diff-core diff::dex_semantic::tests passed: 3 tests
+cargo test --release -p diff-core anonymous          passed: 2 tests
 cargo test --release -p diff-core arsc::tests        passed: 2 tests
 cargo test --release -p diff-core native_semantic::tests passed: 4 tests
 cargo test --release -p diff-core mapping::tests     passed: 3 tests
 cargo test --release -p diff-cli mapping_option_applies_to_apk_dex passed
 ```
 
-Local release-profile build: `target/release/diff-everything.exe`, 60,569,088 bytes, SHA-256 `D1DA12AD6B80003F86A46BC8FE961E01F7F645939DB19CF210CD5739ED3FF5C6`. This is a development build from commit `94efd11` plus uncommitted work; it is not a new release and the `v1.2.23` tag remains at `a8cb074fcb7c`.
+Local release-profile build: `target/release/diff-everything.exe`, 60,571,136 bytes, SHA-256 `4CAA1B846DBE2B6248364291E2E3D692F70E3630AEBA9C3732CF13D5A00219A0`. This is a development build from the tree after `96ffa92` plus unreleased anonymous-class work; it is not a new release and the `v1.2.23` tag remains at `a8cb074fcb7c`.
 
 ## Release Verification (v1.2.23 - Toyger)
 

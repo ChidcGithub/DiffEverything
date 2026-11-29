@@ -415,7 +415,7 @@ const FORMATS: &[FormatInfo] = &[
         features: &[
             "Recursive ZIP comparison plus binary AndroidManifest semantics",
             "Full mode DEX-to-Java decompilation and embedded .so disassembly",
-            "Method-level DEX opcode semantics with synthetic/lambda and class-rename matching",
+            "Method-level DEX opcode semantics with lambda/anonymous-class and class-rename matching",
             "Semantic `resources.arsc` diff by package, type, config and resource ID",
             "Native function boundaries, symbols, call graph and basic-block hashes",
             "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
@@ -557,6 +557,7 @@ const FORMATS: &[FormatInfo] = &[
         features: &[
             "Method-level opcode diff with normalized registers, branches and pool refs",
             "Stable synthetic/lambda matching by invokedynamic structure and ordinal",
+            "Anonymous-class keys from enclosing method plus new-instance ordinal",
             "Structural class-rename matching by members and method signatures",
             "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
             "Optional Java source decompilation in full mode",

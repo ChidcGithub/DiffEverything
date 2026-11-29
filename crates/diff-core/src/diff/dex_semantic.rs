@@ -1,8 +1,9 @@
 use crate::diff::mapping::{MappedName, ProguardMapping, looks_obfuscated_member};
 use droidsaw_dex::DexFile;
-use droidsaw_dex::annotation::EncodedValue;
+use droidsaw_dex::annotation::{EncodedAnnotation, EncodedValue};
 use droidsaw_dex::decode::{PoolIndex, parse_class_data, parse_code_item};
-use droidsaw_dex::ids::{FieldIdx, MethodIdx, ProtoIdx, TypeIdx};
+use droidsaw_dex::ids::{ClassDefItem, FieldIdx, MethodIdx, ProtoIdx, TypeIdx};
+use droidsaw_dex::opcodes::Opcode;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -50,6 +51,17 @@ pub struct FieldSemantics {
     pub static_value: Option<String>,
 }
 
+/// Stable identity for an anonymous/local class. The compiler-generated
+/// descriptor (`Outer$1`) is deliberately absent: the enclosing class, the
+/// enclosing method and the instantiation ordinal are enough to recognize the
+/// same declaration across rebuilds and obfuscation passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnclosingIdentity {
+    pub outer: String,
+    pub method: String,
+    pub ordinal: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClassSemantics {
     pub descriptor: String,
@@ -63,17 +75,29 @@ pub struct ClassSemantics {
     pub structure_key: String,
     pub fields: BTreeMap<String, FieldSemantics>,
     pub methods: BTreeMap<String, MethodSemantics>,
+    pub enclosing: Option<EnclosingIdentity>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DexSemanticModel {
     pub classes: BTreeMap<String, ClassSemantics>,
+    /// Final stable key for each class descriptor, including anonymous-class
+    /// keys that replace compiler-generated `$1` names.
+    pub keys_by_descriptor: BTreeMap<String, String>,
 }
 
 impl DexSemanticModel {
     pub fn build(bytes: &[u8], mapping: Option<&ProguardMapping>) -> Result<Self, String> {
         let dex = DexFile::parse(bytes, None).map_err(|error| format!("DEX parse: {error:?}"))?;
-        let mut classes = BTreeMap::new();
+        Self::build_from_dex(&dex, bytes, mapping)
+    }
+
+    pub fn build_from_dex(
+        dex: &DexFile,
+        bytes: &[u8],
+        mapping: Option<&ProguardMapping>,
+    ) -> Result<Self, String> {
+        let mut built = Vec::with_capacity(dex.class_defs.len());
         for class_def in &dex.class_defs {
             let descriptor = dex
                 .get_type_descriptor(class_def.class_idx)
@@ -81,11 +105,7 @@ impl DexSemanticModel {
                 .to_string();
             let class_name = mapping
                 .map(|mapping| mapping.class_name(&descriptor))
-                .unwrap_or_else(|| MappedName {
-                    name: descriptor.clone(),
-                    mapped: false,
-                    obfuscated: looks_obfuscated_descriptor(&descriptor),
-                });
+                .unwrap_or_else(|| MappedName::unmapped(&descriptor));
             let key = class_name.name.clone();
             let superclass = class_def
                 .superclass_idx
@@ -117,13 +137,13 @@ impl DexSemanticModel {
                     .unwrap_or(&[]);
                 for (position, encoded) in class_data.static_fields.iter().enumerate() {
                     if let Some(field) =
-                        build_field(&dex, encoded, static_values.get(position), mapping)
+                        build_field(dex, encoded, static_values.get(position), mapping)
                     {
                         fields.insert(field.key.clone(), field);
                     }
                 }
                 for encoded in &class_data.instance_fields {
-                    if let Some(field) = build_field(&dex, encoded, None, mapping) {
+                    if let Some(field) = build_field(dex, encoded, None, mapping) {
                         fields.insert(field.key.clone(), field);
                     }
                 }
@@ -133,7 +153,7 @@ impl DexSemanticModel {
                     .chain(class_data.virtual_methods.iter())
                 {
                     if let Some(method) = build_method(
-                        &dex,
+                        dex,
                         bytes,
                         encoded.method_idx,
                         encoded.access_flags,
@@ -194,24 +214,47 @@ impl DexSemanticModel {
                 &fields,
                 &methods,
             );
-            classes.insert(
-                key.clone(),
-                ClassSemantics {
-                    descriptor,
-                    key,
-                    display: class_name.name,
-                    mapped: class_name.mapped,
-                    obfuscated: class_name.obfuscated,
-                    access_flags: class_def.access_flags,
-                    superclass,
-                    interfaces,
-                    structure_key,
-                    fields,
-                    methods,
-                },
-            );
+            built.push(ClassSemantics {
+                descriptor,
+                key,
+                display: class_name.name,
+                mapped: class_name.mapped,
+                obfuscated: class_name.obfuscated,
+                access_flags: class_def.access_flags,
+                superclass,
+                interfaces,
+                structure_key,
+                fields,
+                methods,
+                enclosing: None,
+            });
         }
-        Ok(Self { classes })
+
+        let outer_identities: BTreeMap<String, String> = built
+            .iter()
+            .map(|class| (class.descriptor.clone(), outer_identity(class)))
+            .collect();
+        let enclosing = enclosing_identities(dex, mapping, &outer_identities);
+
+        let mut classes = BTreeMap::new();
+        let mut keys_by_descriptor = BTreeMap::new();
+        for mut class in built {
+            if let Some(identity) = enclosing.get(&class.descriptor) {
+                class.key = enclosing_key(identity);
+                class.enclosing = Some(identity.clone());
+            }
+            let mut key = class.key.clone();
+            if classes.contains_key(&key) {
+                key = format!("{key}#{}", class.descriptor);
+                class.key = key.clone();
+            }
+            keys_by_descriptor.insert(class.descriptor.clone(), key.clone());
+            classes.insert(key, class);
+        }
+        Ok(Self {
+            classes,
+            keys_by_descriptor,
+        })
     }
 
     pub fn structural_matches(&self, other: &Self) -> Vec<(String, String)> {
@@ -236,6 +279,204 @@ impl DexSemanticModel {
         }
         pairs
     }
+}
+
+const ENCLOSING_CLASS: &str = "Ldalvik/annotation/EnclosingClass;";
+const ENCLOSING_METHOD: &str = "Ldalvik/annotation/EnclosingMethod;";
+const INNER_CLASS: &str = "Ldalvik/annotation/InnerClass;";
+
+struct EnclosingCandidate {
+    descriptor: String,
+    outer_descriptor: String,
+    method: String,
+    site: Option<u32>,
+    class_index: usize,
+}
+
+fn outer_identity(class: &ClassSemantics) -> String {
+    if class.mapped {
+        class.display.clone()
+    } else {
+        format!(
+            "class:{}",
+            &hex_digest(class.structure_key.as_bytes())[..16]
+        )
+    }
+}
+
+fn class_annotation<'a>(
+    dex: &'a DexFile,
+    class_def: &ClassDefItem,
+    descriptor: &str,
+) -> Option<&'a EncodedAnnotation> {
+    let directory = dex.annotations.get(&class_def.annotations_off)?;
+    let offsets = dex.annotation_sets.get(&directory.class_annotations_off)?;
+    offsets.iter().find_map(|offset| {
+        let item = dex.annotation_items.get(offset)?;
+        (dex.get_type_descriptor(item.annotation.type_idx).ok() == Some(descriptor))
+            .then_some(&item.annotation)
+    })
+}
+
+fn annotation_element<'a>(
+    dex: &DexFile,
+    annotation: &'a EncodedAnnotation,
+    name: &str,
+) -> Option<&'a EncodedValue> {
+    annotation
+        .elements
+        .iter()
+        .find_map(|(index, value)| (dex.get_string(*index).ok() == Some(name)).then_some(value))
+}
+
+fn enclosing_identities(
+    dex: &DexFile,
+    mapping: Option<&ProguardMapping>,
+    outer_identities: &BTreeMap<String, String>,
+) -> BTreeMap<String, EnclosingIdentity> {
+    let method_codes = method_code_map(dex);
+    let mut groups: BTreeMap<(String, String), Vec<EnclosingCandidate>> = BTreeMap::new();
+    for (class_index, class_def) in dex.class_defs.iter().enumerate() {
+        let Some(candidate) =
+            enclosing_candidate(dex, class_def, class_index, mapping, &method_codes)
+        else {
+            continue;
+        };
+        groups
+            .entry((candidate.outer_descriptor.clone(), candidate.method.clone()))
+            .or_default()
+            .push(candidate);
+    }
+
+    let mut identities = BTreeMap::new();
+    for ((outer_descriptor, method), mut candidates) in groups {
+        candidates
+            .sort_by_key(|candidate| (candidate.site.unwrap_or(u32::MAX), candidate.class_index));
+        let outer = outer_identities
+            .get(&outer_descriptor)
+            .cloned()
+            .unwrap_or(outer_descriptor);
+        for (ordinal, candidate) in candidates.into_iter().enumerate() {
+            identities.insert(
+                candidate.descriptor,
+                EnclosingIdentity {
+                    outer: outer.clone(),
+                    method: method.clone(),
+                    ordinal,
+                },
+            );
+        }
+    }
+    identities
+}
+
+fn enclosing_candidate(
+    dex: &DexFile,
+    class_def: &ClassDefItem,
+    class_index: usize,
+    mapping: Option<&ProguardMapping>,
+    method_codes: &BTreeMap<u32, &droidsaw_dex::decode::CodeItem>,
+) -> Option<EnclosingCandidate> {
+    let descriptor = dex
+        .get_type_descriptor(class_def.class_idx)
+        .ok()?
+        .to_string();
+    let enclosing_method_annotation = class_annotation(dex, class_def, ENCLOSING_METHOD);
+    let enclosing_class_annotation = class_annotation(dex, class_def, ENCLOSING_CLASS);
+    let inner_class_annotation = class_annotation(dex, class_def, INNER_CLASS);
+
+    let enclosing_method = enclosing_method_annotation.and_then(|annotation| {
+        match annotation_element(dex, annotation, "value") {
+            Some(EncodedValue::Method(index)) => Some(*index),
+            _ => None,
+        }
+    });
+    let enclosing_class =
+        enclosing_class_annotation.and_then(|annotation| {
+            match annotation_element(dex, annotation, "value") {
+                Some(EncodedValue::Type(index)) => {
+                    dex.get_type_descriptor(*index).ok().map(str::to_string)
+                }
+                _ => None,
+            }
+        });
+    let anonymous_inner = inner_class_annotation
+        .and_then(|annotation| annotation_element(dex, annotation, "name"))
+        .is_some_and(|value| matches!(value, EncodedValue::Null));
+    if enclosing_method_annotation.is_none() && !(anonymous_inner && enclosing_class.is_some()) {
+        return None;
+    }
+
+    let outer_descriptor = enclosing_method
+        .and_then(|index| dex.methods.get(index.0 as usize))
+        .and_then(|method| dex.get_type_descriptor(method.class_idx).ok())
+        .map(str::to_string)
+        .or(enclosing_class)?;
+    let method = match enclosing_method {
+        Some(index) => method_reference(dex, index, mapping)
+            .and_then(|reference| {
+                reference
+                    .split_once("->")
+                    .map(|(_, member)| member.to_string())
+            })
+            .unwrap_or_else(|| format!("method#{}", index.0)),
+        None => "<initializer>".to_string(),
+    };
+    let site = enclosing_method
+        .and_then(|index| new_instance_site(method_codes, index, class_def.class_idx));
+
+    Some(EnclosingCandidate {
+        descriptor,
+        outer_descriptor,
+        method,
+        site,
+        class_index,
+    })
+}
+
+fn new_instance_site(
+    method_codes: &BTreeMap<u32, &droidsaw_dex::decode::CodeItem>,
+    method_idx: MethodIdx,
+    class_idx: TypeIdx,
+) -> Option<u32> {
+    let code = method_codes.get(&method_idx.0)?;
+    code.instructions
+        .iter()
+        .filter(|instruction| instruction.op == Opcode::NewInstance)
+        .filter(|instruction| {
+            matches!(
+                instruction.pool_idx,
+                Some(PoolIndex::Type(index)) if index == class_idx
+            )
+        })
+        .map(|instruction| instruction.addr)
+        .min()
+}
+
+fn method_code_map(dex: &DexFile) -> BTreeMap<u32, &droidsaw_dex::decode::CodeItem> {
+    let mut methods = BTreeMap::new();
+    for class_def in &dex.class_defs {
+        let Some(class_data) = dex.class_datas.get(&class_def.class_data_off) else {
+            continue;
+        };
+        for encoded in class_data
+            .direct_methods
+            .iter()
+            .chain(class_data.virtual_methods.iter())
+        {
+            if let Some(code) = dex.code_items.get(&encoded.code_off) {
+                methods.entry(encoded.method_idx.0).or_insert(code);
+            }
+        }
+    }
+    methods
+}
+
+pub(crate) fn enclosing_key(identity: &EnclosingIdentity) -> String {
+    format!(
+        "enclosing:{}:{}:{}",
+        identity.outer, identity.method, identity.ordinal
+    )
 }
 
 impl ClassSemantics {
@@ -289,6 +530,13 @@ impl ClassSemantics {
             },
             self.access_flags
         );
+        if let Some(enclosing) = &self.enclosing {
+            let _ = writeln!(
+                out,
+                "//   enclosing outer={} method={} ordinal={}",
+                enclosing.outer, enclosing.method, enclosing.ordinal
+            );
+        }
         for field in self.fields.values() {
             let _ = writeln!(
                 out,
@@ -911,10 +1159,6 @@ fn hex_digest(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-fn looks_obfuscated_descriptor(descriptor: &str) -> bool {
-    crate::diff::mapping::looks_obfuscated_class(descriptor)
 }
 
 #[cfg(test)]
