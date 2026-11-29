@@ -1,6 +1,6 @@
 # DiffEverything
 
-**Current release: 1.2.2 (Toyger)**
+**Current release: 1.2.23 (Toyger)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
@@ -188,10 +188,10 @@ Common examples:
 .\target\release\diff-everything.exe smb://user:pass@host:445/share/old.txt smb://host/share/new.txt --remote-user user --remote-password pass
 ```
 
-`--version` prints the codename plus build metadata; `-V` prints only the first line:
+`--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 1.2.2 (Toyger)
+diff-everything 1.2.23 (Toyger) built 2026-11-29 02:27:44 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Rust:       <rustc-version>
@@ -216,7 +216,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | Option | Description |
 |---|---|
 | **General** | |
-| `-h, --help` / `-V, --version` | Grouped help / short version; `--version` adds commit, build, Rust, license and repository metadata |
+| `-h, --help` / `-V, --version` | Grouped help / short version with compile time; `--version` adds commit, build target/profile, compile time, Rust, license and repository metadata |
 | `--support [FORMAT]` | List every supported format, or show all diff capabilities for one format |
 | **Input and comparison** | |
 | `<LEFT>` `<RIGHT>` | Two files or directories; HTTP(S) file links, Git repository URLs, and WebDAV / SFTP / SMB URLs are also accepted |
@@ -348,7 +348,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 1.2.2 (Toyger)
+DiffEverything 1.2.23 (Toyger)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
@@ -380,7 +380,7 @@ elapsed  7 ms
 
 ## Performance, Size and Hardening
 
-- The 1.2.2 engine avoids repeated parsing: PDF text, positioned blocks, metadata and page geometry come from one `lopdf::Document` per side; DOCX/PPTX/ODT/ODP and XLSX metadata share one open ZIP `Package` per side; left and right document/workbook parsing runs through `rayon::join`. The PDF path decodes each page content stream once and derives both the text layer and positioned blocks from it; Office/OpenDocument media hashes stream through one reused 64 KiB buffer. Measured on the benchmark corpus, a 1000-page PDF is 8.3× faster, multipart DOCX 3.8×, multipart ODT 3.7×, PPTX 2.2× and XLSX 1.33×. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- The 1.2.23 engine avoids repeated parsing: PDF text, positioned blocks, metadata and page geometry come from one `lopdf::Document` per side; DOCX/PPTX/ODT/ODP and XLSX metadata share one open ZIP `Package` per side; left and right document/workbook parsing runs through `rayon::join`. The PDF path decodes each page content stream once and derives both the text layer and positioned blocks from it; Office/OpenDocument media hashes stream through one reused 64 KiB buffer. Measured on the benchmark corpus, a 1000-page PDF is 8.3× faster, multipart DOCX 3.8×, multipart ODT 3.7×, PPTX 2.2× and XLSX 1.33×. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - Text comparison strips common line prefixes/suffixes before running Myers/patience, switches to patience for large changed middles, stops building hunks at the detail cap, skips word-level spans above a threshold, and avoids a full normalization copy when `--ignore-whitespace`/`--ignore-case` are off. On a 49 MB file with ten changed lines this is about 10× faster with 47% lower peak RSS, and memory is 80% lower on the 4.8 MB variant.
 - Structured comparison returns immediately for equal subtrees, trims equal array edges, and aligns large arrays on stable 128-bit content fingerprints rather than serialising every value. The 50k-record JSON benchmark is about 1.46× faster with 13% lower peak RSS.
 - Directories and archives pair unmatched entries by `(size, SHA-256)` and report `renamed_from`, so a rename is one moved entry instead of add+remove. Only unmatched entries are hashed, directory hashes hold an in-flight permit sized to the file, duplicate content is paired stably, and explicit CSV keys still win over implicit keys. Rename detection never changes `completeness` or exit codes.

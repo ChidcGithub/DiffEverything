@@ -5,7 +5,7 @@ use clap::builder::styling::{AnsiColor, Styles};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use diff_core::engine::{DiffMode, UNLIMITED_FILE_BYTES};
-use diff_core::model::{ComparisonCompleteness, TOOL_VERSION};
+use diff_core::model::ComparisonCompleteness;
 use diff_core::packers::detect_packers;
 use diff_core::progress::ProgressHandle;
 use diff_core::render::{self, RenderOptions};
@@ -31,6 +31,12 @@ const HELP_STYLES: Styles = Styles::styled()
     .invalid(AnsiColor::BrightRed.on_default())
     .error(AnsiColor::BrightRed.on_default().bold());
 
+const SHORT_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (Toyger) built ",
+    env!("BUILD_TIME")
+);
+
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (Toyger)\n",
@@ -41,6 +47,9 @@ const LONG_VERSION: &str = concat!(
     env!("BUILD_PROFILE"),
     " / ",
     env!("BUILD_TARGET"),
+    "\n",
+    "Built:      ",
+    env!("BUILD_TIME"),
     "\n",
     "Rust:       ",
     env!("BUILD_RUSTC"),
@@ -70,7 +79,7 @@ Use --style rich for the decorated terminal layout; --style plain keeps the comp
 #[command(
     name = "diff-everything",
     bin_name = "diff-everything",
-    version = TOOL_VERSION,
+    version = SHORT_VERSION,
     long_version = LONG_VERSION,
     about = "Compare files, folders, archives, documents, media, links and Git histories",
     long_about = "DiffEverything compares files, folders, archives, documents, media, binaries, remote links and Git repositories. Formats are detected automatically and reports are rendered as ANSI, TUI, JSON, Markdown, HTML or unified diff.",

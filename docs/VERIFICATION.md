@@ -6,6 +6,30 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Release Verification (v1.2.23 - Toyger)
+
+The 1.2.23 work is the post-1.2.2 correctness and security audit:
+
+- False-EQUAL fixes for `--context` overflow, extra/duplicate CSV fields, PDF font-byte text, notebook execution counts, table/workbook moves, PPTX duplicate shapes, deep directories and compressed-stream limits.
+- Panic and resource fixes for malformed ODT/ODP, deep CBOR/MessagePack/protobuf/XML/HTML, declared ZIP sizes, DMG/HDIFF allocations and quadratic table alignment.
+- Security fixes for folder-patch path traversal, session decompile authorization, HTML/ANSI/Markdown injection, PDF visual output deletion, remote tool discovery and download limits.
+- Unified output now keeps complete hunks, records LF/CRLF/CR and missing-final-newline markers, and no longer emits misleading zero-length ranges.
+- Progress rendering is serialized, entry bars have a single owner, and the ticker cannot be duplicated.
+- Empty directory presence, ZIP comments, directory-subtree `--exclude`, DOCX table alignment, `--summary-only` for every format, `--name-only` format output and session password stripping are covered.
+- `--version`/`-V` now report the 1.2.23 compile time from `build.rs` (`SOURCE_DATE_EPOCH` is honored for reproducible builds).
+
+Verification performed locally:
+
+```text
+cargo fmt --all                                      passed
+cargo clippy --release --workspace --all-targets -- -D warnings passed
+cargo test --release --workspace                     passed: 455 tests
+cargo build --release                                passed
+scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 failed
+```
+
+Release artifact: `target/release/diff-everything.exe`, 60,430,336 bytes (57.64 MiB), SHA-256 `1492D0BF14E370B7A57E0A41CFCE4608B42302B2709F596AEF7C1919D17F023D`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from the 1.2.23 source tree. Compile time: `2026-11-29 02:27:44 UTC`.
+
 ## Release Verification (v1.2.2 - Toyger)
 
 - Single top-level files larger than 2 MiB report byte-oriented progress while reading, with a background ticker that keeps the spinner moving during CPU-heavy parsing. Archives use two progress lines: the root file bar plus entry counter on top, and the actively unpacked ZIP entry byte bar below (nested archives replace the lower entry bar); directory comparisons keep their entry-count progress. Entries below 128 KiB skip the per-entry bar to avoid overhead on huge entry counts.
