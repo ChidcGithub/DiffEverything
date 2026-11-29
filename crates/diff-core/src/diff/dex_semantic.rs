@@ -234,7 +234,19 @@ impl DexSemanticModel {
             .iter()
             .map(|class| (class.descriptor.clone(), outer_identity(class)))
             .collect();
-        let enclosing = enclosing_identities(dex, mapping, &outer_identities);
+        let class_info: BTreeMap<String, ClassIdentityInfo> = built
+            .iter()
+            .map(|class| {
+                (
+                    class.descriptor.clone(),
+                    ClassIdentityInfo {
+                        structure_key: class.structure_key.clone(),
+                        capture_key: capture_key(class),
+                    },
+                )
+            })
+            .collect();
+        let enclosing = enclosing_identities(dex, mapping, &outer_identities, &class_info);
 
         let mut classes = BTreeMap::new();
         let mut keys_by_descriptor = BTreeMap::new();
@@ -285,11 +297,22 @@ const ENCLOSING_CLASS: &str = "Ldalvik/annotation/EnclosingClass;";
 const ENCLOSING_METHOD: &str = "Ldalvik/annotation/EnclosingMethod;";
 const INNER_CLASS: &str = "Ldalvik/annotation/InnerClass;";
 
+struct ClassIdentityInfo {
+    structure_key: String,
+    capture_key: String,
+}
+
 struct EnclosingCandidate {
     descriptor: String,
     outer_descriptor: String,
     method: String,
+    /// Address of the `new-instance` in the annotated enclosing method.
     site: Option<u32>,
+    /// Stable method reference plus address when the class is instantiated by
+    /// another method of the outer class.
+    fallback_site: Option<(String, u32)>,
+    structure_key: String,
+    capture_key: String,
     class_index: usize,
 }
 
@@ -302,6 +325,20 @@ fn outer_identity(class: &ClassSemantics) -> String {
             &hex_digest(class.structure_key.as_bytes())[..16]
         )
     }
+}
+
+/// Fields synthesized to capture the enclosing instance or local values are a
+/// stable discriminator between anonymous classes with identical methods.
+/// Field names are deliberately excluded because they are compiler-generated.
+fn capture_key(class: &ClassSemantics) -> String {
+    let mut captures: Vec<String> = class
+        .fields
+        .values()
+        .filter(|field| field.access_flags & SYNTHETIC_FLAG != 0)
+        .map(|field| format!("{}:0x{:x}", field.field_type, field.access_flags))
+        .collect();
+    captures.sort();
+    captures.join(",")
 }
 
 fn class_annotation<'a>(
@@ -333,13 +370,21 @@ fn enclosing_identities(
     dex: &DexFile,
     mapping: Option<&ProguardMapping>,
     outer_identities: &BTreeMap<String, String>,
+    class_info: &BTreeMap<String, ClassIdentityInfo>,
 ) -> BTreeMap<String, EnclosingIdentity> {
     let method_codes = method_code_map(dex);
+    let fallback_sites = outer_instantiation_sites(dex, &method_codes, mapping);
     let mut groups: BTreeMap<(String, String), Vec<EnclosingCandidate>> = BTreeMap::new();
     for (class_index, class_def) in dex.class_defs.iter().enumerate() {
-        let Some(candidate) =
-            enclosing_candidate(dex, class_def, class_index, mapping, &method_codes)
-        else {
+        let Some(candidate) = enclosing_candidate(
+            dex,
+            class_def,
+            class_index,
+            mapping,
+            &method_codes,
+            &fallback_sites,
+            class_info,
+        ) else {
             continue;
         };
         groups
@@ -350,8 +395,7 @@ fn enclosing_identities(
 
     let mut identities = BTreeMap::new();
     for ((outer_descriptor, method), mut candidates) in groups {
-        candidates
-            .sort_by_key(|candidate| (candidate.site.unwrap_or(u32::MAX), candidate.class_index));
+        order_candidates(&mut candidates);
         let outer = outer_identities
             .get(&outer_descriptor)
             .cloned()
@@ -370,12 +414,37 @@ fn enclosing_identities(
     identities
 }
 
+/// Order anonymous classes by stable evidence, never by definition order when
+/// anything else can distinguish them. The `new-instance` address in the
+/// enclosing method is strongest, followed by the same information from another
+/// method of the outer class, then class structure and captured fields. Class
+/// definition order is only the final tie-breaker for truly identical classes.
+fn order_candidates(candidates: &mut [EnclosingCandidate]) {
+    candidates.sort_by(|left, right| {
+        left.site
+            .is_none()
+            .cmp(&right.site.is_none())
+            .then_with(|| {
+                left.site
+                    .unwrap_or(u32::MAX)
+                    .cmp(&right.site.unwrap_or(u32::MAX))
+            })
+            .then_with(|| left.fallback_site.cmp(&right.fallback_site))
+            .then_with(|| left.structure_key.cmp(&right.structure_key))
+            .then_with(|| left.capture_key.cmp(&right.capture_key))
+            .then_with(|| left.descriptor.cmp(&right.descriptor))
+            .then_with(|| left.class_index.cmp(&right.class_index))
+    });
+}
+
 fn enclosing_candidate(
     dex: &DexFile,
     class_def: &ClassDefItem,
     class_index: usize,
     mapping: Option<&ProguardMapping>,
     method_codes: &BTreeMap<u32, &droidsaw_dex::decode::CodeItem>,
+    fallback_sites: &BTreeMap<(String, u32), (String, u32)>,
+    class_info: &BTreeMap<String, ClassIdentityInfo>,
 ) -> Option<EnclosingCandidate> {
     let descriptor = dex
         .get_type_descriptor(class_def.class_idx)
@@ -424,12 +493,26 @@ fn enclosing_candidate(
     };
     let site = enclosing_method
         .and_then(|index| new_instance_site(method_codes, index, class_def.class_idx));
-
+    let fallback_site = if site.is_none() {
+        fallback_sites
+            .get(&(outer_descriptor.clone(), class_def.class_idx.0))
+            .cloned()
+    } else {
+        None
+    };
+    let info = class_info.get(&descriptor);
     Some(EnclosingCandidate {
         descriptor,
         outer_descriptor,
         method,
         site,
+        fallback_site,
+        structure_key: info
+            .map(|info| info.structure_key.clone())
+            .unwrap_or_default(),
+        capture_key: info
+            .map(|info| info.capture_key.clone())
+            .unwrap_or_default(),
         class_index,
     })
 }
@@ -451,6 +534,48 @@ fn new_instance_site(
         })
         .map(|instruction| instruction.addr)
         .min()
+}
+
+/// Fallback instantiation sites when the annotated enclosing method does not
+/// contain the `new-instance` itself (for example, the class is created by a
+/// factory or static initializer in the outer class). The method reference is
+/// used instead of a method index so pool reordering does not change the order.
+/// Scanning all code once also keeps this linear for DEX files with many
+/// anonymous classes.
+fn outer_instantiation_sites(
+    dex: &DexFile,
+    method_codes: &BTreeMap<u32, &droidsaw_dex::decode::CodeItem>,
+    mapping: Option<&ProguardMapping>,
+) -> BTreeMap<(String, u32), (String, u32)> {
+    let mut sites: BTreeMap<(String, u32), (String, u32)> = BTreeMap::new();
+    for (method_index, code) in method_codes {
+        let Some(method) = dex.methods.get(*method_index as usize) else {
+            continue;
+        };
+        let Ok(outer_descriptor) = dex.get_type_descriptor(method.class_idx) else {
+            continue;
+        };
+        let reference = method_reference(dex, MethodIdx(*method_index), mapping)
+            .unwrap_or_else(|| format!("method#{method_index}"));
+        for instruction in &code.instructions {
+            if instruction.op != Opcode::NewInstance {
+                continue;
+            }
+            let Some(PoolIndex::Type(class_idx)) = instruction.pool_idx else {
+                continue;
+            };
+            let key = (outer_descriptor.to_string(), class_idx.0);
+            let candidate = (reference.clone(), instruction.addr);
+            match sites.get_mut(&key) {
+                Some(current) if candidate < *current => *current = candidate,
+                Some(_) => {}
+                None => {
+                    sites.insert(key, candidate);
+                }
+            }
+        }
+    }
+    sites
 }
 
 fn method_code_map(dex: &DexFile) -> BTreeMap<u32, &droidsaw_dex::decode::CodeItem> {

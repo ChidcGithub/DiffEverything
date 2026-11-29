@@ -236,23 +236,272 @@ fn is_block_end(mnemonic: &str) -> bool {
         || mnemonic.starts_with("tb")
 }
 
-fn normalize_instruction(instruction: &str) -> String {
-    let mut output = String::with_capacity(instruction.len());
-    let bytes = instruction.as_bytes();
-    let mut index = 0;
+/// Normalize layout-dependent addresses without erasing real integer
+/// immediates. Only direct control-flow targets, PC-relative references and
+/// absolute memory addresses are replaced; `mov eax, 0x12345678` and
+/// `[rax + 0x10]` keep their values.
+pub(crate) fn normalize_instruction(instruction: &str) -> String {
+    let instruction = instruction.trim();
+    if instruction.is_empty() {
+        return String::new();
+    }
+    let Some(split) = instruction.find(char::is_whitespace) else {
+        return instruction.to_string();
+    };
+    let (mnemonic, operands) = instruction.split_at(split);
+    let operands = operands.trim_start();
+    if operands.is_empty() {
+        return mnemonic.to_string();
+    }
+    let lower = mnemonic.to_ascii_lowercase();
+    let branch_target = branch_target_index(&lower);
+    let normalized = split_operands(operands)
+        .into_iter()
+        .enumerate()
+        .map(|(index, operand)| {
+            if branch_target == Some(index) {
+                normalize_branch_target(operand)
+            } else {
+                normalize_operand(operand)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{mnemonic} {normalized}")
+}
+
+fn branch_target_index(mnemonic: &str) -> Option<usize> {
+    if mnemonic == "cbz" || mnemonic == "cbnz" {
+        return Some(1);
+    }
+    if mnemonic == "tbz" || mnemonic == "tbnz" {
+        return Some(2);
+    }
+    if mnemonic == "adr" || mnemonic == "adrp" {
+        return Some(1);
+    }
+    (mnemonic == "call"
+        || mnemonic == "callq"
+        || mnemonic == "jmp"
+        || mnemonic == "jmpq"
+        || mnemonic.starts_with('j')
+        || mnemonic.starts_with("loop")
+        || mnemonic == "b"
+        || mnemonic == "bl"
+        || mnemonic == "blx"
+        || mnemonic.starts_with("b."))
+    .then_some(0)
+}
+
+fn split_operands(operands: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (index, character) in operands.char_indices() {
+        match character {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(operands[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(operands[start..].trim());
+    parts
+}
+
+fn normalize_branch_target(operand: &str) -> String {
+    let operand = operand.trim();
+    if operand.starts_with('*') || operand.starts_with('%') {
+        return normalize_operand(operand);
+    }
+    let token_end = operand.find(char::is_whitespace).unwrap_or(operand.len());
+    let token = &operand[..token_end];
+    if is_address_token(token) {
+        return format!("0xADDR{}", &operand[token_end..]);
+    }
+    normalize_operand(operand)
+}
+
+fn normalize_operand(operand: &str) -> String {
+    let operand = operand.trim();
+    if operand.is_empty() {
+        return String::new();
+    }
+    if let Some(normalized) = normalize_bracketed(operand) {
+        return normalized;
+    }
+    if let Some(normalized) = normalize_parenthesized(operand) {
+        return normalized;
+    }
+    if let Some(rest) = operand.strip_prefix('*') {
+        let rest = rest.trim();
+        if is_address_token(rest) {
+            return "*0xADDR".to_string();
+        }
+    }
+    if let Some((prefix, rest)) = operand.split_once(':')
+        && prefix
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        && is_address_token(rest)
+    {
+        return format!("{prefix}:0xADDR");
+    }
+    operand.to_string()
+}
+
+fn normalize_bracketed(operand: &str) -> Option<String> {
+    if !operand.contains('[') {
+        return None;
+    }
+    let mut output = String::with_capacity(operand.len());
+    let mut rest = operand;
+    while let Some(start) = rest.find('[') {
+        let (before, after) = rest.split_at(start);
+        output.push_str(before);
+        let end = after.find(']')?;
+        output.push('[');
+        output.push_str(&normalize_memory_text(&after[1..end]));
+        output.push(']');
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    Some(output)
+}
+
+fn normalize_parenthesized(operand: &str) -> Option<String> {
+    if !operand.contains('(') || !operand.contains(')') {
+        return None;
+    }
+    let mut inner = String::new();
+    let mut rest = operand;
+    let mut saw_group = false;
+    while let Some(start) = rest.find('(') {
+        let after = &rest[start + 1..];
+        let end = after.find(')')?;
+        inner.push_str(&after[..end]);
+        inner.push(' ');
+        rest = &after[end + 1..];
+        saw_group = true;
+    }
+    if !saw_group {
+        return None;
+    }
+    let lower = inner.to_ascii_lowercase();
+    if is_pc_relative(&lower) {
+        Some(replace_hex_numbers(operand, "0xREL"))
+    } else if !has_memory_register(&lower) {
+        Some(replace_hex_numbers(operand, "0xADDR"))
+    } else {
+        Some(operand.to_string())
+    }
+}
+
+fn normalize_memory_text(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if is_pc_relative(&lower) {
+        replace_hex_numbers(text, "0xREL")
+    } else if !has_memory_register(&lower) {
+        replace_hex_numbers(text, "0xADDR")
+    } else {
+        text.to_string()
+    }
+}
+
+fn is_pc_relative(text: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|token| matches!(token, "rip" | "eip" | "pc"))
+}
+
+fn has_memory_register(text: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            matches!(
+                token,
+                "rax"
+                    | "rbx"
+                    | "rcx"
+                    | "rdx"
+                    | "rsi"
+                    | "rdi"
+                    | "rbp"
+                    | "rsp"
+                    | "eax"
+                    | "ebx"
+                    | "ecx"
+                    | "edx"
+                    | "esi"
+                    | "edi"
+                    | "ebp"
+                    | "esp"
+                    | "ax"
+                    | "bx"
+                    | "cx"
+                    | "dx"
+                    | "si"
+                    | "di"
+                    | "bp"
+                    | "sp"
+                    | "rip"
+                    | "eip"
+                    | "ip"
+                    | "pc"
+                    | "lr"
+                    | "fp"
+            ) || token.strip_prefix('r').is_some_and(|rest| {
+                let rest = rest
+                    .strip_suffix('d')
+                    .or_else(|| rest.strip_suffix('w'))
+                    .or_else(|| rest.strip_suffix('b'))
+                    .unwrap_or(rest);
+                !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+            }) || token
+                .strip_prefix('x')
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                || token.strip_prefix('w').is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                })
+                || token.strip_prefix('v').is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                })
+        })
+}
+
+fn is_address_token(token: &str) -> bool {
+    let token = token.trim();
+    if let Some(hex) = token.strip_prefix("0x") {
+        return !hex.is_empty() && hex.chars().all(|character| character.is_ascii_hexdigit());
+    }
+    !token.is_empty()
+        && token.chars().any(|character| character.is_ascii_digit())
+        && token.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+fn replace_hex_numbers(text: &str, replacement: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'0' && bytes.get(index + 1) == Some(&b'x') && index + 6 <= bytes.len() {
+        if bytes[index] == b'0'
+            && bytes.get(index + 1) == Some(&b'x')
+            && (index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
+        {
             let digits = bytes[index + 2..]
                 .iter()
                 .take_while(|byte| byte.is_ascii_hexdigit())
                 .count();
-            if digits >= 4 {
-                output.push_str("0xADDR");
+            if digits > 0 {
+                output.push_str(replacement);
                 index += 2 + digits;
                 continue;
             }
         }
-        let character = instruction[index..].chars().next().unwrap_or('\u{fffd}');
+        let character = text[index..].chars().next().unwrap_or('\u{fffd}');
         output.push(character);
         index += character.len_utf8();
     }

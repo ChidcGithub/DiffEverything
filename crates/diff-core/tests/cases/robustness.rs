@@ -812,13 +812,17 @@ fn docx_parts_are_charged_against_the_expanded_budget() {
     fs::write(&left, &bytes).unwrap();
     fs::write(&right, &right_bytes).unwrap();
 
+    // Relaxing the per-file limit must not bypass the expanded-bytes budget:
+    // the part is reserved before decompression begins.
     let report = DiffEngine::new(DiffOptions {
+        max_file_bytes: diff_core::engine::UNLIMITED_FILE_BYTES,
         max_expanded_bytes: 100,
         ..DiffOptions::default()
     })
     .compare(&left, &right)
     .unwrap();
     assert_eq!(report.completeness, ComparisonCompleteness::Truncated);
+    assert_eq!(report.expanded_bytes, 0);
     assert!(
         report
             .warnings

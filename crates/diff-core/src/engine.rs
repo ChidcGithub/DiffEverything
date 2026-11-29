@@ -483,9 +483,11 @@ impl StreamEntries for SliceStream<'_> {
 /// Shared budget for the total unpacked bytes a comparison may produce.
 ///
 /// Every archive reader and decompressor charges the bytes it materializes.
-/// Charging is atomic so rayon workers cannot race past the cap; a worker may
-/// overshoot by at most one entry (it charges after reading), which the
-/// per-entry limit already bounds. Once the budget is spent it stays spent.
+/// Charging is atomic so rayon workers cannot race past the cap. Readers that
+/// know an entry's declared size reserve it before decompressing, then settle
+/// the reservation against the bytes actually produced; this prevents a large
+/// entry from being fully materialized before its cost is visible to other
+/// workers. Once the budget is spent it stays spent.
 #[derive(Debug)]
 pub struct ResourceBudget {
     max_expanded_bytes: u64,
@@ -540,10 +542,85 @@ impl ResourceBudget {
             .is_ok()
     }
 
+    /// Atomically reserves `bytes` of the budget before the caller starts
+    /// materializing data. The reservation counts towards `expanded_bytes`
+    /// while it is held; dropping the guard returns the unused portion after
+    /// the caller records the actual number of bytes produced.
+    #[allow(deprecated)]
+    pub fn reserve(&self, bytes: u64) -> Option<BudgetReservation<'_>> {
+        if self.is_exhausted() {
+            return None;
+        }
+        self.expanded_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current
+                    .checked_add(bytes)
+                    .filter(|total| *total <= self.max_expanded_bytes)
+            })
+            .ok()?;
+        Some(BudgetReservation {
+            budget: self,
+            reserved: bytes,
+            used: 0,
+        })
+    }
+
+    #[allow(deprecated)]
+    fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .expanded_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(bytes))
+            });
+    }
+
     /// Latches exhaustion and returns `true` only for the caller that first
     /// observed it, so the warning is emitted once across all workers.
     pub fn announce_exhaustion(&self) -> bool {
         !self.exhausted.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// An in-flight [`ResourceBudget`] reservation. The unused part of the
+/// reservation is returned automatically when this guard is dropped, including
+/// on error paths.
+#[derive(Debug)]
+pub struct BudgetReservation<'a> {
+    budget: &'a ResourceBudget,
+    reserved: u64,
+    used: u64,
+}
+
+impl BudgetReservation<'_> {
+    pub fn reserved(&self) -> u64 {
+        self.reserved
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// Records bytes that were actually materialized. Returns `false` if the
+    /// caller tries to exceed the reservation; nothing is recorded in that
+    /// case.
+    pub fn record(&mut self, bytes: u64) -> bool {
+        let Some(next) = self.used.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.reserved {
+            return false;
+        }
+        self.used = next;
+        true
+    }
+}
+
+impl Drop for BudgetReservation<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.reserved.saturating_sub(self.used));
     }
 }
 

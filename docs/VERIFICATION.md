@@ -6,6 +6,36 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Development Verification (unreleased, after v1.3.0)
+
+This follow-up tightens resource accounting and semantic normalization discovered after the 1.3.0 release:
+
+- Document-part reads in `Package::read` now read the ZIP entry's declared uncompressed size, atomically reserve that amount from the shared `ResourceBudget` (preferring one extra byte to detect a lying header, and falling back to the declared size when the entry exactly fits the remaining budget), read in bounded chunks without exceeding the reservation, and settle the unused reservation to the actual byte count. `Package::hash_entry` reserves the same way before hashing. A budget failure therefore happens before decompression or allocation, including when `--no-file-size-limit` relaxes the per-entry cap. A stream larger than its declared size is rejected instead of silently truncated whenever the probe byte is available.
+- Native disassembly normalization now replaces only direct control-flow targets, PC-relative references and absolute memory addresses. Integer immediates such as `mov eax, 0x12345678` and ordinary memory offsets such as `[rax + 0x1234]` are preserved, so immediate-only changes still change block and function hashes. The same normalizer is used for the textual disassembly diff.
+- `resources.arsc` entry offsets, entry headers, simple-value structures, complex-entry map tables and string-pool strings are checked against their owning chunk with checked arithmetic. Damaged tables can no longer read into a following chunk.
+- Anonymous/local DEX class ordering now prefers the annotated enclosing method's `new-instance` site, then a `new-instance` site from another outer-class method (stable method reference plus code offset), then the class structure fingerprint, captured synthetic fields, descriptor and finally definition order. A reordered DEX fixture verifies that class-definition order alone does not change identities.
+
+Verification performed locally:
+
+```text
+cargo fmt --all                                      passed
+cargo clippy --workspace --all-targets -- -D warnings passed
+cargo test --workspace                               passed: 490 tests
+cargo test --release --workspace                     passed: 490 tests
+cargo build --release                                passed
+scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 failed
+```
+
+Regression evidence:
+
+```text
+cargo test -p diff-core --lib package::tests         passed: 5 tests
+cargo test -p diff-core --lib arsc::tests            passed: 6 tests
+cargo test -p diff-core --lib native_semantic        passed: 8 tests
+cargo test -p diff-core --lib dex_semantic           passed: 5 tests
+cargo test -p diff-core --test integration docx_parts_are_charged passed: 1 test
+```
+
 ## Release Verification (v1.3.0 - Toyger)
 
 DiffEverything 1.3.0 makes APK/DEX comparison semantic rather than textual:

@@ -1,7 +1,7 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
 
-fn string_pool(strings: &[&str]) -> Vec<u8> {
+fn build_string_pool(strings: &[&str]) -> Vec<u8> {
     let header_size = 28usize;
     let mut offsets = Vec::new();
     let mut data = Vec::new();
@@ -30,8 +30,8 @@ fn string_pool(strings: &[&str]) -> Vec<u8> {
 }
 
 fn package(name: &str) -> Vec<u8> {
-    let type_pool = string_pool(&["string"]);
-    let key_pool = string_pool(&["app_name"]);
+    let type_pool = build_string_pool(&["string"]);
+    let key_pool = build_string_pool(&["app_name"]);
     let type_chunk = {
         let header_size = 84usize;
         let entry_count = 1usize;
@@ -97,7 +97,7 @@ fn table() -> Vec<u8> {
 }
 
 fn table_with(value: &str) -> Vec<u8> {
-    let values = string_pool(&[value]);
+    let values = build_string_pool(&[value]);
     let package = package("com.example");
     let size = 12 + values.len() + package.len();
     let mut out = Vec::with_capacity(size);
@@ -138,6 +138,126 @@ fn find_arsc(node: &crate::model::DiffNode) -> Option<&crate::model::DiffNode> {
         crate::model::DiffBody::Archive(archive) => archive.entries.iter().find_map(find_arsc),
         _ => None,
     }
+}
+
+fn simple_entry() -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&8u16.to_le_bytes()); // entry size
+    entry.extend_from_slice(&0u16.to_le_bytes()); // simple
+    entry.extend_from_slice(&0u32.to_le_bytes()); // key index
+    entry.extend_from_slice(&8u16.to_le_bytes()); // Res_value size
+    entry.push(0);
+    entry.push(0x10); // integer
+    entry.extend_from_slice(&42u32.to_le_bytes());
+    entry
+}
+
+fn complex_entry(map_entries: usize) -> Vec<u8> {
+    let mut entry = Vec::new();
+    entry.extend_from_slice(&16u16.to_le_bytes()); // entry size
+    entry.extend_from_slice(&RES_TABLE_ENTRY_FLAG_COMPLEX.to_le_bytes());
+    entry.extend_from_slice(&0u32.to_le_bytes()); // key index
+    entry.extend_from_slice(&0u32.to_le_bytes()); // parent
+    entry.extend_from_slice(&(map_entries as u32).to_le_bytes());
+    for index in 0..map_entries {
+        entry.extend_from_slice(&(index as u32).to_le_bytes()); // name
+        entry.extend_from_slice(&8u16.to_le_bytes()); // Res_value size
+        entry.push(0);
+        entry.push(0x10); // integer
+        entry.extend_from_slice(&(index as u32).to_le_bytes());
+    }
+    entry
+}
+
+fn type_chunk_with_entry(entry: &[u8], entry_offset: u32) -> Vec<u8> {
+    let header_size = 24usize;
+    let entries_start = header_size + 4;
+    let size = entries_start + entry.len();
+    let mut out = vec![0u8; header_size];
+    out[0..2].copy_from_slice(&RES_TABLE_TYPE_TYPE.to_le_bytes());
+    out[2..4].copy_from_slice(&(header_size as u16).to_le_bytes());
+    out[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    out[8] = 1; // type id
+    out[12..16].copy_from_slice(&1u32.to_le_bytes()); // entry count
+    out[16..20].copy_from_slice(&(entries_start as u32).to_le_bytes());
+    out.extend_from_slice(&entry_offset.to_le_bytes());
+    out.extend_from_slice(entry);
+    out
+}
+
+fn parse_single_type(bytes: &[u8], end: usize) -> Result<(), String> {
+    let mut resources = BTreeMap::new();
+    parse_type(
+        bytes,
+        Chunk {
+            start: 0,
+            kind: RES_TABLE_TYPE_TYPE,
+            header_size: 24,
+            end,
+        },
+        0x7f,
+        0,
+        "com.example",
+        &["string".to_string()],
+        &["app_name".to_string()],
+        &[],
+        &mut resources,
+    )
+}
+
+#[test]
+fn type_entry_must_start_inside_the_type_chunk() {
+    let entry = simple_entry();
+    let mut bytes = type_chunk_with_entry(&entry, entry.len() as u32);
+    let end = bytes.len();
+    // A following chunk contains a perfectly valid entry; the parser must not
+    // follow an out-of-range offset into it.
+    bytes.extend_from_slice(&entry);
+    let error = parse_single_type(&bytes, end).unwrap_err();
+    assert!(error.contains("entry header exceeds type chunk"), "{error}");
+}
+
+#[test]
+fn simple_value_must_end_inside_the_type_chunk() {
+    let entry = simple_entry();
+    let mut bytes = type_chunk_with_entry(&entry[..12], 0);
+    let end = bytes.len();
+    // The remaining four value bytes live in a following chunk.
+    bytes.extend_from_slice(&entry[12..]);
+    let error = parse_single_type(&bytes, end).unwrap_err();
+    assert!(error.contains("simple value exceeds type chunk"), "{error}");
+}
+
+#[test]
+fn complex_entry_map_must_end_inside_the_type_chunk() {
+    let entry = complex_entry(2);
+    let mut bytes = type_chunk_with_entry(&entry[..28], 0);
+    let end = bytes.len();
+    // The second map entry lives in a following chunk.
+    bytes.extend_from_slice(&entry[28..]);
+    let error = parse_single_type(&bytes, end).unwrap_err();
+    assert!(
+        error.contains("complex entry map exceeds type chunk"),
+        "{error}"
+    );
+}
+
+#[test]
+fn string_table_strings_are_limited_to_their_own_pool() {
+    let bytes = build_string_pool(&["hello"]);
+    // Header (28) plus one offset (4) plus the length byte and first character.
+    let end = 28 + 4 + 2;
+    let error = string_pool(
+        &bytes,
+        Chunk {
+            start: 0,
+            kind: RES_STRING_POOL_TYPE,
+            header_size: 28,
+            end,
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("truncated UTF-8 string"), "{error}");
 }
 
 #[test]

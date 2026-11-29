@@ -261,29 +261,7 @@ fn normalize_output(bytes: &[u8], max_lines: usize) -> (String, bool, usize) {
 
 fn normalize_line(line: &str) -> String {
     let stripped = strip_address(line);
-    replace_hex_addresses(&stripped)
-}
-
-fn replace_hex_addresses(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'0' && bytes.get(index + 1) == Some(&b'x') && index + 6 <= bytes.len() {
-            let digits = bytes[index + 2..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_hexdigit())
-                .count();
-            if digits >= 4 {
-                out.push_str("0xADDR");
-                index += 2 + digits;
-                continue;
-            }
-        }
-        out.push(bytes[index] as char);
-        index += 1;
-    }
-    out
+    native_semantic::normalize_instruction(&stripped)
 }
 
 fn strip_address(line: &str) -> String {

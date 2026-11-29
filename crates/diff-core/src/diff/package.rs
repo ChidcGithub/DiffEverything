@@ -62,24 +62,63 @@ impl<'a> Package<'a> {
     pub(crate) fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
         let mut archive = self.archive.borrow_mut();
         let mut entry = archive.by_name(name).map_err(|error| error.to_string())?;
-        if entry.size() > self.max_entry_bytes {
+        let declared = entry.size();
+        if declared > self.max_entry_bytes {
             return Err(format!(
                 "{name}: archive entry exceeds the detailed-diff limit"
             ));
         }
+        // Reserve before decompressing. Prefer one byte beyond the declared
+        // size so a lying header is detected; if the entry exactly fits the
+        // remaining budget, reserve the declared size itself so a legitimate
+        // exact fit still succeeds. Neither path reads past its reservation.
+        let probe_limit = declared
+            .checked_add(1)
+            .ok_or_else(|| format!("{name}: archive entry is too large"))?;
+        let (mut reservation, limit) = match &self.budget {
+            Some(budget) => match budget.reserve(probe_limit) {
+                Some(reservation) => (Some(reservation), probe_limit),
+                None => match budget.reserve(declared) {
+                    Some(reservation) => (Some(reservation), declared),
+                    None => {
+                        return Err(
+                            "expanded-bytes budget exhausted while reading document parts".into(),
+                        );
+                    }
+                },
+            },
+            None => (None, probe_limit),
+        };
+        let capacity =
+            usize::try_from(limit).map_err(|_| format!("{name}: archive entry is too large"))?;
         let mut data = Vec::new();
-        let mut limited = (&mut entry).take(self.max_entry_bytes.saturating_add(1));
-        limited
-            .read_to_end(&mut data)
-            .map_err(|error| error.to_string())?;
-        // The declared size is untrusted; check what was actually produced.
-        if data.len() as u64 > self.max_entry_bytes {
-            return Err(format!(
-                "{name}: archive entry exceeds the detailed-diff limit"
-            ));
+        data.try_reserve_exact(capacity)
+            .map_err(|error| format!("{name}: failed to reserve archive entry: {error}"))?;
+        let mut scratch = self.scratch.borrow_mut();
+        let mut limited = (&mut entry).take(limit);
+        let mut size = 0u64;
+        loop {
+            let remaining = limit.saturating_sub(size);
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(scratch.len() as u64) as usize;
+            let read = limited
+                .read(&mut scratch[..take])
+                .map_err(|error| error.to_string())?;
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&scratch[..read]);
+            size += read as u64;
+            // The declared size is untrusted; a larger stream must not
+            // silently truncate or consume budget beyond the reservation.
+            if size > declared {
+                return Err(format!("{name}: archive entry exceeds its declared size"));
+            }
         }
-        if let Some(budget) = &self.budget
-            && !budget.charge(data.len() as u64)
+        if let Some(reservation) = reservation.as_mut()
+            && !reservation.record(size)
         {
             return Err("expanded-bytes budget exhausted while reading document parts".into());
         }
@@ -121,20 +160,40 @@ impl<'a> Package<'a> {
             Ok(entry) => entry,
             Err(_) => return Ok(None),
         };
-        if entry.size() > self.max_entry_bytes {
+        let declared = entry.size();
+        if declared > self.max_entry_bytes {
             return Err(format!(
                 "{name}: archive entry exceeds the detailed-diff limit"
             ));
         }
+        // Reserve before touching the decompressor. The extra byte detects an
+        // entry whose stream is larger than its declared size; a legitimate
+        // entry that exactly exhausts the remaining budget falls back to a
+        // reservation of the declared size.
+        let probe_limit = declared
+            .checked_add(1)
+            .ok_or_else(|| format!("{name}: archive entry is too large"))?;
+        let (mut reservation, limit) = match &self.budget {
+            Some(budget) => match budget.reserve(probe_limit) {
+                Some(reservation) => (Some(reservation), probe_limit),
+                None => match budget.reserve(declared) {
+                    Some(reservation) => (Some(reservation), declared),
+                    None => {
+                        return Err(
+                            "expanded-bytes budget exhausted while hashing document media".into(),
+                        );
+                    }
+                },
+            },
+            None => (None, probe_limit),
+        };
         let mut scratch = self.scratch.borrow_mut();
         let mut hasher = Sha256::new();
         let mut size = 0u64;
         loop {
-            let remaining = self.max_entry_bytes.saturating_add(1).saturating_sub(size);
+            let remaining = limit.saturating_sub(size);
             if remaining == 0 {
-                return Err(format!(
-                    "{name}: archive entry exceeds the detailed-diff limit"
-                ));
+                break;
             }
             let take = remaining.min(scratch.len() as u64) as usize;
             let read = entry
@@ -145,14 +204,12 @@ impl<'a> Package<'a> {
             }
             hasher.update(&scratch[..read]);
             size += read as u64;
-            if size > self.max_entry_bytes {
-                return Err(format!(
-                    "{name}: archive entry exceeds the detailed-diff limit"
-                ));
+            if size > declared {
+                return Err(format!("{name}: archive entry exceeds its declared size"));
             }
         }
-        if let Some(budget) = &self.budget
-            && !budget.charge(size)
+        if let Some(reservation) = reservation.as_mut()
+            && !reservation.record(size)
         {
             return Err("expanded-bytes budget exhausted while hashing document media".into());
         }

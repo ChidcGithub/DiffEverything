@@ -163,6 +163,35 @@ fn resource_budget_charges_atomically_and_latches() {
 }
 
 #[test]
+fn resource_budget_reservations_are_atomic_and_return_unused_bytes() {
+    let budget = ResourceBudget::new(100);
+    let mut first = budget.reserve(60).expect("reservation");
+    assert_eq!(first.reserved(), 60);
+    assert_eq!(budget.expanded_bytes(), 60);
+
+    // A second reservation that would exceed the cap is rejected without
+    // changing the committed total.
+    assert!(budget.reserve(50).is_none());
+    assert_eq!(budget.expanded_bytes(), 60);
+
+    // Settling to the actual size returns the unused part of the reservation.
+    assert!(first.record(25));
+    assert!(!first.record(40));
+    drop(first);
+    assert_eq!(budget.expanded_bytes(), 25);
+
+    let second = budget.reserve(75).expect("reservation");
+    assert_eq!(budget.expanded_bytes(), 100);
+    drop(second);
+    assert_eq!(budget.expanded_bytes(), 25);
+
+    let third = budget.reserve(75).expect("reservation");
+    assert!(budget.reserve(1).is_none());
+    drop(third);
+    assert_eq!(budget.expanded_bytes(), 25);
+}
+
+#[test]
 fn cab_reader_stops_when_the_expanded_budget_is_spent() {
     let bytes = fs::read(fixture("cab/old.cab")).unwrap();
     let mut ctx = Ctx {
