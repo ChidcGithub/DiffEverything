@@ -14,6 +14,8 @@ fn text_node() -> DiffNode {
             encoding_right: "utf-8".into(),
             left_lines: 2,
             right_lines: 2,
+            left_final_newline: true,
+            right_final_newline: true,
             byte_difference_ratio: 0.0,
             added_lines: 1,
             removed_lines: 1,

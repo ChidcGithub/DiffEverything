@@ -281,16 +281,19 @@ fn merge_by_id(
         match (ours_cell, theirs_cell) {
             (None, None) => {}
             (None, Some(theirs_cell)) => {
+                // We deleted the cell. If theirs is unchanged, honor the
+                // deletion; a delete-versus-edit is a conflict, so keep the
+                // edited cell and mark the merge dirty.
                 if !cell_equal(base_cell, theirs_cell) {
+                    merged.insert(id.clone(), theirs_cell.value.clone());
                     clean = false;
                 }
-                merged.insert(id.clone(), theirs_cell.value.clone());
             }
             (Some(ours_cell), None) => {
                 if !cell_equal(base_cell, ours_cell) {
+                    merged.insert(id.clone(), ours_cell.value.clone());
                     clean = false;
                 }
-                merged.insert(id.clone(), ours_cell.value.clone());
             }
             (Some(ours_cell), Some(theirs_cell)) => {
                 let (cell, cell_clean) = merge_cell(base_cell, ours_cell, theirs_cell)?;

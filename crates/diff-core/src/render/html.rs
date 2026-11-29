@@ -1,8 +1,18 @@
 use crate::model::*;
-use crate::render::{display_node_label, human_size, marker_for, summary_parts, truncate_chars};
+use crate::render::{
+    changed_entries, display_node_label, human_size, marker_for, summary_parts, truncate_chars,
+};
 use std::fmt::Write;
 
 pub fn render(report: &DiffReport) -> String {
+    render_impl(report, false)
+}
+
+pub fn render_summary(report: &DiffReport) -> String {
+    render_impl(report, true)
+}
+
+fn render_impl(report: &DiffReport, summary_only: bool) -> String {
     let mut out = String::new();
     out.push_str(
         r#"<!doctype html>
@@ -164,29 +174,47 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
     let _ = write!(out, "<span class=\"pill\">{} ms</span>", report.elapsed_ms);
     out.push_str("</div>\n");
 
-    match &report.root.body {
-        DiffBody::Directory(_) | DiffBody::Archive(_) => {
-            out.push_str("<section class=\"card\">\n<h2>Comparison</h2>\n");
-            render_body(&report.root, &mut out);
-            out.push_str("</section>\n");
-        }
-        _ => {
-            out.push_str("<section class=\"card\">\n");
-            let _ = writeln!(
-                out,
-                "<h2>{}</h2>",
-                if report.root.label.is_empty() {
-                    "Diff".to_string()
-                } else {
-                    esc(&report.root.label)
-                }
+    if summary_only {
+        let entries = changed_entries(&report.root);
+        if !entries.is_empty() {
+            out.push_str(
+                "<section class=\"card\">\n<h2>Changed paths</h2>\n<ul class=\"changes\">\n",
             );
-            render_body(&report.root, &mut out);
-            out.push_str("</section>\n");
+            for (marker, path) in entries {
+                let path = if path == "<root>" {
+                    format!("{} -> {}", esc(&report.left.path), esc(&report.right.path))
+                } else {
+                    esc(&path)
+                };
+                let _ = writeln!(out, "<li><code>{marker}</code> {path}</li>");
+            }
+            out.push_str("</ul>\n</section>\n");
+        }
+    } else {
+        match &report.root.body {
+            DiffBody::Directory(_) | DiffBody::Archive(_) => {
+                out.push_str("<section class=\"card\">\n<h2>Comparison</h2>\n");
+                render_body(&report.root, &mut out);
+                out.push_str("</section>\n");
+            }
+            _ => {
+                out.push_str("<section class=\"card\">\n");
+                let _ = writeln!(
+                    out,
+                    "<h2>{}</h2>",
+                    if report.root.label.is_empty() {
+                        "Diff".to_string()
+                    } else {
+                        esc(&report.root.label)
+                    }
+                );
+                render_body(&report.root, &mut out);
+                out.push_str("</section>\n");
+            }
         }
     }
 
-    if let Some(decompiled) = &report.decompiled {
+    if !summary_only && let Some(decompiled) = &report.decompiled {
         out.push_str("<section class=\"card\">\n<h2>Decompiled code</h2>\n");
         let _ = writeln!(
             out,

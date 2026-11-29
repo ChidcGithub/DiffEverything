@@ -1,5 +1,7 @@
 use crate::model::*;
-use crate::render::{display_node_label, display_path};
+use crate::render::{
+    changed_entries, display_node_label, display_path, sanitize_controls, summary_parts,
+};
 use std::fmt::Write;
 
 /// GNU-style unified output for text nodes. Non-text leaves get a short
@@ -28,7 +30,15 @@ pub fn render(report: &DiffReport) -> String {
                     TextTag::Delete => '-',
                     TextTag::Insert => '+',
                 };
-                let _ = writeln!(out, "{prefix}{}", line.text);
+                write_unified_line(
+                    &mut out,
+                    line,
+                    prefix,
+                    decompiled.text.left_lines,
+                    decompiled.text.right_lines,
+                    decompiled.text.left_final_newline,
+                    decompiled.text.right_final_newline,
+                );
             }
         }
     }
@@ -42,6 +52,53 @@ pub fn render(report: &DiffReport) -> String {
         }
     }
     out
+}
+
+pub fn render_summary(report: &DiffReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# DiffEverything summary");
+    let _ = writeln!(out, "# status: {}", report.status.label());
+    let _ = writeln!(
+        out,
+        "# {}",
+        sanitize_controls(&summary_parts(&report.summary).join(" | "))
+    );
+    let entries = changed_entries(&report.root);
+    if !entries.is_empty() {
+        let _ = writeln!(out, "# changed paths:");
+        for (marker, path) in entries {
+            if path == "<root>" {
+                let _ = writeln!(
+                    out,
+                    "# {marker} {} -> {}",
+                    sanitize_controls(&report.left.path),
+                    sanitize_controls(&report.right.path)
+                );
+            } else {
+                let _ = writeln!(out, "# {marker} {}", sanitize_controls(&path));
+            }
+        }
+    }
+    out
+}
+
+fn write_unified_line(
+    out: &mut String,
+    line: &TextLine,
+    prefix: char,
+    left_lines: usize,
+    right_lines: usize,
+    left_final_newline: bool,
+    right_final_newline: bool,
+) {
+    let _ = writeln!(out, "{prefix}{}", line.text);
+    let old_missing =
+        line.tag != TextTag::Insert && line.old_lineno == Some(left_lines) && !left_final_newline;
+    let new_missing =
+        line.tag != TextTag::Delete && line.new_lineno == Some(right_lines) && !right_final_newline;
+    if old_missing || new_missing {
+        let _ = writeln!(out, "\\ No newline at end of file");
+    }
 }
 
 fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
@@ -71,7 +128,15 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
                         TextTag::Delete => '-',
                         TextTag::Insert => '+',
                     };
-                    let _ = writeln!(out, "{prefix}{}", line.text);
+                    write_unified_line(
+                        out,
+                        line,
+                        prefix,
+                        diff.left_lines,
+                        diff.right_lines,
+                        diff.left_final_newline,
+                        diff.right_final_newline,
+                    );
                 }
             }
         }
@@ -149,7 +214,15 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
                     TextTag::Delete => '-',
                     TextTag::Insert => '+',
                 };
-                let _ = writeln!(out, "{prefix}{}", line.text);
+                write_unified_line(
+                    out,
+                    line,
+                    prefix,
+                    decompiled.text.left_lines,
+                    decompiled.text.right_lines,
+                    decompiled.text.left_final_newline,
+                    decompiled.text.right_final_newline,
+                );
             }
         }
     }

@@ -545,6 +545,9 @@ pub struct TextDiff {
     pub left_lines: usize,
     #[serde(default)]
     pub right_lines: usize,
+    /// Whether the original side ended with a line terminator.
+    pub left_final_newline: bool,
+    pub right_final_newline: bool,
     /// Average fraction of raw bytes changed on each side.
     #[serde(default)]
     pub byte_difference_ratio: f64,
@@ -704,7 +707,12 @@ pub struct DocumentDiff {
     /// Rendered/visual artifacts produced for this document, when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual: Option<DocumentVisual>,
+    /// True when the display cap omitted detail.
     pub truncated: bool,
+    /// True when an input part could not be compared at all (for example an
+    /// oversized media entry). Unlike `truncated`, this is never display-only.
+    #[serde(default)]
+    pub input_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -785,6 +793,9 @@ pub struct PresentationDiff {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slides: Vec<SlideChange>,
     pub truncated: bool,
+    /// True when a slide part could not be compared at all.
+    #[serde(default)]
+    pub input_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

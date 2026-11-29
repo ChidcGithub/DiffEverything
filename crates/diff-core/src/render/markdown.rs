@@ -1,25 +1,34 @@
 use crate::model::*;
 use crate::render::{
-    display_node_label, display_path, display_title, human_size, summary_parts, truncate_chars,
+    changed_entries, display_node_label, display_path, display_title, human_size, summary_parts,
+    truncate_chars,
 };
 use std::fmt::Write;
 
 pub fn render(report: &DiffReport) -> String {
+    render_impl(report, false)
+}
+
+pub fn render_summary(report: &DiffReport) -> String {
+    render_impl(report, true)
+}
+
+fn render_impl(report: &DiffReport, summary_only: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# DiffEverything report\n");
     let _ = writeln!(out, "| Field | Value |");
     let _ = writeln!(out, "|---|---|");
     let _ = writeln!(
         out,
-        "| Left | `{}` ({} , {}) |",
-        report.left.path,
+        "| Left | {} ({} , {}) |",
+        inline_code(&report.left.path),
         report.left.kind.label(),
         human_size(report.left.size)
     );
     let _ = writeln!(
         out,
-        "| Right | `{}` ({} , {}) |",
-        report.right.path,
+        "| Right | {} ({} , {}) |",
+        inline_code(&report.right.path),
         report.right.kind.label(),
         human_size(report.right.size)
     );
@@ -40,9 +49,28 @@ pub fn render(report: &DiffReport) -> String {
         summary_parts(&report.summary).join(" | ")
     );
 
-    render_node(&report.root, 2, &mut out);
+    if summary_only {
+        let entries = changed_entries(&report.root);
+        if !entries.is_empty() {
+            let _ = writeln!(out, "\n## Changed paths\n");
+            for (marker, path) in entries {
+                if path == "<root>" {
+                    let _ = writeln!(
+                        out,
+                        "- `{marker}` {} -> {}",
+                        inline_code(&report.left.path),
+                        inline_code(&report.right.path)
+                    );
+                } else {
+                    let _ = writeln!(out, "- `{marker}` {}", escape_inline(&path));
+                }
+            }
+        }
+    } else {
+        render_node(&report.root, 2, &mut out);
+    }
 
-    if let Some(decompiled) = &report.decompiled {
+    if !summary_only && let Some(decompiled) = &report.decompiled {
         let _ = writeln!(out, "\n## Decompiled code\n");
         let _ = writeln!(
             out,
@@ -81,6 +109,36 @@ pub fn render(report: &DiffReport) -> String {
 /// Write a fenced code block whose fence is longer than every backtick run
 /// that could close the block. A context line containing ``` otherwise
 /// terminates the fence and lets untrusted content escape into Markdown/HTML.
+/// Escape HTML metacharacters in text that Markdown renderers treat as raw
+/// inline HTML (headings, bold labels, list items).
+fn escape_inline(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Wrap arbitrary text in an inline code span using a backtick delimiter that
+/// cannot be closed by backticks inside the text.
+fn inline_code(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    let fence = "`".repeat((longest + 1).max(1));
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
 fn write_fenced(out: &mut String, language: &str, content: &str) {
     let mut width = 3usize;
     for line in content.lines() {
@@ -103,7 +161,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
     let heading = "#".repeat(level.min(6));
     match &node.body {
         DiffBody::Text(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "{} diff: **+{} / -{}** lines{}",
@@ -133,7 +195,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             out.push('\n');
         }
         DiffBody::Tokens(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Syntax token diff ({}): **+{} / -{}** tokens{}",
@@ -156,7 +222,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             out.push('\n');
         }
         DiffBody::Tree(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Syntax tree diff ({}): **+{} / -{} / ~{} / >{}** nodes{}",
@@ -184,7 +254,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Notebook(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Notebook: **{} -> {} cells**, +{} -{} ~{} moved {}{}",
@@ -237,7 +311,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Structured(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "{} changes: **{}**{}",
@@ -261,20 +339,24 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 };
                 let _ = writeln!(
                     out,
-                    "- `{marker}` **{}** (`{verb}`){}: `{}`",
-                    change.path,
+                    "- `{marker}` **{}** (`{verb}`){}: {}",
+                    escape_inline(&change.path),
                     if change.breaking {
                         " **[breaking]**"
                     } else {
                         ""
                     },
-                    truncate_chars(&value, 300)
+                    inline_code(&truncate_chars(&value, 300))
                 );
             }
             let _ = writeln!(out);
         }
         DiffBody::Document(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Document diff: **{}**, {} block(s), {} table(s), {} media change(s){}",
@@ -355,7 +437,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             }
         }
         DiffBody::Presentation(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Presentation diff: **{}**, {} -> {} slide(s), +{} / -{} / moved {}{}",
@@ -399,7 +485,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             }
         }
         DiffBody::Table(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Table diff: **{} -> {} rows**, {} changed row(s){}",
@@ -450,14 +540,18 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 let _ = writeln!(
                     out,
                     "- `{marker}` **{}** (`{verb}`): {}",
-                    row.key,
-                    truncate_chars(&cells.join("; "), 500)
+                    escape_inline(&row.key),
+                    escape_inline(&truncate_chars(&cells.join("; "), 500))
                 );
             }
             let _ = writeln!(out);
         }
         DiffBody::Workbook(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Workbook diff: **{} sheet(s)**, {} changed cell(s){}",
@@ -606,7 +700,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Image(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "- Dimensions: {}x{} -> {}x{}",
@@ -650,7 +748,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Audio(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "- Format: {} → {}",
@@ -720,7 +822,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Binary(diff) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(out, "- Size: {} -> {} bytes", diff.left_len, diff.right_len);
             let _ = writeln!(out, "- Differing bytes: **{}**", diff.differing_bytes);
             if let Some(first) = diff.first_difference {
@@ -752,7 +858,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Directory(directory) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "Directory: **{}** entries{}",
@@ -767,7 +877,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(out);
         }
         DiffBody::Archive(archive) => {
-            let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
             let _ = writeln!(
                 out,
                 "{} archive: **{}** entries{}",
@@ -790,7 +904,7 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(
                 out,
                 "- `{marker}` **{}** — {} ({}, {})",
-                display_path(&node.label),
+                escape_inline(&display_path(&node.label)),
                 side,
                 info.kind.label(),
                 human_size(info.size)
@@ -810,7 +924,7 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(
                 out,
                 "- `{marker}` **{}** — {note} ({})",
-                display_node_label(node),
+                escape_inline(&display_node_label(node)),
                 info.kind.label()
             );
         }
@@ -818,8 +932,8 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(
                 out,
                 "{heading} {}\n\n> Unsupported: {}\n",
-                display_path(&node.label),
-                info.note
+                escape_inline(&display_path(&node.label)),
+                escape_inline(&info.note)
             );
         }
     }

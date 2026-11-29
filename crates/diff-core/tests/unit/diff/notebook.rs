@@ -179,6 +179,68 @@ fn merge_preserves_ours_cell_order() {
 }
 
 #[test]
+fn honors_one_sided_cell_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = write_notebook(
+        dir.path(),
+        "base.ipynb",
+        vec![
+            notebook_cell("a", "markdown", "a\n"),
+            notebook_cell("b", "markdown", "b\n"),
+        ],
+    );
+    let ours = write_notebook(
+        dir.path(),
+        "ours.ipynb",
+        vec![notebook_cell("a", "markdown", "a\n")],
+    );
+    let theirs = write_notebook(
+        dir.path(),
+        "theirs.ipynb",
+        vec![
+            notebook_cell("a", "markdown", "a\n"),
+            notebook_cell("b", "markdown", "b\n"),
+        ],
+    );
+    let merged = merge_notebooks(&base, &ours, &theirs).unwrap();
+    assert!(merged.clean);
+    let value: Value = serde_json::from_str(&merged.text).unwrap();
+    assert_eq!(value["cells"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn delete_versus_edit_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = write_notebook(
+        dir.path(),
+        "base.ipynb",
+        vec![
+            notebook_cell("a", "markdown", "a\n"),
+            notebook_cell("b", "markdown", "b\n"),
+        ],
+    );
+    let ours = write_notebook(
+        dir.path(),
+        "ours.ipynb",
+        vec![notebook_cell("a", "markdown", "a\n")],
+    );
+    let theirs = write_notebook(
+        dir.path(),
+        "theirs.ipynb",
+        vec![
+            notebook_cell("a", "markdown", "a\n"),
+            notebook_cell("b", "markdown", "b changed\n"),
+        ],
+    );
+    let merged = merge_notebooks(&base, &ours, &theirs).unwrap();
+    assert!(!merged.clean);
+    let value: Value = serde_json::from_str(&merged.text).unwrap();
+    let cells = value["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 2);
+    assert!(cells[1]["source"].to_string().contains("b changed"));
+}
+
+#[test]
 fn merges_non_conflicting_cells() {
     let dir = tempfile::tempdir().unwrap();
     let base = write_notebook(

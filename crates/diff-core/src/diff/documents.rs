@@ -755,6 +755,7 @@ pub fn compare_mixed_documents_with_budget(
         media: Vec::new(),
         visual: None,
         truncated: left_doc.truncated || right_doc.truncated,
+        input_truncated: false,
     })
 }
 
@@ -824,7 +825,7 @@ fn parse_mixed_side(
         }
         crate::model::FileKind::Pptx => {
             let package = Package::with_limits(bytes, Some(budget.clone()), max_entry_bytes)?;
-            let (slides, truncated) = parse_pptx_slides(&package, max_blocks)?;
+            let (slides, truncated, input_truncated) = parse_pptx_slides(&package, max_blocks)?;
             let mut blocks = Vec::new();
             let mut tables = Vec::new();
             for (index, slide) in slides.iter().enumerate() {
@@ -864,7 +865,7 @@ fn parse_mixed_side(
                 blocks,
                 tables,
                 metadata: BTreeMap::new(),
-                truncated,
+                truncated: truncated || input_truncated,
             })
         }
         crate::model::FileKind::Odp => {
@@ -894,21 +895,21 @@ pub fn compare_odf_documents_with_budget(
     max_entry_bytes: u64,
 ) -> std::result::Result<DocumentDiff, String> {
     let (left_result, right_result) = rayon::join(
-        || -> std::result::Result<(ParsedOdf, MediaHashes), String> {
+        || -> std::result::Result<(ParsedOdf, MediaHashes, bool), String> {
             let package = Package::with_limits(left, Some(budget.clone()), max_entry_bytes)?;
             let parsed = parse_odf_document(&package, format, max_blocks)?;
-            let media = media_hashes(&package, "Pictures/")?;
-            Ok((parsed, media))
+            let (media, incomplete) = media_hashes(&package, "Pictures/")?;
+            Ok((parsed, media, incomplete))
         },
-        || -> std::result::Result<(ParsedOdf, MediaHashes), String> {
+        || -> std::result::Result<(ParsedOdf, MediaHashes, bool), String> {
             let package = Package::with_limits(right, Some(budget.clone()), max_entry_bytes)?;
             let parsed = parse_odf_document(&package, format, max_blocks)?;
-            let media = media_hashes(&package, "Pictures/")?;
-            Ok((parsed, media))
+            let (media, incomplete) = media_hashes(&package, "Pictures/")?;
+            Ok((parsed, media, incomplete))
         },
     );
-    let (left_doc, left_media) = left_result?;
-    let (right_doc, right_media) = right_result?;
+    let (left_doc, left_media, left_incomplete) = left_result?;
+    let (right_doc, right_media, right_incomplete) = right_result?;
     Ok(DocumentDiff {
         format: format.to_string(),
         left_pages: None,
@@ -919,6 +920,7 @@ pub fn compare_odf_documents_with_budget(
         media: compare_media_maps(&left_media, &right_media, "image"),
         visual: None,
         truncated: left_doc.truncated || right_doc.truncated,
+        input_truncated: left_incomplete || right_incomplete,
     })
 }
 
@@ -1180,6 +1182,7 @@ fn compare_page_blocks(
         media: Vec::new(),
         visual: None,
         truncated: false,
+        input_truncated: false,
     })
 }
 
@@ -1273,21 +1276,21 @@ pub fn compare_docx_documents_with_budget(
     max_entry_bytes: u64,
 ) -> std::result::Result<DocumentDiff, String> {
     let (left_result, right_result) = rayon::join(
-        || -> std::result::Result<(ParsedDocx, MediaHashes), String> {
+        || -> std::result::Result<(ParsedDocx, MediaHashes, bool), String> {
             let package = Package::with_limits(left, Some(budget.clone()), max_entry_bytes)?;
             let parsed = parse_docx(&package, max_blocks, max_table_rows)?;
-            let media = media_hashes(&package, "word/media/")?;
-            Ok((parsed, media))
+            let (media, incomplete) = media_hashes(&package, "word/media/")?;
+            Ok((parsed, media, incomplete))
         },
-        || -> std::result::Result<(ParsedDocx, MediaHashes), String> {
+        || -> std::result::Result<(ParsedDocx, MediaHashes, bool), String> {
             let package = Package::with_limits(right, Some(budget.clone()), max_entry_bytes)?;
             let parsed = parse_docx(&package, max_blocks, max_table_rows)?;
-            let media = media_hashes(&package, "word/media/")?;
-            Ok((parsed, media))
+            let (media, incomplete) = media_hashes(&package, "word/media/")?;
+            Ok((parsed, media, incomplete))
         },
     );
-    let (left_doc, left_media) = left_result?;
-    let (right_doc, right_media) = right_result?;
+    let (left_doc, left_media, left_incomplete) = left_result?;
+    let (right_doc, right_media, right_incomplete) = right_result?;
     let blocks = compare_blocks(&left_doc.blocks, &right_doc.blocks);
     let tables = compare_docx_tables(&left_doc.tables, &right_doc.tables, max_table_rows);
     let media = compare_media_maps(&left_media, &right_media, "image");
@@ -1301,6 +1304,7 @@ pub fn compare_docx_documents_with_budget(
         media,
         visual: None,
         truncated: left_doc.truncated || right_doc.truncated,
+        input_truncated: left_incomplete || right_incomplete,
     })
 }
 
@@ -1936,21 +1940,30 @@ fn rows_to_csv(rows: &[Vec<String>]) -> Vec<u8> {
     writer.into_inner().unwrap_or_default()
 }
 
-fn media_hashes(package: &Package<'_>, prefix: &str) -> std::result::Result<MediaHashes, String> {
+fn media_hashes(
+    package: &Package<'_>,
+    prefix: &str,
+) -> std::result::Result<(MediaHashes, bool), String> {
     let mut hashes = MediaHashes::new();
+    let mut incomplete = false;
     for name in package.names.iter().filter(|name| name.starts_with(prefix)) {
         match package.hash_entry(name) {
             Ok(Some((hash, size))) => {
                 hashes.insert(name.clone(), (hash, size));
             }
-            Ok(None) => {}
+            Ok(None) => incomplete = true,
             Err(error) if error.contains("expanded-bytes budget exhausted") => {
                 return Err(error);
             }
-            Err(_) => {}
+            Err(_) => {
+                // A media entry could not be materialized (size limit or
+                // read error). Keep the rest comparable but mark the document
+                // incomplete so an all-equal result exits 3 instead of 0.
+                incomplete = true;
+            }
         }
     }
-    Ok(hashes)
+    Ok((hashes, incomplete))
 }
 
 fn compare_media_maps(
@@ -2030,8 +2043,8 @@ pub fn compare_pptx_documents_with_budget(
             parse_pptx_slides(&package, max_slides)
         },
     );
-    let (left_slides, left_truncated) = left_result?;
-    let (right_slides, right_truncated) = right_result?;
+    let (left_slides, left_truncated, left_input_truncated) = left_result?;
+    let (right_slides, right_truncated, right_input_truncated) = right_result?;
     let left_keys: Vec<String> = left_slides.iter().map(slide_fingerprint).collect();
     let right_keys: Vec<String> = right_slides.iter().map(slide_fingerprint).collect();
     let (left_match, right_match, moved) = align_keys(&left_keys, &right_keys);
@@ -2155,15 +2168,17 @@ pub fn compare_pptx_documents_with_budget(
         slides_moved,
         slides,
         truncated: left_truncated || right_truncated,
+        input_truncated: left_input_truncated || right_input_truncated,
     })
 }
 
 fn parse_pptx_slides(
     package: &Package<'_>,
     max_slides: usize,
-) -> std::result::Result<(Vec<ParsedSlide>, bool), String> {
+) -> std::result::Result<(Vec<ParsedSlide>, bool, bool), String> {
     let order = slide_part_order(package)?;
     let truncated = order.len() > max_slides;
+    let mut media_incomplete = false;
     let mut slides = Vec::new();
     for (index, (part, hidden)) in order.iter().take(max_slides).enumerate() {
         let xml = package.read_text(part)?;
@@ -2178,9 +2193,12 @@ fn parse_pptx_slides(
                 && let Some(target) = rels.get(media)
             {
                 let target = resolve_part_path(base, target);
-                if let Ok(data) = package.read(&target) {
-                    shape.media_sha256 = Some(hex_digest(&data));
-                    shape.media_size = Some(data.len() as u64);
+                match package.read(&target) {
+                    Ok(data) => {
+                        shape.media_sha256 = Some(hex_digest(&data));
+                        shape.media_size = Some(data.len() as u64);
+                    }
+                    Err(_) => media_incomplete = true,
                 }
                 shape.media = Some(target);
             }
@@ -2209,7 +2227,7 @@ fn parse_pptx_slides(
             layout,
         });
     }
-    Ok((slides, truncated))
+    Ok((slides, truncated, media_incomplete))
 }
 
 fn slide_relationships(
@@ -2649,33 +2667,46 @@ fn compare_shapes(
                     .ok(),
                     _ => None,
                 };
-                let media = match (
-                    &left_shape.media_sha256,
-                    &right_shape.media_sha256,
-                    &left_shape.media,
-                    &right_shape.media,
-                ) {
-                    (left_hash, right_hash, _, _)
-                        if left_hash.is_some() || right_hash.is_some() =>
-                    {
-                        if left_hash == right_hash {
-                            None
-                        } else {
-                            Some(MediaChange {
-                                path: right_shape
-                                    .media
-                                    .clone()
-                                    .or_else(|| left_shape.media.clone())
-                                    .unwrap_or_else(|| name.to_string()),
-                                kind: right_shape.kind.clone(),
-                                left_sha256: left_hash.clone(),
-                                right_sha256: right_hash.clone(),
-                                left_size: left_shape.media_size,
-                                right_size: right_shape.media_size,
-                            })
+                let media_path = right_shape
+                    .media
+                    .clone()
+                    .or_else(|| left_shape.media.clone())
+                    .unwrap_or_else(|| name.to_string());
+                let media = if left_shape.media != right_shape.media {
+                    Some(MediaChange {
+                        path: media_path,
+                        kind: right_shape.kind.clone(),
+                        left_sha256: left_shape.media_sha256.clone(),
+                        right_sha256: right_shape.media_sha256.clone(),
+                        left_size: left_shape.media_size,
+                        right_size: right_shape.media_size,
+                    })
+                } else {
+                    match (&left_shape.media_sha256, &right_shape.media_sha256) {
+                        (left_hash, right_hash) if left_hash.is_some() || right_hash.is_some() => {
+                            if left_hash == right_hash {
+                                None
+                            } else {
+                                Some(MediaChange {
+                                    path: media_path,
+                                    kind: right_shape.kind.clone(),
+                                    left_sha256: left_hash.clone(),
+                                    right_sha256: right_hash.clone(),
+                                    left_size: left_shape.media_size,
+                                    right_size: right_shape.media_size,
+                                })
+                            }
                         }
+                        _ if left_shape.media_size != right_shape.media_size => Some(MediaChange {
+                            path: media_path,
+                            kind: right_shape.kind.clone(),
+                            left_sha256: None,
+                            right_sha256: None,
+                            left_size: left_shape.media_size,
+                            right_size: right_shape.media_size,
+                        }),
+                        _ => None,
                     }
-                    _ => None,
                 };
                 let geometry = (left_shape.geometry != right_shape.geometry).then(|| FieldChange {
                     path: format!("{path}/geometry"),

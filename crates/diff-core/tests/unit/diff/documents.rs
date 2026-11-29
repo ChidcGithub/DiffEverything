@@ -60,6 +60,26 @@ fn shape(name: &str, text: &str) -> ParsedShape {
 }
 
 #[test]
+fn oversized_docx_media_marks_the_document_incomplete() {
+    let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>same</w:t></w:r></w:p></w:body></w:document>"#;
+    let media = "x".repeat(4096);
+    let docx = build_zip(&[
+        ("word/document.xml", document),
+        ("word/media/big.bin", &media),
+    ]);
+    let diff = compare_docx_documents_with_budget(
+        &docx,
+        &docx,
+        100,
+        100,
+        Arc::new(ResourceBudget::new(1024 * 1024)),
+        1024,
+    )
+    .unwrap();
+    assert!(diff.input_truncated, "{diff:?}");
+}
+
+#[test]
 fn duplicate_shape_names_keep_every_occurrence() {
     let left = vec![shape("Dup", "Title\nOld body"), shape("Dup", "same")];
     let right = vec![shape("Dup", "Title\nNew body"), shape("Dup", "same")];

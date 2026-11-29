@@ -248,6 +248,27 @@ fn full_detail_without_yes_skips_decompile_when_noninteractive() {
 }
 
 #[test]
+fn binary_three_way_merge_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_path = dir.path().join("merged.bin");
+    let output = run_str(&[
+        "--base",
+        fixture("binary/old.bin").to_str().unwrap(),
+        fixture("binary/old.bin").to_str().unwrap(),
+        fixture("binary/new.bin").to_str().unwrap(),
+        "--merge-output",
+        output_path.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("text files only"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!output_path.exists());
+}
+
+#[test]
 fn quiet_file_merge_still_writes_merge_output() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base.txt");
@@ -321,6 +342,20 @@ fn no_decompile_clears_options_loaded_from_a_session() {
         stderr(&headless).contains("stdin is not a terminal"),
         "expected an approval skip warning: {}",
         stderr(&headless)
+    );
+
+    let concise = run_str(&[
+        "--load-session",
+        session.to_str().unwrap(),
+        "--detail",
+        "concise",
+        "--no-color",
+    ]);
+    assert_eq!(concise.status.code(), Some(1), "{}", stderr(&concise));
+    assert!(
+        !stderr(&concise).contains("decompilation failed"),
+        "explicit --detail concise must disable the session's decompile options: {}",
+        stderr(&concise)
     );
 }
 
@@ -452,7 +487,9 @@ fn max_depth_limits_nested_archives_and_validates_zero() {
         "1",
         "--no-color",
     ]);
-    assert_eq!(limited.status.code(), Some(1), "{}", stderr(&limited));
+    // The nested payload was not read, so this is indeterminate (exit 3)
+    // rather than a proven difference.
+    assert_eq!(limited.status.code(), Some(3), "{}", stderr(&limited));
     let text = stdout(&limited);
     assert!(
         text.contains("nested archive depth limit reached"),
@@ -1649,6 +1686,30 @@ fn unified_default_keeps_complete_hunks() {
 }
 
 #[test]
+fn unified_reports_missing_final_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.txt");
+    let new = dir.path().join("new.txt");
+    std::fs::write(&old, "a\nb").unwrap();
+    std::fs::write(&new, "a\nb\n").unwrap();
+    let output = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "unified",
+        "--detail",
+        "full",
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\\ No newline at end of file"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn unified_head_selects_changed_lines() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.txt");
@@ -1727,6 +1788,91 @@ fn reordered_csv_columns_are_reported_as_different() {
         Some(1),
         "{value}"
     );
+}
+
+#[test]
+fn summary_only_is_honored_by_all_formats() {
+    let old = fixture("text/old.txt");
+    let new = fixture("text/new.txt");
+    for (format, forbidden) in [
+        ("json", "\"hunks\""),
+        ("markdown", "```diff"),
+        ("html", "pre class=\"diff\""),
+        ("unified", "@@ "),
+    ] {
+        let output = run_str(&[
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "--format",
+            format,
+            "--summary-only",
+            "--no-color",
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{format}");
+        let text = stdout(&output);
+        assert!(
+            !text.contains(forbidden),
+            "{format} summary contains detail: {text}"
+        );
+    }
+}
+
+#[test]
+fn markdown_report_escapes_untrusted_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.json");
+    let new = dir.path().join("new.json");
+    std::fs::write(&old, r#"{"<img src=x onerror=alert(1)>":1}"#).unwrap();
+    std::fs::write(&new, r#"{"<img src=x onerror=alert(1)>":2}"#).unwrap();
+    let output = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "markdown",
+        "--detail",
+        "full",
+    ]);
+    let text = stdout(&output);
+    assert!(text.contains("&lt;img"), "{text}");
+    assert!(!text.contains("<img src=x"), "{text}");
+}
+
+#[test]
+fn identical_trees_truncated_by_depth_exit_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    for root in [&left, &right] {
+        std::fs::create_dir_all(root.join("d0/d1/d2/d3")).unwrap();
+        std::fs::write(root.join("d0/d1/d2/d3/f.txt"), "same\n").unwrap();
+    }
+    let output = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--max-depth",
+        "3",
+        "--quiet",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+}
+
+#[test]
+fn exclude_directory_name_removes_the_subtree() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    std::fs::create_dir_all(right.join("sub")).unwrap();
+    std::fs::write(left.join("sub/y.txt"), "old\n").unwrap();
+    std::fs::write(right.join("sub/y.txt"), "new\n").unwrap();
+    let output = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--exclude",
+        "sub",
+        "--quiet",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 }
 
 #[test]

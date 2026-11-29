@@ -18,10 +18,31 @@ pub fn merge_text(base: &[u8], left: &[u8], right: &[u8]) -> MergeResult {
     }
 }
 
+fn looks_binary(bytes: &[u8]) -> bool {
+    // UTF-16 text legitimately contains NUL bytes; accept it when it carries
+    // a BOM, otherwise NUL is a strong binary signal.
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    bytes.contains(&0)
+}
+
 pub fn merge_files(base: &Path, left: &Path, right: &Path) -> Result<MergeResult> {
     let base_bytes = std::fs::read(base)?;
     let left_bytes = std::fs::read(left)?;
     let right_bytes = std::fs::read(right)?;
+    if [
+        (base, &base_bytes),
+        (left, &left_bytes),
+        (right, &right_bytes),
+    ]
+    .iter()
+    .any(|(_, bytes)| looks_binary(bytes))
+    {
+        return Err(crate::error::DiffError::Invalid(
+            "three-way merge supports text files only; binary inputs are not supported".to_string(),
+        ));
+    }
     if base
         .extension()
         .and_then(|extension| extension.to_str())

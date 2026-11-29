@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Styles};
-use clap::{Parser, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use diff_core::engine::{DiffMode, UNLIMITED_FILE_BYTES};
 use diff_core::model::{ComparisonCompleteness, TOOL_VERSION};
 use diff_core::packers::detect_packers;
@@ -656,7 +657,9 @@ fn main() {
 }
 
 fn run() -> Result<i32> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let detail_explicit = matches.value_source("detail") == Some(ValueSource::CommandLine);
+    let cli = Cli::from_arg_matches(&matches)?;
     error_report::set_no_color(cli.no_color);
     if let Some(format) = &cli.support {
         if cli.left.is_some() || cli.right.is_some() {
@@ -813,6 +816,20 @@ fn run() -> Result<i32> {
         let session = diff_core::session::load_session(session_path)
             .with_context(|| format!("failed to load session {}", session_path.display()))?;
         options = session.options;
+        // An explicit --detail on the command line overrides the session's
+        // saved detail level (otherwise `--detail concise` cannot turn off
+        // decompilation from a full-detail session).
+        if detail_explicit {
+            match cli.detail {
+                DetailMode::Full => options.concise_limit = None,
+                DetailMode::Concise(limit) => {
+                    options.concise_limit = Some(limit);
+                    options.max_hunks = options.max_hunks.min(limit);
+                    options.max_json_changes =
+                        options.max_json_changes.min(limit.saturating_add(1));
+                }
+            }
+        }
         (session.left, session.right)
     } else {
         let left = cli
@@ -1386,6 +1403,9 @@ fn run() -> Result<i32> {
     {
         anyhow::bail!("image output options require two image inputs");
     }
+    if cli.image_heatmap.is_some() && cli.image_heatmap == cli.image_side_by_side {
+        anyhow::bail!("--image-heatmap and --image-side-by-side must use different paths");
+    }
     if let Some(path) = &cli.image_heatmap {
         diff_core::image_export::write_heatmap(&left, &right, path)
             .with_context(|| format!("failed to write image heatmap to {}", path.display()))?;
@@ -1458,7 +1478,11 @@ fn run() -> Result<i32> {
         rich,
     };
 
-    if cli.format == Format::Tui && cli.output.is_none() && io::stdout().is_terminal() {
+    if cli.format == Format::Tui
+        && !cli.summary_only
+        && cli.output.is_none()
+        && io::stdout().is_terminal()
+    {
         let ansi = render::ansi::render(
             &report,
             &RenderOptions {
@@ -1473,9 +1497,13 @@ fn run() -> Result<i32> {
 
     let rendered = match cli.format {
         Format::Ansi | Format::Tui => render::ansi::render(&report, &render_options),
+        Format::Json if cli.summary_only => render::json::render_summary(&report),
         Format::Json => render::json::render(&report),
+        Format::Markdown if cli.summary_only => render::markdown::render_summary(&report),
         Format::Markdown => render::markdown::render(&report),
+        Format::Html if cli.summary_only => render::html::render_summary(&report),
         Format::Html => render::html::render(&report),
+        Format::Unified if cli.summary_only => render::unified::render_summary(&report),
         Format::Unified => render::unified::render(&report),
     };
     emit(&rendered, &cli.output)?;

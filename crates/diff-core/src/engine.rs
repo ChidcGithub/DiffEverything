@@ -2060,8 +2060,14 @@ impl DiffEngine {
                 self.options.max_file_bytes,
             ) {
                 Ok(diff) => {
+                    if diff.input_truncated {
+                        ctx.warn(format!(
+                            "{}: some document parts could not be compared",
+                            display_label(label)
+                        ));
+                    }
                     let status = document_status(&diff);
-                    let truncated = diff.truncated;
+                    let truncated = diff.input_truncated || diff.truncated;
                     return complete_unless(
                         DiffNode::new(label, status, DiffBody::Document(diff)),
                         truncated,
@@ -2126,7 +2132,8 @@ impl DiffEngine {
                     if !diff.blocks.is_empty()
                         || !diff.tables.is_empty()
                         || !diff.media.is_empty()
-                        || diff.truncated =>
+                        || diff.truncated
+                        || diff.input_truncated =>
                 {
                     if diff.truncated && !display_only {
                         ctx.warn(format!(
@@ -2135,8 +2142,14 @@ impl DiffEngine {
                             self.options.max_doc_blocks
                         ));
                     }
+                    if diff.input_truncated {
+                        ctx.warn(format!(
+                            "{}: some document parts could not be compared",
+                            display_label(label)
+                        ));
+                    }
                     let status = document_status(&diff);
-                    let truncated = diff.truncated && !display_only;
+                    let truncated = diff.input_truncated || (diff.truncated && !display_only);
                     return complete_unless(
                         DiffNode::new(label, status, DiffBody::Document(diff)),
                         truncated,
@@ -2187,12 +2200,18 @@ impl DiffEngine {
                             self.options.max_slides
                         ));
                     }
+                    if diff.input_truncated {
+                        ctx.warn(format!(
+                            "{}: some slide media could not be compared",
+                            display_label(label)
+                        ));
+                    }
                     let status = if diff.slides.is_empty() {
                         DiffStatus::Equal
                     } else {
                         DiffStatus::Different
                     };
-                    let truncated = diff.truncated && !display_only;
+                    let truncated = diff.input_truncated || (diff.truncated && !display_only);
                     return complete_unless(
                         DiffNode::new(label, status, DiffBody::Presentation(diff)),
                         truncated,
@@ -2241,8 +2260,14 @@ impl DiffEngine {
                             self.options.max_doc_blocks
                         ));
                     }
+                    if diff.input_truncated {
+                        ctx.warn(format!(
+                            "{}: some document parts could not be compared",
+                            display_label(label)
+                        ));
+                    }
                     let status = document_status(&diff);
-                    let truncated = diff.truncated && !display_only;
+                    let truncated = diff.input_truncated || (diff.truncated && !display_only);
                     return complete_unless(
                         DiffNode::new(label, status, DiffBody::Document(diff)),
                         truncated,
@@ -2595,8 +2620,49 @@ impl DiffEngine {
             ctx,
             |key, local| {
                 if unscanned.contains(key) {
-                    local.summary.files_compared += 1;
-                    return Ok(depth_limit_node(key, "directory depth limit reached"));
+                    let in_left = left_walk.unscanned.iter().any(|candidate| candidate == key);
+                    let in_right = right_walk
+                        .unscanned
+                        .iter()
+                        .any(|candidate| candidate == key);
+                    return match (in_left, in_right) {
+                        (true, true) => {
+                            local.summary.files_compared += 1;
+                            Ok(depth_limit_node(key, "directory depth limit reached"))
+                        }
+                        (true, false) => {
+                            local.summary.files_removed += 1;
+                            Ok(DiffNode::new(
+                                key,
+                                DiffStatus::Different,
+                                DiffBody::OneSided(OneSidedInfo {
+                                    side: PresenceSide::LeftOnly,
+                                    kind: FileKind::Directory,
+                                    size: 0,
+                                }),
+                            ))
+                        }
+                        (false, true) => {
+                            local.summary.files_added += 1;
+                            Ok(DiffNode::new(
+                                key,
+                                DiffStatus::Different,
+                                DiffBody::OneSided(OneSidedInfo {
+                                    side: PresenceSide::RightOnly,
+                                    kind: FileKind::Directory,
+                                    size: 0,
+                                }),
+                            ))
+                        }
+                        (false, false) => Ok(DiffNode::new(
+                            key,
+                            DiffStatus::Equal,
+                            DiffBody::Equal(EqualInfo {
+                                kind: FileKind::Unknown,
+                                note: "missing on both sides".to_string(),
+                            }),
+                        )),
+                    };
                 }
                 let right_path = right_files.get(key).or_else(|| {
                     renames
@@ -4594,7 +4660,7 @@ impl DiffEngine {
             relative.into_owned()
         };
         if let Some(excludes) = &ctx.excludes
-            && excludes.is_match(key.as_str())
+            && is_excluded(excludes, &key)
         {
             return None;
         }
@@ -5330,6 +5396,25 @@ struct EntryComparison {
     truncated: bool,
 }
 
+/// Match an exclude glob against the full key and each ancestor directory, so
+/// `--exclude target` removes `target/...` as users expect.
+fn is_excluded(excludes: &GlobSet, key: &str) -> bool {
+    if excludes.is_match(key) {
+        return true;
+    }
+    let mut prefix = String::new();
+    for part in key.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if excludes.is_match(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 fn merged_keys<T>(left: &BTreeMap<String, T>, right: &BTreeMap<String, T>) -> Vec<String> {
     let mut merged = Vec::with_capacity(left.len().saturating_add(right.len()));
     let mut left_keys = left.keys().peekable();
@@ -5366,7 +5451,14 @@ fn merged_keys<T>(left: &BTreeMap<String, T>, right: &BTreeMap<String, T>) -> Ve
 }
 
 fn entries_status(entries: &[DiffNode]) -> DiffStatus {
-    if entries.iter().any(|entry| entry.status.is_different()) {
+    // An unsupported node caused by a depth limit is indeterminate, not a
+    // proven difference. Completeness still marks the report truncated, so
+    // the CLI exits 3 rather than claiming equality.
+    if entries.iter().any(|entry| {
+        entry.status.is_different()
+            && !(entry.status == DiffStatus::Unsupported
+                && entry.completeness == ComparisonCompleteness::Truncated)
+    }) {
         DiffStatus::Different
     } else {
         DiffStatus::Equal
