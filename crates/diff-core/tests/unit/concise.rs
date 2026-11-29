@@ -1,6 +1,8 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
-use crate::model::{ArchiveDiff, DiffStatus, EqualInfo, FileKind, TextHunk};
+use crate::model::{
+    ArchiveDiff, AudioDiff, DiffStatus, EqualInfo, FileKind, TextHunk, WaveformDiff,
+};
 
 fn text_node() -> DiffNode {
     DiffNode::new(
@@ -113,6 +115,90 @@ fn custom_limit_caps_changed_lines() {
         DiffBody::Text(diff) => {
             assert!(diff.truncated);
             assert_eq!(diff.hunks[0].lines.len(), 5);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn audio_waveform_is_not_marked_truncated_without_dropped_changes() {
+    let node = DiffNode::new(
+        "audio",
+        DiffStatus::Different,
+        DiffBody::Audio(AudioDiff {
+            left_format: "wav".into(),
+            right_format: "wav".into(),
+            left_duration_ms: 300,
+            right_duration_ms: 300,
+            left_bitrate: None,
+            right_bitrate: None,
+            left_sample_rate: Some(8_000),
+            right_sample_rate: Some(8_000),
+            left_channels: Some(1),
+            right_channels: Some(1),
+            tags: Vec::new(),
+            content_differs: true,
+            waveform: Some(WaveformDiff {
+                sample_rate: 8_000,
+                channels: 1,
+                window_ms: 100,
+                left: vec![0.0, 0.0, 0.0],
+                right: vec![0.0, 0.0, 0.0],
+                max_delta: 0.0,
+                changed_windows: 0,
+                truncated: false,
+            }),
+        }),
+    );
+    let mut report = report(node);
+    apply(&mut report, 10);
+    match &report.root.body {
+        DiffBody::Audio(diff) => {
+            let waveform = diff.waveform.as_ref().expect("waveform");
+            assert!(waveform.left.is_empty());
+            assert!(!waveform.truncated, "nothing was dropped");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn audio_waveform_marks_truncated_when_changes_are_dropped() {
+    let node = DiffNode::new(
+        "audio",
+        DiffStatus::Different,
+        DiffBody::Audio(AudioDiff {
+            left_format: "wav".into(),
+            right_format: "wav".into(),
+            left_duration_ms: 400,
+            right_duration_ms: 400,
+            left_bitrate: None,
+            right_bitrate: None,
+            left_sample_rate: Some(8_000),
+            right_sample_rate: Some(8_000),
+            left_channels: Some(1),
+            right_channels: Some(1),
+            tags: Vec::new(),
+            content_differs: true,
+            waveform: Some(WaveformDiff {
+                sample_rate: 8_000,
+                channels: 1,
+                window_ms: 100,
+                left: vec![0.0, 0.5, 0.0, 0.5],
+                right: vec![0.5, 0.0, 0.5, 0.0],
+                max_delta: 0.5,
+                changed_windows: 4,
+                truncated: false,
+            }),
+        }),
+    );
+    let mut report = report(node);
+    apply(&mut report, 2);
+    match &report.root.body {
+        DiffBody::Audio(diff) => {
+            let waveform = diff.waveform.as_ref().expect("waveform");
+            assert_eq!(waveform.left.len(), 2);
+            assert!(waveform.truncated);
         }
         other => panic!("{other:?}"),
     }

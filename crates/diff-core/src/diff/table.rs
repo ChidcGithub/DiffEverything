@@ -278,6 +278,12 @@ fn detect_column_moves(
 }
 
 fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
+    // Column counts are attacker-controlled and have no explicit limit.
+    // Skip move detection rather than allocating a quadratic table for a
+    // pathological header row.
+    if left.len().saturating_mul(right.len()) > 4_000_000 {
+        return Vec::new();
+    }
     let mut table = vec![vec![0usize; right.len() + 1]; left.len() + 1];
     for left_index in (0..left.len()).rev() {
         for right_index in (0..right.len()).rev() {
@@ -557,6 +563,28 @@ fn changed_cells(
     tolerance: f64,
 ) -> Vec<CellChange> {
     let mut cells = Vec::new();
+    // CSV rows may contain more fields than the header. Those fields have no
+    // column name but they are still data: dropping them made `1,2,3` compare
+    // equal to `1,2` (and even to `1,2,4`). Compare equal-width headers
+    // positionally beyond the named columns and label the extra cells.
+    let left_width = left_index.len();
+    let right_width = right_index.len();
+    if left_width == right_width {
+        let extra = left_row.len().max(right_row.len());
+        for index in left_width..extra {
+            let left_value = left_row.get(index).cloned().unwrap_or_default();
+            let right_value = right_row.get(index).cloned().unwrap_or_default();
+            if !values_equal(&left_value, &right_value, tolerance) {
+                cells.push(CellChange {
+                    column: format!("column {}", index + 1),
+                    left: Some(left_value),
+                    right: Some(right_value),
+                    left_formula: None,
+                    right_formula: None,
+                });
+            }
+        }
+    }
     for column in columns {
         let left_value = left_index
             .get(column)
@@ -600,7 +628,7 @@ fn row_cells(
     left: bool,
     ignored: &BTreeSet<&str>,
 ) -> Vec<CellChange> {
-    headers
+    let mut cells: Vec<CellChange> = headers
         .iter()
         .enumerate()
         .filter(|(_, header)| !ignored.contains(header.as_str()))
@@ -614,7 +642,19 @@ fn row_cells(
                 right_formula: None,
             })
         })
-        .collect()
+        .collect();
+    // Keep fields that have no header in one-sided row reports as well.
+    for (offset, value) in row.iter().skip(headers.len()).enumerate() {
+        let index = headers.len() + offset;
+        cells.push(CellChange {
+            column: format!("column {}", index + 1),
+            left: left.then(|| value.clone()),
+            right: (!left).then_some(value.clone()),
+            left_formula: None,
+            right_formula: None,
+        });
+    }
+    cells
 }
 
 fn parse_table(
@@ -666,6 +706,11 @@ fn parse_table(
 }
 
 fn unique_headers(headers: Vec<String>) -> Vec<String> {
+    // Generated duplicate names must not collide with a real header that
+    // appears later (`a,a,a #2` used to produce two columns named `a #2`,
+    // hiding the middle column from every comparison).
+    let reserved: BTreeSet<String> = headers.iter().cloned().collect();
+    let mut used = BTreeSet::new();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     headers
         .into_iter()
@@ -678,11 +723,20 @@ fn unique_headers(headers: Vec<String>) -> Vec<String> {
             };
             let count = seen.entry(base.clone()).or_insert(0);
             *count += 1;
-            if *count == 1 {
+            let candidate = if *count == 1 && !used.contains(&base) {
                 base
             } else {
-                format!("{base} #{}", *count)
-            }
+                let mut suffix = *count;
+                loop {
+                    let candidate = format!("{base} #{suffix}");
+                    if !used.contains(&candidate) && !reserved.contains(&candidate) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            };
+            used.insert(candidate.clone());
+            candidate
         })
         .collect()
 }

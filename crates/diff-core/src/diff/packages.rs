@@ -75,7 +75,12 @@ fn parse_squashfs_offset(bytes: &[u8], format: &str, offset: u64) -> Result<Valu
                         entry.insert("text".to_string(), Value::String(text));
                     }
                 } else {
-                    entry.insert("data_omitted".to_string(), Value::Bool(true));
+                    // Omitting the content made two images with a changed
+                    // large file compare equal. Fall back to a binary image
+                    // comparison instead of claiming equality.
+                    return Err(format!(
+                        "{format}: {path} is larger than the {MAX_STORED_FILE_BYTES} byte semantic-diff limit"
+                    ));
                 }
             }
             BackhandInnerNode::Symlink { link } => {
@@ -268,7 +273,9 @@ pub fn parse_ext4(bytes: &[u8]) -> Result<Value, String> {
                     entry.insert("type".to_string(), Value::String(kind.to_string()));
                     if kind == "file" {
                         if inode.stat.size > MAX_STORED_FILE_BYTES as u64 {
-                            entry.insert("data_omitted".to_string(), Value::Bool(true));
+                            return Err(anyhow::anyhow!(
+                                "ext4: {path} is larger than the {MAX_STORED_FILE_BYTES} byte semantic-diff limit"
+                            ));
                         } else {
                             let mut data = Vec::new();
                             let mut reader = volume
@@ -321,6 +328,24 @@ pub fn parse_dmg(bytes: &[u8]) -> Result<Value, String> {
     let path = temp.path();
     let mut file = std::fs::File::open(path).map_err(|error| format!("dmg open: {error}"))?;
     let koly = udif::KolyHeader::read(&mut file).map_err(|error| format!("dmg koly: {error}"))?;
+    // Koly lengths are attacker-controlled. `udif` allocates buffers from
+    // `data_fork_length` before validating them, so reject impossible values
+    // before handing the file to it.
+    let file_len = bytes.len() as u64;
+    for (label, length) in [
+        ("data fork", koly.data_fork_length),
+        ("resource fork", koly.rsrc_fork_length),
+        ("plist", koly.plist_length),
+    ] {
+        if length > file_len {
+            return Err(format!(
+                "dmg {label} length {length} exceeds the {file_len} byte image"
+            ));
+        }
+    }
+    if koly.plist_offset.saturating_add(koly.plist_length) > file_len {
+        return Err("dmg plist range exceeds the image".to_string());
+    }
     let archive = udif::DmgArchive::open(path).map_err(|error| format!("dmg open: {error}"))?;
     let stats = archive.stats();
     let compression = archive.compression_info();

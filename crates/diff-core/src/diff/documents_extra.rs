@@ -10,6 +10,7 @@ use std::io::{Cursor, Read as _};
 use zip::ZipArchive;
 
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn parse_odt(bytes: &[u8]) -> Result<Value, String> {
     parse_odf(bytes, "odt")
@@ -143,18 +144,30 @@ pub(crate) fn unzip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|error| format!("zip: {error}"))?;
     let mut files = BTreeMap::new();
+    let mut total = 0usize;
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("zip entry: {error}"))?;
-        if entry.size() > MAX_ENTRY_BYTES as u64 {
-            continue;
-        }
         let name = entry.name().to_string();
+        // The central directory size is only a claim. Read through a bounded
+        // adapter and reject the package if the real payload is larger.
         let mut data = Vec::new();
-        entry
+        (&mut entry)
+            .take(MAX_ENTRY_BYTES as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|error| format!("zip read {name}: {error}"))?;
+        if data.len() > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "{name}: archive entry exceeds the {MAX_ENTRY_BYTES} byte limit"
+            ));
+        }
+        total = total.saturating_add(data.len());
+        if total > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "archive expands beyond the {MAX_TOTAL_BYTES} byte limit"
+            ));
+        }
         files.insert(name, data);
     }
     Ok(files)
@@ -767,6 +780,15 @@ fn decode_quoted_printable(text: &str) -> Vec<u8> {
         if bytes[index] == b'=' {
             if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
                 index += 2;
+                continue;
+            }
+            if index + 1 < bytes.len() && bytes[index + 1] == b'\r' {
+                // Quoted-printable soft breaks normally use CRLF.
+                index += if bytes.get(index + 2) == Some(&b'\n') {
+                    3
+                } else {
+                    2
+                };
                 continue;
             }
             if index + 2 < bytes.len()

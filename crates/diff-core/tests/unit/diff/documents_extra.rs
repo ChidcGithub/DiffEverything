@@ -2,6 +2,12 @@
 use super::*;
 
 #[test]
+fn decodes_quoted_printable_crlf_soft_breaks() {
+    assert_eq!(decode_quoted_printable("Hello =\r\nworld"), b"Hello world");
+    assert_eq!(decode_quoted_printable("Hello =\nworld"), b"Hello world");
+}
+
+#[test]
 fn parses_basic_rtf() {
     let value = parse_rtf(br"{\rtf1\ansi Hello \b world\b0!\par Second paragraph.}").unwrap();
     assert_eq!(value["paragraphs"][0], "Hello world!");

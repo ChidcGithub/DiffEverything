@@ -169,11 +169,18 @@ fn filter_entries(
 
 fn filter_text(diff: &mut TextDiff, filter: &ContentFilter, keep_all: bool) -> bool {
     let content_filter = filter.has_patterns() && !keep_all;
+    // `--head`/`--last` select detail units. Equal context is only visible
+    // because of `--context`, so counting it as a unit hides the actual change
+    // (for example `--head 1` could keep only the first context line).
+    let changed_window = filter.head.is_some() || filter.last.is_some();
     let hunks = std::mem::take(&mut diff.hunks);
     let mut flat: Vec<(usize, TextLine)> = Vec::new();
     for (hunk_index, hunk) in hunks.iter().enumerate() {
         if !content_filter {
             for line in &hunk.lines {
+                if changed_window && line.tag == TextTag::Equal {
+                    continue;
+                }
                 flat.push((hunk_index, line.clone()));
             }
             continue;
@@ -184,7 +191,10 @@ fn filter_text(diff: &mut TextDiff, filter: &ContentFilter, keep_all: bool) -> b
             if filter.matches(&line.text) {
                 matched = true;
                 let start = line_index.saturating_sub(filter.context);
-                let end = (line_index + filter.context + 1).min(hunk.lines.len());
+                let end = line_index
+                    .saturating_add(filter.context)
+                    .saturating_add(1)
+                    .min(hunk.lines.len());
                 for flag in &mut keep[start..end] {
                     *flag = true;
                 }
@@ -243,11 +253,22 @@ fn rebuild_hunk_ranges(hunk: &mut TextHunk) {
         .iter()
         .filter(|line| line.tag != TextTag::Delete && line.new_lineno.is_some())
         .collect();
-    if let Some(first) = old_lines.first().and_then(|line| line.old_lineno) {
-        hunk.old_start = first;
-    }
-    if let Some(first) = new_lines.first().and_then(|line| line.new_lineno) {
-        hunk.new_start = first;
+    let first_old = old_lines.first().and_then(|line| line.old_lineno);
+    let first_new = new_lines.first().and_then(|line| line.new_lineno);
+    match (first_old, first_new) {
+        (Some(old), Some(new)) => {
+            hunk.old_start = old;
+            hunk.new_start = new;
+        }
+        (Some(old), None) => {
+            hunk.old_start = old;
+            hunk.new_start = old.saturating_sub(1);
+        }
+        (None, Some(new)) => {
+            hunk.old_start = new.saturating_sub(1);
+            hunk.new_start = new;
+        }
+        (None, None) => {}
     }
     hunk.old_len = old_lines.len();
     hunk.new_len = new_lines.len();
@@ -325,7 +346,12 @@ fn filter_table(diff: &mut TableDiff, filter: &ContentFilter, keep_all: bool) ->
             format!("{} {:?} {}", row.key, row.kind, cells)
         },
     );
-    matched || keep_all || !filter.has_patterns()
+    matched
+        || !diff.columns_added.is_empty()
+        || !diff.columns_removed.is_empty()
+        || !diff.columns_moved.is_empty()
+        || keep_all
+        || !filter.has_patterns()
 }
 
 fn filter_document(diff: &mut DocumentDiff, filter: &ContentFilter, keep_all: bool) -> bool {
@@ -494,6 +520,8 @@ fn filter_workbook(diff: &mut WorkbookDiff, filter: &ContentFilter, keep_all: bo
     }
     diff.sheets.retain(|sheet| {
         !sheet.cells.is_empty()
+            || !sheet.rows_moved.is_empty()
+            || !sheet.columns_moved.is_empty()
             || !sheet.merges_added.is_empty()
             || !sheet.merges_removed.is_empty()
             || !sheet.hidden_dimensions.is_empty()
@@ -505,7 +533,9 @@ fn filter_workbook(diff: &mut WorkbookDiff, filter: &ContentFilter, keep_all: bo
             || sheet.left_hidden != sheet.right_hidden
     });
     let any_meta = diff.sheets.iter().any(|sheet| {
-        !sheet.merges_added.is_empty()
+        !sheet.rows_moved.is_empty()
+            || !sheet.columns_moved.is_empty()
+            || !sheet.merges_added.is_empty()
             || !sheet.merges_removed.is_empty()
             || !sheet.hidden_dimensions.is_empty()
             || !sheet.drawings_added.is_empty()

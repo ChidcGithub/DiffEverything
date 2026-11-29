@@ -210,6 +210,9 @@ fn detect_sheet_moves(
 }
 
 fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
+    if left.len().saturating_mul(right.len()) > 4_000_000 {
+        return Vec::new();
+    }
     let mut table = vec![vec![0usize; right.len() + 1]; left.len() + 1];
     for left_index in (0..left.len()).rev() {
         for right_index in (0..right.len()).rev() {
@@ -237,6 +240,18 @@ fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
 }
 
 fn align_signatures(left: &[String], right: &[String]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    if left.len().saturating_mul(right.len()) > 4_000_000 {
+        // Fall back to positional alignment for pathologically large sheets;
+        // a quadratic LCS table here can allocate gigabytes.
+        let common = left.len().min(right.len());
+        let left_match = (0..left.len())
+            .map(|index| (index < common).then_some(index))
+            .collect();
+        let right_match = (0..right.len())
+            .map(|index| (index < common).then_some(index))
+            .collect();
+        return (left_match, right_match);
+    }
     let mut table = vec![vec![0u32; right.len() + 1]; left.len() + 1];
     for left_index in (0..left.len()).rev() {
         for right_index in (0..right.len()).rev() {

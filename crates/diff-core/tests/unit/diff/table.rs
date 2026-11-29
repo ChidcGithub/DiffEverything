@@ -14,6 +14,31 @@ fn compares_csv_cells() {
 }
 
 #[test]
+fn reports_fields_beyond_the_header() {
+    let left = b"a,b\n1,2,3\n";
+    let right = b"a,b\n1,2,4\n";
+    let diff = compare_tables(left, right, "csv", None, 100).unwrap();
+    assert_eq!(diff.rows.len(), 1, "{diff:?}");
+    assert_eq!(diff.rows[0].kind, RowChangeKind::Changed);
+    let extra = diff.rows[0]
+        .cells
+        .iter()
+        .find(|cell| cell.column == "column 3")
+        .expect("third field should be compared");
+    assert_eq!(extra.left.as_deref(), Some("3"));
+    assert_eq!(extra.right.as_deref(), Some("4"));
+
+    let shorter = compare_tables(left, b"a,b\n1,2\n", "csv", None, 100).unwrap();
+    assert_eq!(shorter.rows.len(), 1, "{shorter:?}");
+    assert!(
+        shorter.rows[0]
+            .cells
+            .iter()
+            .any(|cell| cell.column == "column 3" && cell.right.as_deref() == Some(""))
+    );
+}
+
+#[test]
 fn reports_added_and_removed_rows() {
     let left = b"id,name\n1,Alice\n2,Bob\n";
     let right = b"id,name\n1,Alice\n3,Carol\n";
@@ -37,6 +62,21 @@ fn aligns_columns_by_name() {
     let right = b"name,id\nAlice,1\n";
     let diff = compare_tables(left, right, "csv", None, 100).unwrap();
     assert!(diff.rows.is_empty());
+}
+
+#[test]
+fn duplicate_headers_do_not_collide_with_real_names() {
+    let left = b"a,a,a #2\n1,x,keep\n";
+    let right = b"a,a,a #2\n1,y,keep\n";
+    let diff = compare_tables(left, right, "csv", None, 100).unwrap();
+    assert_eq!(diff.rows.len(), 1, "{diff:?}");
+    assert!(
+        diff.rows[0]
+            .cells
+            .iter()
+            .any(|cell| cell.left.as_deref() == Some("x") && cell.right.as_deref() == Some("y")),
+        "{diff:?}"
+    );
 }
 
 #[test]

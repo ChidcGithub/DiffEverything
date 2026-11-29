@@ -719,7 +719,10 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 out,
                 "<p class=\"meta\">{} workbook · {} sheet(s) · {} changed cell(s){}</p>",
                 esc(&diff.format),
-                diff.sheets.len() + diff.sheets_added.len() + diff.sheets_removed.len(),
+                diff.sheets.len()
+                    + diff.sheets_added.len()
+                    + diff.sheets_removed.len()
+                    + diff.sheets_renamed.len(),
                 diff.sheets
                     .iter()
                     .map(|sheet| sheet.cells.len())
@@ -819,10 +822,18 @@ fn render_body(node: &DiffNode, out: &mut String) {
                     );
                 }
                 for merge in &sheet.merges_added {
-                    let _ = writeln!(out, "<li class=\"add\"><code>+ merge {merge}</code></li>");
+                    let _ = writeln!(
+                        out,
+                        "<li class=\"add\"><code>+ merge {}</code></li>",
+                        esc(merge)
+                    );
                 }
                 for merge in &sheet.merges_removed {
-                    let _ = writeln!(out, "<li class=\"del\"><code>- merge {merge}</code></li>");
+                    let _ = writeln!(
+                        out,
+                        "<li class=\"del\"><code>- merge {}</code></li>",
+                        esc(merge)
+                    );
                 }
                 for dimension in &sheet.hidden_dimensions {
                     let _ = writeln!(
@@ -836,13 +847,15 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 for drawing in &sheet.drawings_added {
                     let _ = writeln!(
                         out,
-                        "<li class=\"add\"><code>+ drawing {drawing}</code></li>"
+                        "<li class=\"add\"><code>+ drawing {}</code></li>",
+                        esc(drawing)
                     );
                 }
                 for drawing in &sheet.drawings_removed {
                     let _ = writeln!(
                         out,
-                        "<li class=\"del\"><code>- drawing {drawing}</code></li>"
+                        "<li class=\"del\"><code>- drawing {}</code></li>",
+                        esc(drawing)
                     );
                 }
                 for change in &sheet.chart_changes {

@@ -77,14 +77,18 @@ pub fn ocr_image_bytes(bytes: &[u8], options: &OcrOptions) -> Result<String> {
 
 /// Render a PDF with poppler and OCR every page. This is the fallback for
 /// scanned PDFs that have no text layer.
-pub fn ocr_pdf_text(pdf: &Path, options: &OcrOptions) -> Result<String> {
+/// OCR a PDF's rendered pages. The boolean reports whether later pages were
+/// skipped by `options.max_pages`, so callers can mark the comparison
+/// incomplete instead of treating the visible pages as the whole document.
+pub fn ocr_pdf_text(pdf: &Path, options: &OcrOptions) -> Result<(String, bool)> {
     let pdftoppm = options.pdftoppm.as_ref().ok_or_else(|| {
         DiffError::Invalid(
             "PDF OCR requires pdftoppm; install poppler or pass --pdftoppm".to_string(),
         )
     })?;
     let temp_dir = temp_dir_path("diff-everything-ocr");
-    let result = (|| -> Result<String> {
+    let result = (|| -> Result<(String, bool)> {
+        let total_pages = crate::pdf_visual::pdf_page_count(pdf).unwrap_or(0);
         let pages = crate::pdf_visual::render_pdf_pages(
             pdf,
             &temp_dir,
@@ -98,6 +102,7 @@ pub fn ocr_pdf_text(pdf: &Path, options: &OcrOptions) -> Result<String> {
                 pdf.display()
             )));
         }
+        let truncated = total_pages > pages.len();
         let mut out = String::new();
         for (index, page) in pages.iter().enumerate() {
             let bytes = std::fs::read(page)?;
@@ -106,7 +111,7 @@ pub fn ocr_pdf_text(pdf: &Path, options: &OcrOptions) -> Result<String> {
                 out.push_str(&format!("# Page {}\n{}\n\n", index + 1, text.trim()));
             }
         }
-        Ok(out.trim_end().to_string())
+        Ok((out.trim_end().to_string(), truncated))
     })();
     let _ = std::fs::remove_dir_all(&temp_dir);
     result

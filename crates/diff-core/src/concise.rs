@@ -72,18 +72,21 @@ fn apply_node(node: &mut DiffNode, limit: usize) {
                 let windows = waveform.left.len().min(waveform.right.len());
                 let mut left = Vec::new();
                 let mut right = Vec::new();
+                let mut cut = false;
                 for index in 0..windows {
                     if (waveform.left[index] - waveform.right[index]).abs() > 0.01 {
-                        left.push(waveform.left[index]);
-                        right.push(waveform.right[index]);
                         if left.len() >= limit {
+                            cut = true;
                             break;
                         }
+                        left.push(waveform.left[index]);
+                        right.push(waveform.right[index]);
                     }
                 }
-                if left.len() < windows {
-                    waveform.truncated = true;
-                }
+                // Only mark the waveform as truncated when a changed window was
+                // actually dropped, not merely because unchanged windows were
+                // removed from the concise view.
+                waveform.truncated |= cut;
                 waveform.left = left;
                 waveform.right = right;
             }
@@ -158,11 +161,22 @@ fn rebuild_hunk(hunk: &mut TextHunk) {
         .iter()
         .filter(|line| line.tag != TextTag::Delete && line.new_lineno.is_some())
         .collect();
-    if let Some(first) = old_lines.first().and_then(|line| line.old_lineno) {
-        hunk.old_start = first;
-    }
-    if let Some(first) = new_lines.first().and_then(|line| line.new_lineno) {
-        hunk.new_start = first;
+    let first_old = old_lines.first().and_then(|line| line.old_lineno);
+    let first_new = new_lines.first().and_then(|line| line.new_lineno);
+    match (first_old, first_new) {
+        (Some(old), Some(new)) => {
+            hunk.old_start = old;
+            hunk.new_start = new;
+        }
+        (Some(old), None) => {
+            hunk.old_start = old;
+            hunk.new_start = old.saturating_sub(1);
+        }
+        (None, Some(new)) => {
+            hunk.old_start = new.saturating_sub(1);
+            hunk.new_start = new;
+        }
+        (None, None) => {}
     }
     hunk.old_len = old_lines.len();
     hunk.new_len = new_lines.len();

@@ -10,6 +10,12 @@ pub fn render(report: &DiffReport) -> String {
     if let Some(decompiled) = &report.decompiled {
         let _ = writeln!(out, "--- {} (decompiled)", report.left.path);
         let _ = writeln!(out, "+++ {} (decompiled)", report.right.path);
+        if decompiled.text.truncated {
+            let _ = writeln!(
+                out,
+                "# diff truncated: additional changes were omitted by a limit"
+            );
+        }
         for hunk in &decompiled.text.hunks {
             let _ = writeln!(
                 out,
@@ -27,7 +33,13 @@ pub fn render(report: &DiffReport) -> String {
         }
     }
     if out.is_empty() {
-        out.push_str("No differences\n");
+        if report.status == DiffStatus::Equal {
+            out.push_str("No differences\n");
+        } else {
+            // Filters/head/last may hide every text line while the report is
+            // still different. Never claim equality in that case.
+            out.push_str("# differences exist; no text detail was selected\n");
+        }
     }
     out
 }
@@ -41,6 +53,12 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
             let (left_path, right_path) = paths(node, report);
             let _ = writeln!(out, "--- {left_path}");
             let _ = writeln!(out, "+++ {right_path}");
+            if diff.truncated {
+                let _ = writeln!(
+                    out,
+                    "# diff truncated: additional changes were omitted by a limit"
+                );
+            }
             for hunk in &diff.hunks {
                 let _ = writeln!(
                     out,
@@ -113,6 +131,12 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
     if let Some(decompiled) = &node.decompiled {
         let _ = writeln!(out, "--- {} (decompiled)", node.label);
         let _ = writeln!(out, "+++ {} (decompiled)", node.label);
+        if decompiled.text.truncated {
+            let _ = writeln!(
+                out,
+                "# diff truncated: additional changes were omitted by a limit"
+            );
+        }
         for hunk in &decompiled.text.hunks {
             let _ = writeln!(
                 out,

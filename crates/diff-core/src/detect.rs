@@ -369,7 +369,13 @@ fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
 }
 fn is_bmp(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"BM")
+    // "BM" alone matches ordinary text such as "BMW ...". A real bitmap has a
+    // DIB header with one of the standard sizes.
+    if bytes.len() < 18 || !bytes.starts_with(b"BM") {
+        return false;
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    matches!(dib_size, 12 | 40 | 52 | 56 | 64 | 108 | 124)
 }
 fn is_tiff(bytes: &[u8]) -> bool {
     bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")
@@ -381,13 +387,38 @@ fn is_zip(bytes: &[u8]) -> bool {
 }
 
 fn is_font(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x00, 0x01, 0x00, 0x00])
-        || bytes.starts_with(b"OTTO")
-        || bytes.starts_with(b"true")
-        || bytes.starts_with(b"typ1")
-        || bytes.starts_with(b"ttcf")
-        || bytes.starts_with(b"wOFF")
-        || bytes.starts_with(b"wOF2")
+    if bytes.starts_with(b"ttcf") || bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
+        return true;
+    }
+    // SFNT (TrueType/OpenType/`true`/`typ1`) starts with a table directory.
+    // Validate its search parameters instead of accepting any text beginning
+    // with the word "true".
+    is_sfnt(bytes)
+}
+
+fn is_sfnt(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let magic = &bytes[..4];
+    if !(magic == [0x00, 0x01, 0x00, 0x00]
+        || magic == *b"OTTO"
+        || magic == *b"true"
+        || magic == *b"typ1")
+    {
+        return false;
+    }
+    let tables = u32::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    if tables == 0 || tables > 64 {
+        return false;
+    }
+    let power = 1u32 << (31 - tables.leading_zeros());
+    let search_range = u32::from(u16::from_be_bytes([bytes[6], bytes[7]]));
+    let entry_selector = u32::from(u16::from_be_bytes([bytes[8], bytes[9]]));
+    let range_shift = u32::from(u16::from_be_bytes([bytes[10], bytes[11]]));
+    search_range == power * 16
+        && entry_selector == power.trailing_zeros()
+        && range_shift == tables * 16 - search_range
 }
 
 fn is_executable(bytes: &[u8]) -> bool {

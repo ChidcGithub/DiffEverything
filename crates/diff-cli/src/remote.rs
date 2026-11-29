@@ -111,7 +111,11 @@ impl RemoteSpec {
         if remote_path.is_empty() {
             anyhow::bail!("SMB URL must include a file or directory path after the share");
         }
-        let remote_path = remote_path.join("/");
+        let remote_path = remote_path
+            .iter()
+            .map(|segment| percent_decode(segment))
+            .collect::<Vec<_>>()
+            .join("/");
         let (user, password) = self.credentials(auth);
         let user = user.unwrap_or_default();
         let password = password.unwrap_or_default();
@@ -202,21 +206,18 @@ impl RemoteSpec {
             anyhow::bail!("SFTP authentication failed for {user}");
         }
         let sftp = session.sftp()?;
-        let remote_path = Path::new(self.url.path());
+        let remote_path = PathBuf::from(percent_decode(self.url.path()));
         let stat = sftp
-            .stat(remote_path)
+            .stat(&remote_path)
             .with_context(|| format!("cannot stat SFTP path {}", self.url.path()))?;
         if stat.is_dir() {
             fs::create_dir_all(destination)?;
-            download_sftp_dir(&sftp, remote_path, destination)?;
+            download_sftp_dir(&sftp, &remote_path, destination, 0)?;
         } else {
-            let mut remote = sftp
-                .open(remote_path)
+            let remote = sftp
+                .open(&remote_path)
                 .with_context(|| format!("cannot open SFTP path {}", self.url.path()))?;
-            let mut data = Vec::new();
-            remote.read_to_end(&mut data)?;
-            let mut file = fs::File::create(destination)?;
-            file.write_all(&data)?;
+            copy_remote_to_file(remote, destination, self.url.path())?;
         }
         Ok(())
     }
@@ -281,9 +282,9 @@ pub fn resolve_input(spec: &Path, temp_dir: &Path, auth: &RemoteAuth) -> Result<
         let root = temp_dir.join(format!("input-{unique:016x}"));
         fs::create_dir_all(&root)?;
         let destination = root.join(remote.file_name());
-        remote
-            .fetch(&destination, auth)
-            .with_context(|| format!("failed to fetch remote input {text}"))?;
+        remote.fetch(&destination, auth).with_context(|| {
+            format!("failed to fetch remote input {}", redact_credentials(&text))
+        })?;
         Ok((destination, text))
     } else {
         Ok((spec.to_path_buf(), text))
@@ -480,7 +481,32 @@ fn parse_webdav_entries(body: &str, base: &Url) -> Result<Vec<WebDavEntry>> {
     Ok(entries)
 }
 
-fn download_sftp_dir(sftp: &ssh2::Sftp, remote: &Path, destination: &Path) -> Result<()> {
+const MAX_REMOTE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn copy_remote_to_file(mut remote: impl Read, destination: &Path, display: &str) -> Result<()> {
+    let mut file = fs::File::create(destination)?;
+    let copied = std::io::copy(
+        &mut remote.by_ref().take(MAX_REMOTE_FILE_BYTES + 1),
+        &mut file,
+    )?;
+    if copied > MAX_REMOTE_FILE_BYTES {
+        drop(file);
+        let _ = fs::remove_file(destination);
+        anyhow::bail!("remote file {display} exceeds the {MAX_REMOTE_FILE_BYTES} byte limit");
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn download_sftp_dir(
+    sftp: &ssh2::Sftp,
+    remote: &Path,
+    destination: &Path,
+    depth: usize,
+) -> Result<()> {
+    if depth > 32 {
+        anyhow::bail!("SFTP directory recursion limit reached");
+    }
     for (path, stat) in sftp
         .readdir(remote)
         .with_context(|| format!("cannot list SFTP directory {}", remote.display()))?
@@ -495,22 +521,51 @@ fn download_sftp_dir(sftp: &ssh2::Sftp, remote: &Path, destination: &Path) -> Re
         let target = destination.join(name);
         if stat.is_dir() {
             fs::create_dir_all(&target)?;
-            download_sftp_dir(sftp, &path, &target)?;
+            download_sftp_dir(sftp, &path, &target, depth + 1)?;
         } else {
-            let mut remote_file = sftp
+            let remote_file = sftp
                 .open(&path)
                 .with_context(|| format!("cannot open SFTP file {}", path.display()))?;
-            let mut data = Vec::new();
-            remote_file.read_to_end(&mut data)?;
-            let mut file = fs::File::create(&target)?;
-            file.write_all(&data)?;
+            copy_remote_to_file(remote_file, &target, &path.display().to_string())?;
         }
     }
     Ok(())
 }
 
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 fn safe_remote_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+}
+
+fn redact_credentials(text: &str) -> String {
+    let Ok(mut url) = Url::parse(text) else {
+        return text.to_string();
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return text.to_string();
+    }
+    let _ = url.set_username("***");
+    let _ = url.set_password(Some("***"));
+    url.to_string()
 }
 
 pub fn is_remote(spec: &Path) -> bool {

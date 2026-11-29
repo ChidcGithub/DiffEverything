@@ -613,6 +613,18 @@ impl From<SyncModeArg> for diff_core::sync::SyncMode {
     }
 }
 
+fn redact_credentials(text: &str) -> String {
+    let Ok(mut url) = url::Url::parse(text) else {
+        return text.to_string();
+    };
+    if url.username().is_empty() && url.password().is_none() {
+        return text.to_string();
+    }
+    let _ = url.set_username("***");
+    let _ = url.set_password(Some("***"));
+    url.to_string()
+}
+
 fn resolve_input(
     spec: &Path,
     temp_dir: &Path,
@@ -873,6 +885,7 @@ fn run() -> Result<i32> {
         git_history,
         download,
     )?;
+    let left_display = redact_credentials(&left_display);
     error_report::ensure_exists("left", &left)?;
 
     if let Some(patch_path) = &cli.apply_patch {
@@ -918,6 +931,22 @@ fn run() -> Result<i32> {
                             "hdiff patch applied (pure Rust): {}\n",
                             output_dir.display()
                         ),
+                        &None,
+                    )?;
+                }
+                return Ok(0);
+            }
+            if cli.patch_format == PatchFormatArg::Bsdiff {
+                let old = std::fs::read(&left)
+                    .with_context(|| format!("failed to read {}", left.display()))?;
+                let new = diff_core::patch::apply_patch(&old, &patch_bytes)
+                    .with_context(|| "failed to apply bsdiff file patch")?;
+                std::fs::write(&output_dir, new).with_context(|| {
+                    format!("failed to write patched output to {}", output_dir.display())
+                })?;
+                if !cli.quiet {
+                    emit(
+                        &format!("bsdiff patch applied: {}\n", output_dir.display()),
                         &None,
                     )?;
                 }
@@ -974,6 +1003,7 @@ fn run() -> Result<i32> {
         git_history,
         download,
     )?;
+    let right_display = redact_credentials(&right_display);
     error_report::ensure_exists("right", &right)?;
     let _remote_temp = remote_temp;
 
@@ -1088,9 +1118,12 @@ fn run() -> Result<i32> {
         return Ok(code);
     }
 
-    if let Some(decompile) = resolve_decompile_options(&cli, &left, &right)? {
-        options.decompile = Some(decompile);
-    }
+    // Assign unconditionally: a loaded session may already carry decompile
+    // options, and `--no-decompile` or a declined prompt must clear them
+    // instead of silently falling back to the session value.
+    let detail_full = cli.detail == DetailMode::Full
+        || (cli.load_session.is_some() && options.concise_limit.is_none());
+    options.decompile = resolve_decompile_options(&cli, &left, &right, detail_full)?;
 
     if cli.ocr || cli.tesseract.is_some() || cli.tessdata.is_some() {
         let (tesseract, tessdata) =
@@ -1108,6 +1141,9 @@ fn run() -> Result<i32> {
             dpi: cli.pdf_dpi,
             max_pages: pdf_max_pages,
         });
+    }
+    if options.pdf_visual.is_some() && options.ocr.is_some() {
+        anyhow::bail!("--pdf-visual cannot be combined with --ocr");
     }
 
     if let Some(session_path) = &cli.save_session {
@@ -1303,9 +1339,13 @@ fn run() -> Result<i32> {
         }
         let result = diff_core::merge::merge_files(base, &left, &right)
             .with_context(|| "three-way merge failed")?;
-        if !cli.quiet {
-            let destination = cli.merge_output.clone().or_else(|| cli.output.clone());
+        let destination = cli.merge_output.clone().or_else(|| cli.output.clone());
+        if destination.is_some() {
+            // `--merge-output` is a result artifact, not console output;
+            // `--quiet` must not leave a stale or missing merged file behind.
             emit(&result.text, &destination)?;
+        } else if !cli.quiet {
+            emit(&result.text, &None)?;
         }
         return Ok(if result.clean { 0 } else { 1 });
     }
@@ -1357,17 +1397,24 @@ fn run() -> Result<i32> {
 
     if let Some(filter) = &content_filter {
         let matched = diff_core::filter::apply(&mut report, filter);
-        if !matched && !cli.filter.is_empty() {
+        if !cli.filter.is_empty() {
+            if !matched {
+                report
+                    .warnings
+                    .push("content filter matched no entries".to_string());
+            }
             report
                 .warnings
-                .push("content filter matched no entries".to_string());
+                .push("content filter applied; summary reflects the full comparison".to_string());
         }
-        report
-            .warnings
-            .push("content filter applied; summary reflects the full comparison".to_string());
     }
     if let DetailMode::Concise(limit) = cli.detail {
-        diff_core::concise::apply(&mut report, limit);
+        // Concise mode drops equal lines between changes, which makes unified
+        // hunk ranges non-contiguous. Unified output is a patch format, so it
+        // keeps complete hunks (already bounded by the hunk limit).
+        if cli.format != Format::Unified {
+            diff_core::concise::apply(&mut report, limit);
+        }
     }
 
     if cli.quiet {
@@ -1375,7 +1422,24 @@ fn run() -> Result<i32> {
     }
 
     if cli.name_only {
-        let text = changed_paths_text(&report);
+        let text = if cli.format == Format::Json {
+            let entries = diff_core::render::changed_entries(&report.root)
+                .into_iter()
+                .map(|(marker, path)| {
+                    serde_json::json!({"marker": marker.to_string(), "path": path})
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_string_pretty(&serde_json::json!({
+                "tool": report.tool,
+                "version": report.version,
+                "left": report.left,
+                "right": report.right,
+                "status": report.status,
+                "changed_paths": entries,
+            }))?
+        } else {
+            changed_paths_text(&report)
+        };
         emit(&text, &cli.output)?;
         return Ok(exit_code(&report));
     }
@@ -1471,10 +1535,10 @@ fn resolve_pdftoppm(explicit: Option<&std::path::Path>) -> Result<PathBuf> {
     if let Some(path) = find_in_path("pdftoppm") {
         return Ok(path);
     }
-    for root in [
-        PathBuf::from("testdata/external/poppler"),
-        PathBuf::from("testdata/poppler"),
-    ] {
+    for root in local_testdata_roots()
+        .into_iter()
+        .flat_map(|root| [root.join("external/poppler"), root.join("poppler")])
+    {
         if !root.exists() {
             continue;
         }
@@ -1539,10 +1603,10 @@ fn find_tessdata(tesseract: &std::path::Path) -> Option<PathBuf> {
         candidates.push(parent.join("../share/tessdata"));
         candidates.push(parent.join("../tessdata"));
     }
-    for root in [
-        PathBuf::from("testdata/external/tesseract"),
-        PathBuf::from("testdata/tesseract"),
-    ] {
+    for root in local_testdata_roots()
+        .into_iter()
+        .flat_map(|root| [root.join("external/tesseract"), root.join("tesseract")])
+    {
         if root.exists() {
             candidates.push(root.join("tessdata"));
         }
@@ -1552,11 +1616,31 @@ fn find_tessdata(tesseract: &std::path::Path) -> Option<PathBuf> {
         .find(|candidate| candidate.join("eng.traineddata").is_file())
 }
 
+/// Test/developer tool bundles live under the workspace `testdata`
+/// directory. Resolve them relative to the installed executable, not the
+/// current working directory: running in an untrusted project must not cause
+/// an executable planted in `./testdata` to be launched implicitly.
+fn local_testdata_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Ok(executable) = std::env::current_exe() else {
+        return roots;
+    };
+    let mut directory = executable.parent();
+    for _ in 0..4 {
+        let Some(current) = directory else {
+            break;
+        };
+        roots.push(current.join("testdata"));
+        directory = current.parent();
+    }
+    roots
+}
+
 fn find_local_tool(name: &str) -> Option<PathBuf> {
-    for root in [
-        PathBuf::from("testdata/external/tesseract"),
-        PathBuf::from("testdata/tesseract"),
-    ] {
+    for root in local_testdata_roots()
+        .into_iter()
+        .flat_map(|root| [root.join("external/tesseract"), root.join("tesseract")])
+    {
         if !root.exists() {
             continue;
         }
@@ -1618,9 +1702,10 @@ fn resolve_decompile_options(
     cli: &Cli,
     left: &Path,
     right: &Path,
+    detail_full: bool,
 ) -> Result<Option<diff_core::engine::DecompileOptions>> {
     if cli.no_decompile
-        || cli.detail != DetailMode::Full
+        || !detail_full
         || cli.pdf_visual
         || cli.sync.is_some()
         || cli.base.is_some()
@@ -1644,14 +1729,22 @@ fn resolve_decompile_options(
     };
     let builtin_dex = tool.is_none() && (left_presence.dex || right_presence.dex);
     // Interactive sessions always get the approval prompt. Headless
-    // DEX/APK runs may use the embedded decompiler directly, because
-    // --detail full already expresses the request and there is no terminal
-    // available to answer a prompt. External objdump always prompts.
-    let allow = (builtin_dex && !io::stdin().is_terminal())
-        || confirm_decompile(left, right, tool.as_deref(), cli.yes)?;
+    // DEX/APK runs may use the embedded DEX->Java decompiler directly,
+    // because --detail full already expresses the request and there is no
+    // terminal available to answer a prompt. That automatic grant does not
+    // cover native disassembly; it needs -y or an interactive yes.
+    let auto_dex = builtin_dex && !io::stdin().is_terminal();
+    let approved = if auto_dex && !cli.yes {
+        false
+    } else {
+        confirm_decompile(left, right, tool.as_deref(), cli.yes)?
+    };
+    let allow = auto_dex || approved;
+    let allow_native = approved;
     Ok(allow.then_some(diff_core::engine::DecompileOptions {
         objdump: tool,
         max_lines: 20_000,
+        allow_native,
     }))
 }
 

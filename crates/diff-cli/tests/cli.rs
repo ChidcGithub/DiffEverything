@@ -248,6 +248,113 @@ fn full_detail_without_yes_skips_decompile_when_noninteractive() {
 }
 
 #[test]
+fn quiet_file_merge_still_writes_merge_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.txt");
+    let left = dir.path().join("left.txt");
+    let right = dir.path().join("right.txt");
+    let merged = dir.path().join("merged.txt");
+    std::fs::write(&base, "a\nb\nc\n").unwrap();
+    std::fs::write(&left, "A\nb\nc\n").unwrap();
+    std::fs::write(&right, "a\nb\nC\n").unwrap();
+    let output = run_str(&[
+        "--base",
+        base.to_str().unwrap(),
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--merge-output",
+        merged.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(std::fs::read_to_string(&merged).unwrap(), "A\nb\nC\n");
+}
+
+#[test]
+fn no_decompile_clears_options_loaded_from_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.json");
+    let fake_objdump = dir.path().join("fake-objdump");
+    std::fs::write(&fake_objdump, b"not an executable").unwrap();
+
+    let save = run_str(&[
+        fixture("executable/hello-old").to_str().unwrap(),
+        fixture("executable/hello-new").to_str().unwrap(),
+        "--detail",
+        "full",
+        "-y",
+        "--objdump",
+        fake_objdump.to_str().unwrap(),
+        "--save-session",
+        session.to_str().unwrap(),
+        "--no-color",
+    ]);
+    assert_eq!(save.status.code(), Some(1), "{}", stderr(&save));
+
+    // The session records external decompilation options. `--no-decompile`
+    // must clear them rather than let the saved value bypass the flag.
+    let load = run_str(&[
+        "--load-session",
+        session.to_str().unwrap(),
+        "--no-decompile",
+        "--no-color",
+    ]);
+    assert_eq!(load.status.code(), Some(1), "{}", stderr(&load));
+    assert!(
+        !stderr(&load).contains("decompilation failed"),
+        "decompilation ran despite --no-decompile: {}",
+        stderr(&load)
+    );
+    assert!(!stdout(&load).contains("decompiled code"));
+
+    // Without -y and without a terminal, an external tool must not run just
+    // because the session remembers it.
+    let headless = run_str(&["--load-session", session.to_str().unwrap(), "--no-color"]);
+    assert_eq!(headless.status.code(), Some(1), "{}", stderr(&headless));
+    assert!(
+        !stderr(&headless).contains("decompilation failed"),
+        "saved external decompiler ran without approval: {}",
+        stderr(&headless)
+    );
+    assert!(
+        stderr(&headless).contains("stdin is not a terminal"),
+        "expected an approval skip warning: {}",
+        stderr(&headless)
+    );
+}
+
+#[test]
+fn malformed_odf_documents_fall_back_instead_of_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    for extension in ["odt", "odp"] {
+        let old = dir.path().join(format!("bad-old.{extension}"));
+        let new = dir.path().join(format!("bad-new.{extension}"));
+        std::fs::write(&old, "hello\n").unwrap();
+        std::fs::write(&new, "world\n").unwrap();
+        let output = run_str(&[
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "--no-progress",
+            "--no-color",
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{extension}: {}",
+            stderr(&output)
+        );
+        assert!(
+            !stderr(&output).contains("panicked"),
+            "{extension}: {}",
+            stderr(&output)
+        );
+        let text = stdout(&output);
+        assert!(text.contains("DIFFERENT"), "{extension}: {text}");
+    }
+}
+
+#[test]
 fn concise_detail_suppresses_equal_context() {
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old.txt");
@@ -860,6 +967,34 @@ fn folder_three_way_merge_clean_exit_zero() {
         !stdout(&output).contains("conflict:"),
         "{}",
         stdout(&output)
+    );
+}
+
+#[test]
+fn creates_and_applies_single_file_bsdiff() {
+    let dir = tempfile::tempdir().unwrap();
+    let patch_path = dir.path().join("file.bsdiff");
+    let output_path = dir.path().join("applied.bin");
+    let created = run(&[
+        &fixture("binary/old.bin"),
+        &fixture("binary/new.bin"),
+        Path::new("--patch-output"),
+        &patch_path,
+        Path::new("--no-color"),
+    ]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    let applied = run(&[
+        &fixture("binary/old.bin"),
+        Path::new("--apply-patch"),
+        &patch_path,
+        Path::new("--merge-output"),
+        &output_path,
+        Path::new("--no-color"),
+    ]);
+    assert_eq!(applied.status.code(), Some(0), "{}", stderr(&applied));
+    assert_eq!(
+        std::fs::read(&output_path).unwrap(),
+        std::fs::read(fixture("binary/new.bin")).unwrap()
     );
 }
 
@@ -1477,6 +1612,137 @@ fn alternate_reports_are_well_formed() {
     assert!(text.starts_with("--- "));
     assert!(text.contains("+++ "));
     assert!(text.contains("@@ -1,5 +1,7 @@"));
+}
+
+#[test]
+fn unified_default_keeps_complete_hunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.txt");
+    let new = dir.path().join("new.txt");
+    std::fs::write(&old, "a\nb\nc\nd\ne\nf\n").unwrap();
+    std::fs::write(&new, "a\nB\nc\nd\nE\nf\n").unwrap();
+    let concise = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "unified",
+        "--no-color",
+    ]);
+    let full = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "unified",
+        "--detail",
+        "full",
+        "--no-color",
+    ]);
+    assert_eq!(concise.status.code(), Some(1));
+    assert_eq!(
+        stdout(&concise),
+        stdout(&full),
+        "default unified output must keep complete hunks"
+    );
+    let text = stdout(&concise);
+    assert!(text.contains("-b") && text.contains("+B"), "{text}");
+    assert!(text.contains("-e") && text.contains("+E"), "{text}");
+}
+
+#[test]
+fn unified_head_selects_changed_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.txt");
+    let new = dir.path().join("new.txt");
+    let old_text: String = (1..=30).map(|line| format!("line{line}\n")).collect();
+    let new_text: String = (1..=30)
+        .map(|line| {
+            if line == 15 {
+                "CHANGED\n".to_string()
+            } else {
+                format!("line{line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&old, old_text).unwrap();
+    std::fs::write(&new, new_text).unwrap();
+    let output = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "unified",
+        "--head",
+        "1",
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains("No differences"), "{text}");
+    assert!(text.contains("@@ "), "{text}");
+    assert!(
+        text.contains("-line15") || text.contains("+CHANGED"),
+        "{text}"
+    );
+}
+
+#[test]
+fn name_only_json_is_valid_json() {
+    let output = run_str(&[
+        fixture("text/old.txt").to_str().unwrap(),
+        fixture("text/new.txt").to_str().unwrap(),
+        "--format",
+        "json",
+        "--name-only",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("name-only JSON");
+    assert!(
+        value["changed_paths"]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty()),
+        "{value}"
+    );
+}
+
+#[test]
+fn reordered_csv_columns_are_reported_as_different() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.csv");
+    let new = dir.path().join("new.csv");
+    std::fs::write(&old, "a,b\n1,2\n").unwrap();
+    std::fs::write(&new, "b,a\n2,1\n").unwrap();
+    let output = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--format",
+        "json",
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "different");
+    assert_eq!(
+        value["root"]["body"]["columns_moved"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{value}"
+    );
+}
+
+#[test]
+fn invalid_exclude_glob_is_a_runtime_error() {
+    let output = run_str(&[
+        fixture("dir/left").to_str().unwrap(),
+        fixture("dir/right").to_str().unwrap(),
+        "--exclude",
+        "[bad",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("invalid exclude"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]
@@ -3169,7 +3435,8 @@ fn sftp_remote_inputs_with_local_server() {
     let _ = child.kill();
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let text = stdout(&output);
-    assert!(text.contains("sftp://test:test@127.0.0.1"), "{text}");
+    assert!(text.contains("sftp://***:***@127.0.0.1"), "{text}");
+    assert!(!text.contains("test:test@"), "credentials leaked: {text}");
     assert!(text.contains("@@ "), "{text}");
 }
 
@@ -3237,7 +3504,8 @@ fn smb_remote_inputs_with_local_server() {
         stderr(&file_output)
     );
     let text = stdout(&file_output);
-    assert!(text.contains("smb://test:test@127.0.0.1"), "{text}");
+    assert!(text.contains("smb://***:***@127.0.0.1"), "{text}");
+    assert!(!text.contains("test:test@"), "credentials leaked: {text}");
     assert!(text.contains("@@ "), "{text}");
 
     assert_eq!(dir_output.status.code(), Some(1), "{}", stderr(&dir_output));

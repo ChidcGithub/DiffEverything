@@ -11,6 +11,84 @@ fn fixture(relative: &str) -> PathBuf {
     path.join("fixtures").join(relative)
 }
 
+fn pdf_with_text(text: &[u8]) -> Vec<u8> {
+    let mut content = b"BT /F1 12 Tf 72 720 Td (".to_vec();
+    content.extend_from_slice(text);
+    content.extend_from_slice(b") Tj ET");
+    let objects: [Vec<u8>; 5] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        {
+            let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+            stream.extend_from_slice(&content);
+            stream.extend_from_slice(b"\nendstream");
+            stream
+        },
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n");
+    pdf.extend_from_slice(format!("{xref}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn shape(name: &str, text: &str) -> ParsedShape {
+    ParsedShape {
+        name: name.to_string(),
+        kind: "text".to_string(),
+        text: text.to_string(),
+        geometry: None,
+        font_metrics: None,
+        table: None,
+        media: None,
+        media_sha256: None,
+        media_size: None,
+    }
+}
+
+#[test]
+fn duplicate_shape_names_keep_every_occurrence() {
+    let left = vec![shape("Dup", "Title\nOld body"), shape("Dup", "same")];
+    let right = vec![shape("Dup", "Title\nNew body"), shape("Dup", "same")];
+    let changes = compare_shapes(&left, &right, 1, 10);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].name, "Dup");
+    assert!(changes[0].text.is_some(), "{changes:?}");
+}
+
+#[test]
+fn pdf_font_byte_strings_do_not_collapse_to_replacement_characters() {
+    let left = pdf_with_text(b"caf\xe9");
+    let right = pdf_with_text(b"caf\xe8");
+    let diff = compare_pdf_documents(&left, &right).expect("valid PDFs");
+    assert!(
+        !diff.blocks.is_empty(),
+        "different text should produce a block change"
+    );
+    let text = diff
+        .blocks
+        .iter()
+        .flat_map(|block| block.left.iter().chain(block.right.iter()))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("café"), "{text:?}");
+    assert!(text.contains("cafè"), "{text:?}");
+}
+
 #[test]
 fn extracts_pdf_text_with_page_markers() {
     let bytes = std::fs::read(fixture("pdf/new.pdf")).unwrap();

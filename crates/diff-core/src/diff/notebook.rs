@@ -582,12 +582,16 @@ fn parse_cell(value: &Value) -> std::result::Result<Cell, String> {
 }
 
 fn signature(cell: &Cell) -> String {
+    // Execution counts are part of a cell's identity when IDs are missing;
+    // otherwise a rerun-only change matches the signature and is skipped
+    // before `compare_cell` can report it.
     format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}",
         cell.id.clone().unwrap_or_default(),
         cell.cell_type,
         cell.source,
-        cell.outputs
+        cell.outputs,
+        cell.execution_count
     )
 }
 
@@ -595,6 +599,7 @@ fn cell_equal(left: &Cell, right: &Cell) -> bool {
     left.cell_type == right.cell_type
         && left.source == right.source
         && left.outputs == right.outputs
+        && left.execution_count == right.execution_count
 }
 
 fn id_map(notebook: &Notebook) -> BTreeMap<String, Cell> {

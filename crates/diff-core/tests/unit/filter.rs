@@ -138,6 +138,49 @@ fn filter_text_keeps_matching_line() {
 }
 
 #[test]
+fn huge_filter_context_keeps_the_match() {
+    let node = DiffNode::new(
+        "text",
+        DiffStatus::Different,
+        DiffBody::Text(TextDiff {
+            format: "text".into(),
+            encoding_left: "utf-8".into(),
+            encoding_right: "utf-8".into(),
+            left_lines: 2,
+            right_lines: 2,
+            byte_difference_ratio: 0.0,
+            added_lines: 2,
+            removed_lines: 2,
+            hunks: vec![TextHunk {
+                old_start: 1,
+                old_len: 2,
+                new_start: 1,
+                new_len: 2,
+                lines: vec![
+                    line(TextTag::Delete, Some(1), None, "alpha"),
+                    line(TextTag::Insert, None, Some(1), "beta"),
+                    line(TextTag::Delete, Some(2), None, "gamma"),
+                    line(TextTag::Insert, None, Some(2), "delta"),
+                ],
+            }],
+            truncated: false,
+        }),
+    );
+    let mut report = report(node);
+    let filter = ContentFilter::new(None, None, &["beta".to_string()], usize::MAX).unwrap();
+    assert!(apply(&mut report, &filter));
+    match &report.root.body {
+        DiffBody::Text(diff) => {
+            assert!(
+                diff.hunks[0].lines.iter().any(|line| line.text == "beta"),
+                "matching line must survive an arbitrarily large context"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn filter_can_drop_unrelated_nodes() {
     let node = DiffNode::new(
         "unrelated",

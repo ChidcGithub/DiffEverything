@@ -211,6 +211,7 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
             destination,
             &name,
             "Downloading",
+            (!config.yes).then_some(LARGE_FILE_BYTES),
         ) {
             Ok(status) if status.success() && destination.is_file() => {
                 warn_if_actual_large(destination, &clean_url, total);
@@ -232,6 +233,7 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
         authorization.as_deref(),
         config.timeout,
         config.progress,
+        config.yes,
     ) {
         let _ = fs::remove_file(destination);
         return Err(error);
@@ -329,6 +331,7 @@ fn download_builtin(
     authorization: Option<&str>,
     timeout: Duration,
     progress: &ProgressHandle,
+    allow_large: bool,
 ) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
@@ -357,6 +360,11 @@ fn download_builtin(
         }
         file.write_all(&buffer[..read])?;
         written += read as u64;
+        if !allow_large && written > LARGE_FILE_BYTES {
+            drop(file);
+            let _ = fs::remove_file(destination);
+            anyhow::bail!("download exceeds 100 MiB; rerun with -y to allow it");
+        }
         if progress.enabled() {
             progress.set_message(&format!("Downloading {name} ({})", display_size(written)));
         }
@@ -463,6 +471,7 @@ fn run_with_progress(
     watch_path: &Path,
     name: &str,
     verb: &str,
+    max_bytes: Option<u64>,
 ) -> Result<std::process::ExitStatus> {
     let mut child = command
         .spawn()
@@ -483,6 +492,11 @@ fn run_with_progress(
         if let Ok(metadata) = fs::metadata(watch_path)
             && metadata.is_file()
         {
+            if max_bytes.is_some_and(|limit| metadata.len() > limit) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("{verb} {name} exceeds 100 MiB; rerun with -y to allow it");
+            }
             progress.set_message(&format!("{verb} {name} ({})", display_size(metadata.len())));
         } else {
             progress.set_message(&format!("{verb} {name}"));
@@ -528,7 +542,15 @@ pub fn prepare_repository(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let status = run_with_progress(command, timeout, progress, destination, spec, "Cloning")?;
+    let status = run_with_progress(
+        command,
+        timeout,
+        progress,
+        destination,
+        spec,
+        "Cloning",
+        None,
+    )?;
     if !status.success() {
         let _ = fs::remove_dir_all(destination);
         let mut fallback = Command::new("git");
@@ -540,7 +562,15 @@ pub fn prepare_repository(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let status = run_with_progress(fallback, timeout, progress, destination, spec, "Cloning")?;
+        let status = run_with_progress(
+            fallback,
+            timeout,
+            progress,
+            destination,
+            spec,
+            "Cloning",
+            None,
+        )?;
         if !status.success() {
             anyhow::bail!("git clone failed for {spec}");
         }

@@ -6,16 +6,23 @@ use serde_json::{Map, Number, Value, json};
 ///
 /// Byte strings become `{"$bytes": "<base64>"}` and tags become
 /// `{"$tag": <number>, "value": ...}` so no information is silently lost.
+/// Maximum nesting accepted from an untrusted serialization payload. Every
+/// recursive decoder in this module shares the limit so a small malicious
+/// file cannot exhaust the process stack.
+const MAX_NESTING: usize = 128;
+
 pub fn parse_cbor(bytes: &[u8]) -> Result<Value, String> {
     let mut reader = CborReader { bytes, pos: 0 };
     let mut values = Vec::new();
     while !reader.is_empty() {
-        values.push(reader.value()?);
+        values.push(reader.value(0)?);
     }
     match values.len() {
         0 => Err("CBOR input is empty".to_string()),
         1 => Ok(values.remove(0)),
-        _ => Ok(Value::Array(values)),
+        // A stream of top-level values is not the same thing as one array
+        // containing those values; keep them distinguishable.
+        _ => Ok(json!({ "$sequence": values })),
     }
 }
 
@@ -67,7 +74,10 @@ impl CborReader<'_> {
         })
     }
 
-    fn value(&mut self) -> Result<Value, String> {
+    fn value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_NESTING {
+            return Err(format!("CBOR: nesting exceeds {MAX_NESTING} levels"));
+        }
         let initial = self.byte()?;
         let major = initial >> 5;
         let info = initial & 0x1f;
@@ -90,13 +100,13 @@ impl CborReader<'_> {
             }
             2 => self.byte_string(info),
             3 => self.text_string(info),
-            4 => self.array(info),
-            5 => self.map(info),
+            4 => self.array(info, depth + 1),
+            5 => self.map(info, depth + 1),
             6 => {
                 let tag = self
                     .argument(info)?
                     .ok_or_else(|| "CBOR: indefinite tag".to_string())?;
-                let value = self.value()?;
+                let value = self.value(depth + 1)?;
                 Ok(json!({"$tag": tag, "value": value}))
             }
             7 => self.simple(info),
@@ -162,17 +172,17 @@ impl CborReader<'_> {
             .map_err(|error| format!("CBOR: invalid UTF-8: {error}"))
     }
 
-    fn array(&mut self, info: u8) -> Result<Value, String> {
+    fn array(&mut self, info: u8, depth: usize) -> Result<Value, String> {
         let mut values = Vec::new();
         match self.argument(info)? {
             Some(len) => {
                 for _ in 0..len {
-                    values.push(self.value()?);
+                    values.push(self.value(depth)?);
                 }
             }
             None => {
                 while self.peek() != Some(0xff) {
-                    values.push(self.value()?);
+                    values.push(self.value(depth)?);
                 }
                 self.pos += 1;
             }
@@ -180,11 +190,11 @@ impl CborReader<'_> {
         Ok(Value::Array(values))
     }
 
-    fn map(&mut self, info: u8) -> Result<Value, String> {
+    fn map(&mut self, info: u8, depth: usize) -> Result<Value, String> {
         let mut map = Map::new();
         let read_entry = |reader: &mut Self, map: &mut Map<String, Value>| -> Result<(), String> {
-            let key = reader.value()?;
-            let value = reader.value()?;
+            let key = reader.value(depth)?;
+            let value = reader.value(depth)?;
             map.insert(cbor_key(&key), value);
             Ok(())
         };
@@ -264,12 +274,12 @@ pub fn parse_messagepack(bytes: &[u8]) -> Result<Value, String> {
     let mut reader = MsgPackReader { bytes, pos: 0 };
     let mut values = Vec::new();
     while !reader.is_empty() {
-        values.push(reader.value()?);
+        values.push(reader.value(0)?);
     }
     match values.len() {
         0 => Err("MessagePack input is empty".to_string()),
         1 => Ok(values.remove(0)),
-        _ => Ok(Value::Array(values)),
+        _ => Ok(json!({ "$sequence": values })),
     }
 }
 
@@ -300,12 +310,15 @@ impl MsgPackReader<'_> {
         Ok(self.take(1)?[0])
     }
 
-    fn value(&mut self) -> Result<Value, String> {
+    fn value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_NESTING {
+            return Err(format!("MessagePack: nesting exceeds {MAX_NESTING} levels"));
+        }
         let marker = self.byte()?;
         match marker {
             0x00..=0x7f => Ok(Value::Number(Number::from(marker))),
-            0x80..=0x8f => self.map(usize::from(marker & 0x0f)),
-            0x90..=0x9f => self.array(usize::from(marker & 0x0f)),
+            0x80..=0x8f => self.map(usize::from(marker & 0x0f), depth + 1),
+            0x90..=0x9f => self.array(usize::from(marker & 0x0f), depth + 1),
             0xa0..=0xbf => self.string(usize::from(marker & 0x1f)),
             0xc0 => Ok(Value::Null),
             0xc2 => Ok(Value::Bool(false)),
@@ -383,21 +396,21 @@ impl MsgPackReader<'_> {
             }
             0xdc => {
                 let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
-                self.array(len)
+                self.array(len, depth + 1)
             }
             0xdd => {
                 let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
                     .map_err(|_| "MessagePack: length overflow")?;
-                self.array(len)
+                self.array(len, depth + 1)
             }
             0xde => {
                 let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
-                self.map(len)
+                self.map(len, depth + 1)
             }
             0xdf => {
                 let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
                     .map_err(|_| "MessagePack: length overflow")?;
-                self.map(len)
+                self.map(len, depth + 1)
             }
             0xe0..=0xff => Ok(Value::Number(Number::from(i64::from(marker as i8)))),
             _ => Err(format!("MessagePack: unsupported marker 0x{marker:02x}")),
@@ -421,19 +434,19 @@ impl MsgPackReader<'_> {
         Ok(json!({"$ext": kind, "data": BASE64.encode(data)}))
     }
 
-    fn array(&mut self, len: usize) -> Result<Value, String> {
+    fn array(&mut self, len: usize, depth: usize) -> Result<Value, String> {
         let mut values = Vec::with_capacity(len.min(1024));
         for _ in 0..len {
-            values.push(self.value()?);
+            values.push(self.value(depth)?);
         }
         Ok(Value::Array(values))
     }
 
-    fn map(&mut self, len: usize) -> Result<Value, String> {
+    fn map(&mut self, len: usize, depth: usize) -> Result<Value, String> {
         let mut map = Map::new();
         for _ in 0..len {
-            let key = self.value()?;
-            let value = self.value()?;
+            let key = self.value(depth)?;
+            let value = self.value(depth)?;
             map.insert(msgpack_key(&key), value);
         }
         Ok(Value::Object(map))
@@ -469,7 +482,7 @@ fn float64(value: f64) -> Value {
 /// payloads become strings and binary payloads become base64 objects.
 pub fn parse_protobuf(bytes: &[u8]) -> Result<Value, String> {
     let mut reader = ProtoReader { bytes, pos: 0 };
-    let fields = reader.fields(None)?;
+    let fields = reader.fields(None, 0)?;
     if reader.pos != bytes.len() {
         return Err("protobuf: trailing bytes".to_string());
     }
@@ -511,7 +524,14 @@ impl ProtoReader<'_> {
         Ok(slice)
     }
 
-    fn fields(&mut self, end_group: Option<u64>) -> Result<Map<String, Value>, String> {
+    fn fields(
+        &mut self,
+        end_group: Option<u64>,
+        depth: usize,
+    ) -> Result<Map<String, Value>, String> {
+        if depth > MAX_NESTING {
+            return Err(format!("protobuf: nesting exceeds {MAX_NESTING} levels"));
+        }
         let mut map = Map::new();
         while self.pos < self.bytes.len() {
             let key = self.varint()?;
@@ -538,10 +558,10 @@ impl ProtoReader<'_> {
                 2 => {
                     let len = usize::try_from(self.varint()?)
                         .map_err(|_| "protobuf: length overflow".to_string())?;
-                    self.length_delimited(len)?
+                    self.length_delimited(len, depth + 1)?
                 }
                 3 => {
-                    let nested = self.fields(Some(field))?;
+                    let nested = self.fields(Some(field), depth + 1)?;
                     Value::Object(nested)
                 }
                 5 => {
@@ -559,19 +579,19 @@ impl ProtoReader<'_> {
         }
     }
 
-    fn length_delimited(&mut self, len: usize) -> Result<Value, String> {
+    fn length_delimited(&mut self, len: usize, depth: usize) -> Result<Value, String> {
         let data = self.take(len)?;
         if let Ok(text) = std::str::from_utf8(data)
             && is_printable(text)
         {
             return Ok(Value::String(text.to_string()));
         }
-        if len > 0 {
+        if len > 0 && depth <= MAX_NESTING {
             let mut nested = ProtoReader {
                 bytes: data,
                 pos: 0,
             };
-            if let Ok(fields) = nested.fields(None)
+            if let Ok(fields) = nested.fields(None, depth)
                 && nested.pos == data.len()
                 && !fields.is_empty()
             {

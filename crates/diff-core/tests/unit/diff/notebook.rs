@@ -39,6 +39,36 @@ fn compares_cells_by_id() {
 }
 
 #[test]
+fn reports_execution_count_changes_without_cell_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = write_notebook(
+        dir.path(),
+        "left.ipynb",
+        vec![json!({
+            "cell_type": "code",
+            "source": "value = 1\n",
+            "outputs": [],
+            "execution_count": 1,
+            "metadata": {}
+        })],
+    );
+    let right = write_notebook(
+        dir.path(),
+        "right.ipynb",
+        vec![json!({
+            "cell_type": "code",
+            "source": "value = 1\n",
+            "outputs": [],
+            "execution_count": 2,
+            "metadata": {}
+        })],
+    );
+    let diff = compare_notebooks(&left, &right, 100).unwrap();
+    assert_eq!(diff.changed_cells.len(), 1, "{diff:?}");
+    assert!(diff.changed_cells[0].execution_changed);
+}
+
+#[test]
 fn reports_moved_cells() {
     let dir = tempfile::tempdir().unwrap();
     let left = write_notebook(

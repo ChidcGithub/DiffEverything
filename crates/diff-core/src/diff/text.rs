@@ -117,9 +117,19 @@ fn compare_text_impl(
         common_suffix += 1;
     }
     let middle_start = common_prefix.saturating_sub(context);
-    let left_end =
-        (left_diff_lines.len().saturating_sub(common_suffix) + context).min(left_diff_lines.len());
-    let right_end = (right_diff_lines.len().saturating_sub(common_suffix) + context)
+    // `context` comes from the command line and may be arbitrarily large. Use
+    // saturating arithmetic here: a plain `+` overflows for values close to
+    // `usize::MAX`, which in release builds can wrap to a tiny range and make
+    // two different files look equal.
+    let left_end = left_diff_lines
+        .len()
+        .saturating_sub(common_suffix)
+        .saturating_add(context)
+        .min(left_diff_lines.len());
+    let right_end = right_diff_lines
+        .len()
+        .saturating_sub(common_suffix)
+        .saturating_add(context)
         .min(right_diff_lines.len());
     let left_middle = left_diff_lines[middle_start..left_end].concat();
     let right_middle = right_diff_lines[middle_start..right_end].concat();
@@ -182,18 +192,31 @@ fn compare_text_impl(
         }
 
         let slice_start = first_change.saturating_sub(context);
-        let slice_end = (last_change + context).min(changes.len().saturating_sub(1));
+        let slice_end = last_change
+            .saturating_add(context)
+            .min(changes.len().saturating_sub(1));
         let slice = &changes[slice_start..=slice_end];
+        // For a zero-length range (pure insertion/deletion) unified headers
+        // point at the line *before* the edit. Count the old/new lines that
+        // precede the slice instead of using the first line of the slice.
+        let old_before = changes[..slice_start]
+            .iter()
+            .filter(|change| change.old_index().is_some())
+            .count();
+        let new_before = changes[..slice_start]
+            .iter()
+            .filter(|change| change.new_index().is_some())
+            .count();
         let old_start = slice
             .iter()
             .find_map(|change| change.old_index())
             .map(|index| index + middle_start + 1)
-            .unwrap_or(middle_start + 1);
+            .unwrap_or(middle_start + old_before);
         let new_start = slice
             .iter()
             .find_map(|change| change.new_index())
             .map(|index| index + middle_start + 1)
-            .unwrap_or(middle_start + 1);
+            .unwrap_or(middle_start + new_before);
         let old_len = slice
             .iter()
             .filter(|change| change.old_index().is_some())

@@ -96,6 +96,38 @@ impl PdfVisualReport {
     }
 }
 
+fn prepare_visual_output_dir(output_dir: &Path) -> Result<PathBuf> {
+    if output_dir.exists() {
+        if !output_dir.is_dir() {
+            return Err(DiffError::Invalid(format!(
+                "PDF visual output is not a directory: {}",
+                output_dir.display()
+            )));
+        }
+        if fs::read_dir(output_dir)?.next().is_some() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            for attempt in 0..100u32 {
+                let candidate =
+                    output_dir.join(format!("run-{stamp}-{}-{attempt}", std::process::id()));
+                if !candidate.exists() {
+                    fs::create_dir_all(&candidate)?;
+                    return Ok(candidate);
+                }
+            }
+            return Err(DiffError::Invalid(format!(
+                "could not create a fresh PDF visual output directory under {}",
+                output_dir.display()
+            )));
+        }
+        return Ok(output_dir.to_path_buf());
+    }
+    fs::create_dir_all(output_dir)?;
+    Ok(output_dir.to_path_buf())
+}
+
 pub fn visual_pdf_diff(
     left: &Path,
     right: &Path,
@@ -117,9 +149,10 @@ pub fn visual_pdf_diff(
     }
     let max_pages = options.max_pages.min(left_pages.max(right_pages)).max(1);
 
-    if output_dir.exists() {
-        fs::remove_dir_all(output_dir)?;
-    }
+    // Never delete a user-supplied directory: it may contain the input PDFs
+    // or unrelated work. If it already has content, write this run into a
+    // fresh child directory instead.
+    let output_dir = prepare_visual_output_dir(output_dir)?;
     let left_dir = output_dir.join("left");
     let right_dir = output_dir.join("right");
     let heatmap_dir = output_dir.join("heatmaps");
@@ -261,7 +294,7 @@ fn page_number(path: &Path) -> Option<u32> {
         .ok()
 }
 
-fn pdf_page_count(path: &Path) -> Result<usize> {
+pub(crate) fn pdf_page_count(path: &Path) -> Result<usize> {
     let document = lopdf::Document::load(path).map_err(|error| {
         DiffError::Invalid(format!("cannot read PDF {}: {error}", path.display()))
     })?;

@@ -49,10 +49,10 @@ pub fn render(report: &DiffReport) -> String {
             "`{}`: +{} / -{} lines\n",
             decompiled.tool, decompiled.text.added_lines, decompiled.text.removed_lines
         );
-        let _ = writeln!(out, "```diff");
+        let mut block = String::new();
         for hunk in &decompiled.text.hunks {
             let _ = writeln!(
-                out,
+                block,
                 "@@ -{},{} +{},{} @@",
                 hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
             );
@@ -62,10 +62,10 @@ pub fn render(report: &DiffReport) -> String {
                     TextTag::Delete => '-',
                     TextTag::Insert => '+',
                 };
-                let _ = writeln!(out, "{prefix}{}", line.text);
+                let _ = writeln!(block, "{prefix}{}", line.text);
             }
         }
-        let _ = writeln!(out, "```");
+        write_fenced(&mut out, "diff", &block);
     }
 
     if !report.warnings.is_empty() {
@@ -76,6 +76,27 @@ pub fn render(report: &DiffReport) -> String {
     }
 
     out
+}
+
+/// Write a fenced code block whose fence is longer than every backtick run
+/// that could close the block. A context line containing ``` otherwise
+/// terminates the fence and lets untrusted content escape into Markdown/HTML.
+fn write_fenced(out: &mut String, language: &str, content: &str) {
+    let mut width = 3usize;
+    for line in content.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent <= 3 {
+            let ticks = line[indent..].chars().take_while(|ch| *ch == '`').count();
+            width = width.max(ticks + 1);
+        }
+    }
+    let fence = "`".repeat(width);
+    let _ = writeln!(out, "{fence}{language}");
+    out.push_str(content);
+    if !content.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = writeln!(out, "{fence}");
 }
 
 fn render_node(node: &DiffNode, level: usize, out: &mut String) {
@@ -91,10 +112,10 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 diff.removed_lines,
                 if diff.truncated { " (truncated)" } else { "" }
             );
-            let _ = writeln!(out, "\n```diff");
+            let mut block = String::new();
             for hunk in &diff.hunks {
                 let _ = writeln!(
-                    out,
+                    block,
                     "@@ -{},{} +{},{} @@",
                     hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
                 );
@@ -104,10 +125,12 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                         TextTag::Delete => '-',
                         TextTag::Insert => '+',
                     };
-                    let _ = writeln!(out, "{prefix}{}", render_text_line(line));
+                    let _ = writeln!(block, "{prefix}{}", render_text_line(line));
                 }
             }
-            let _ = writeln!(out, "```\n");
+            out.push('\n');
+            write_fenced(out, "diff", &block);
+            out.push('\n');
         }
         DiffBody::Tokens(diff) => {
             let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
@@ -119,16 +142,18 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 diff.removed_tokens,
                 if diff.truncated { " (truncated)" } else { "" }
             );
-            let _ = writeln!(out, "\n```diff");
+            let mut block = String::new();
             for chunk in &diff.chunks {
                 let prefix = match chunk.tag {
                     TextTag::Equal => ' ',
                     TextTag::Delete => '-',
                     TextTag::Insert => '+',
                 };
-                let _ = writeln!(out, "{prefix}{}", chunk.text);
+                let _ = writeln!(block, "{prefix}{}", chunk.text);
             }
-            let _ = writeln!(out, "```\n");
+            out.push('\n');
+            write_fenced(out, "diff", &block);
+            out.push('\n');
         }
         DiffBody::Tree(diff) => {
             let _ = writeln!(out, "{heading} {}\n", display_title(&node.label));
@@ -189,10 +214,10 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                     }
                 );
                 if let Some(source) = &cell.source {
-                    let _ = writeln!(out, "\n```diff");
+                    let mut block = String::new();
                     for hunk in &source.hunks {
                         let _ = writeln!(
-                            out,
+                            block,
                             "@@ -{},{} +{},{} @@",
                             hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
                         );
@@ -202,10 +227,11 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                                 TextTag::Delete => '-',
                                 TextTag::Insert => '+',
                             };
-                            let _ = writeln!(out, "{prefix}{}", line.text);
+                            let _ = writeln!(block, "{prefix}{}", line.text);
                         }
                     }
-                    let _ = writeln!(out, "```");
+                    out.push('\n');
+                    write_fenced(out, "diff", &block);
                 }
             }
             let _ = writeln!(out);
@@ -435,7 +461,10 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             let _ = writeln!(
                 out,
                 "Workbook diff: **{} sheet(s)**, {} changed cell(s){}",
-                diff.sheets.len() + diff.sheets_added.len() + diff.sheets_removed.len(),
+                diff.sheets.len()
+                    + diff.sheets_added.len()
+                    + diff.sheets_removed.len()
+                    + diff.sheets_renamed.len(),
                 diff.sheets
                     .iter()
                     .map(|sheet| sheet.cells.len())
@@ -704,20 +733,21 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 let _ = writeln!(out, "- Detail rows were truncated");
             }
             if !diff.rows.is_empty() {
-                let _ = writeln!(out, "\n```text");
+                let mut block = String::new();
                 for row in &diff.rows {
                     let _ = writeln!(
-                        out,
+                        block,
                         "0x{:08x}  left  {}  |{}|",
                         row.offset, row.left_hex, row.left_ascii
                     );
                     let _ = writeln!(
-                        out,
+                        block,
                         "            right {}  |{}|",
                         row.right_hex, row.right_ascii
                     );
                 }
-                let _ = writeln!(out, "```");
+                out.push('\n');
+                write_fenced(out, "text", &block);
             }
             let _ = writeln!(out);
         }
@@ -800,10 +830,10 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
             "`{}`: +{} / -{} lines\n",
             decompiled.tool, decompiled.text.added_lines, decompiled.text.removed_lines
         );
-        let _ = writeln!(out, "```diff");
+        let mut block = String::new();
         for hunk in &decompiled.text.hunks {
             let _ = writeln!(
-                out,
+                block,
                 "@@ -{},{} +{},{} @@",
                 hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
             );
@@ -813,10 +843,10 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                     TextTag::Delete => '-',
                     TextTag::Insert => '+',
                 };
-                let _ = writeln!(out, "{prefix}{}", line.text);
+                let _ = writeln!(block, "{prefix}{}", line.text);
             }
         }
-        let _ = writeln!(out, "```");
+        write_fenced(out, "diff", &block);
     }
 }
 
@@ -839,16 +869,7 @@ fn compact_json(value: &serde_json::Value) -> String {
 }
 
 fn render_text_line(line: &TextLine) -> String {
-    if line.spans.is_empty() {
-        return line.text.clone();
-    }
-    let mut out = String::new();
-    for span in &line.spans {
-        if span.changed {
-            let _ = write!(out, "**{}**", span.text);
-        } else {
-            out.push_str(&span.text);
-        }
-    }
-    out
+    // Inside a fenced diff block Markdown does not render `**` emphasis, so
+    // adding it would change the literal text of the compared file.
+    line.text.clone()
 }

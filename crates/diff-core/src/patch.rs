@@ -756,6 +756,22 @@ fn parse_hdiff(patch: &[u8]) -> Result<HdiffBuffers> {
     let compressed_rle_code_size = read_hdiff_varint(patch, &mut position)?;
     let new_data_diff_size = read_hdiff_varint(patch, &mut position)?;
     let compressed_new_data_diff_size = read_hdiff_varint(patch, &mut position)?;
+    // These sizes drive allocations. A 512-byte patch must not be able to
+    // declare a multi-gigabyte output or decoder buffer.
+    const MAX_HDIFF_SIZE: usize = 1024 * 1024 * 1024;
+    for (label, size) in [
+        ("new size", new_size),
+        ("cover", cover_size),
+        ("RLE control", rle_ctrl_size),
+        ("RLE code", rle_code_size),
+        ("new-data diff", new_data_diff_size),
+    ] {
+        if size > MAX_HDIFF_SIZE {
+            return Err(DiffError::Invalid(format!(
+                "HDIFF13 {label} {size} exceeds the {MAX_HDIFF_SIZE} byte limit"
+            )));
+        }
+    }
 
     let mut compressed = false;
     let mut take_buffer =
@@ -813,16 +829,22 @@ fn decompress_hdiff_buffer(compress_type: &str, data: &[u8], expected: usize) ->
     let mut decoded = Vec::new();
     match compress_type {
         "zstd" => {
-            decoded = zstd::stream::decode_all(std::io::Cursor::new(data))
+            let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(data))
+                .map_err(|error| DiffError::Invalid(format!("HDIFF13 zstd: {error}")))?;
+            decoder
+                .take(expected as u64 + 1)
+                .read_to_end(&mut decoded)
                 .map_err(|error| DiffError::Invalid(format!("HDIFF13 zstd: {error}")))?;
         }
         "zlib" => {
             flate2::read::ZlibDecoder::new(data)
+                .take(expected as u64 + 1)
                 .read_to_end(&mut decoded)
                 .map_err(DiffError::Io)?;
         }
         "bzip2" => {
             bzip2::read::BzDecoder::new(data)
+                .take(expected as u64 + 1)
                 .read_to_end(&mut decoded)
                 .map_err(DiffError::Io)?;
         }
@@ -837,7 +859,9 @@ fn decompress_hdiff_buffer(compress_type: &str, data: &[u8], expected: usize) ->
                 .map_err(|error| DiffError::Invalid(format!("HDIFF13 lzma2: {error}")))?;
             let mut stream = Stream::new_raw_decoder(&filters)
                 .map_err(|error| DiffError::Invalid(format!("HDIFF13 lzma2: {error}")))?;
-            decoded.reserve(expected.max(1024));
+            // Do not reserve the untrusted `expected` size up front; grow the
+            // buffer as the decoder produces data and check the bound below.
+            decoded.reserve(expected.min(64 * 1024));
             let mut input = &data[1..];
             loop {
                 decoded.reserve(64 * 1024);
@@ -1020,7 +1044,7 @@ pub fn apply_pure_hdiff(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
     let mut new_pos_back = 0usize;
     let mut diff_pos = 0usize;
     let mut rle = HdiffRle::new(&header.rle_ctrl, &header.rle_code);
-    let mut new_data = Vec::with_capacity(header.new_size);
+    let mut new_data = Vec::new();
 
     for _ in 0..header.cover_count {
         let (old_delta, sign) = read_hdiff_tagged(&header.cover_buf, &mut cover_pos, 1)?;
@@ -1038,25 +1062,34 @@ pub fn apply_pure_hdiff(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
         let new_pos = new_pos_back
             .checked_add(new_gap)
             .ok_or_else(|| DiffError::Invalid("HDIFF13 new position overflow".to_string()))?;
-        if new_pos < new_pos_back || new_pos + length > header.new_size {
+        let new_end = new_pos
+            .checked_add(length)
+            .ok_or_else(|| DiffError::Invalid("HDIFF13 new position overflow".to_string()))?;
+        if new_pos < new_pos_back || new_end > header.new_size {
             return Err(DiffError::Invalid(
                 "HDIFF13 cover exceeds new data".to_string(),
             ));
         }
-        if old_pos + length > old.len() {
+        let old_end = old_pos
+            .checked_add(length)
+            .ok_or_else(|| DiffError::Invalid("HDIFF13 old position overflow".to_string()))?;
+        if old_end > old.len() {
             return Err(DiffError::Invalid(
                 "HDIFF13 cover exceeds old data".to_string(),
             ));
         }
 
         let literal_length = new_pos - new_pos_back;
-        if diff_pos + literal_length > header.new_data_diff.len() {
+        let literal_end = diff_pos
+            .checked_add(literal_length)
+            .ok_or_else(|| DiffError::Invalid("HDIFF13 literal position overflow".to_string()))?;
+        if literal_end > header.new_data_diff.len() {
             return Err(DiffError::Invalid(
                 "HDIFF13 literal data is truncated".to_string(),
             ));
         }
-        new_data.extend_from_slice(&header.new_data_diff[diff_pos..diff_pos + literal_length]);
-        diff_pos += literal_length;
+        new_data.extend_from_slice(&header.new_data_diff[diff_pos..literal_end]);
+        diff_pos = literal_end;
         rle.skip(literal_length)?;
 
         for offset in 0..length {
@@ -1064,8 +1097,8 @@ pub fn apply_pure_hdiff(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
             let delta = rle.next()?;
             new_data.push(old_byte.wrapping_add(delta));
         }
-        new_pos_back = new_pos + length;
-        old_pos += length;
+        new_pos_back = new_end;
+        old_pos = old_end;
     }
 
     if new_pos_back > header.new_size {
@@ -1074,13 +1107,16 @@ pub fn apply_pure_hdiff(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
         ));
     }
     let tail = header.new_size - new_pos_back;
-    if diff_pos + tail > header.new_data_diff.len() {
+    let tail_end = diff_pos
+        .checked_add(tail)
+        .ok_or_else(|| DiffError::Invalid("HDIFF13 tail position overflow".to_string()))?;
+    if tail_end > header.new_data_diff.len() {
         return Err(DiffError::Invalid(
             "HDIFF13 literal tail is truncated".to_string(),
         ));
     }
-    new_data.extend_from_slice(&header.new_data_diff[diff_pos..diff_pos + tail]);
-    diff_pos += tail;
+    new_data.extend_from_slice(&header.new_data_diff[diff_pos..tail_end]);
+    diff_pos = tail_end;
     rle.skip(tail)?;
     if diff_pos != header.new_data_diff.len() || !rle.is_finished() {
         return Err(DiffError::Invalid(

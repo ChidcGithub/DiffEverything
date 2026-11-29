@@ -1,7 +1,7 @@
 use crate::detect::{detect_bytes, detect_file};
 use crate::diff::{
-    binary, documents, executable, font, image as image_diff, sqlite, structured, table, text,
-    tokens, tree_diff, workbook,
+    binary, documents, documents_extra, executable, font, image as image_diff, sqlite, structured,
+    table, text, tokens, tree_diff, workbook,
 };
 use crate::error::{DiffError, Result};
 use crate::model::*;
@@ -37,6 +37,14 @@ pub struct DecompileOptions {
     pub objdump: Option<PathBuf>,
     #[serde(default = "default_decompile_max_lines")]
     pub max_lines: usize,
+    /// Native code disassembly is authorized separately from the embedded
+    /// DEX-to-Java path, which headless APK runs may use on their own.
+    #[serde(default = "default_true")]
+    pub allow_native: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_decompile_max_lines() -> usize {
@@ -48,6 +56,7 @@ impl Default for DecompileOptions {
         Self {
             objdump: None,
             max_lines: default_decompile_max_lines(),
+            allow_native: true,
         }
     }
 }
@@ -682,9 +691,11 @@ impl DiffEngine {
         let started = Instant::now();
         let left_kind = detect_file(left);
         let right_kind = detect_file(right);
-        let mut ctx = Ctx::default();
-        ctx.budget = Arc::new(ResourceBudget::new(self.options.max_expanded_bytes));
-        ctx.excludes = self.build_excludes(&mut ctx).map(Arc::new);
+        let mut ctx = Ctx {
+            budget: Arc::new(ResourceBudget::new(self.options.max_expanded_bytes)),
+            excludes: self.build_excludes()?.map(Arc::new),
+            ..Ctx::default()
+        };
         let pool = if self.options.jobs > 1 {
             Some(
                 ThreadPoolBuilder::new()
@@ -730,6 +741,7 @@ impl DiffEngine {
             decompiled: None,
         };
         if let Some(options) = &self.options.decompile
+            && options.allow_native
             && left_kind == FileKind::Executable
             && right_kind == FileKind::Executable
         {
@@ -1340,7 +1352,7 @@ impl DiffEngine {
             crate::ocr::ocr_pdf_text(left, ocr_options),
             crate::ocr::ocr_pdf_text(right, ocr_options),
         ) {
-            (Ok(left_text), Ok(right_text))
+            (Ok((left_text, left_truncated)), Ok((right_text, right_truncated)))
                 if !left_text.trim().is_empty() || !right_text.trim().is_empty() =>
             {
                 ctx.warn(format!(
@@ -1348,16 +1360,31 @@ impl DiffEngine {
                     display_label(label),
                     ocr_options.language
                 ));
-                Some(self.compare_text_strings(
-                    label,
-                    &left_text,
-                    &right_text,
-                    "poppler+tesseract",
-                    "poppler+tesseract",
-                    "pdf-ocr",
-                    FileKind::Pdf,
-                    ctx,
-                ))
+                let truncated = left_truncated || right_truncated;
+                if truncated {
+                    ctx.warn(format!(
+                        "{}: OCR page limit ({}) reached; later pages were not compared",
+                        display_label(label),
+                        ocr_options.max_pages
+                    ));
+                }
+                Some(
+                    self.compare_text_strings(
+                        label,
+                        &left_text,
+                        &right_text,
+                        "poppler+tesseract",
+                        "poppler+tesseract",
+                        "pdf-ocr",
+                        FileKind::Pdf,
+                        ctx,
+                    )
+                    .with_completeness(if truncated {
+                        ComparisonCompleteness::Truncated
+                    } else {
+                        ComparisonCompleteness::Complete
+                    }),
+                )
             }
             (Ok(_), Ok(_)) => {
                 ctx.warn(format!(
@@ -1893,6 +1920,7 @@ impl DiffEngine {
                 let status = if diff.rows.is_empty()
                     && diff.columns_added.is_empty()
                     && diff.columns_removed.is_empty()
+                    && diff.columns_moved.is_empty()
                 {
                     DiffStatus::Equal
                 } else {
@@ -1968,6 +1996,8 @@ impl DiffEngine {
                 let truncated = diff.input_truncated || (diff.truncated && !display_only);
                 let hidden_changed = diff.sheets.iter().any(|sheet| {
                     sheet.left_hidden != sheet.right_hidden
+                        || !sheet.rows_moved.is_empty()
+                        || !sheet.columns_moved.is_empty()
                         || !sheet.merges_added.is_empty()
                         || !sheet.merges_removed.is_empty()
                         || !sheet.hidden_dimensions.is_empty()
@@ -2277,7 +2307,26 @@ impl DiffEngine {
                 documents::extract_pptx_text(left),
                 documents::extract_pptx_text(right),
             ),
-            _ => unreachable!(),
+            FileKind::Odt => (
+                "odt",
+                documents_extra::extract_odt_text(left),
+                documents_extra::extract_odt_text(right),
+            ),
+            FileKind::Odp => (
+                "odp",
+                documents_extra::extract_odp_text(left),
+                documents_extra::extract_odp_text(right),
+            ),
+            // Defensive fallback: a future document kind must never panic just
+            // because structure and text extraction both failed.
+            _ => {
+                ctx.warn(format!(
+                    "{}: no text extractor for {}; falling back to binary",
+                    display_label(label),
+                    kind.label()
+                ));
+                return self.compare_binary_bytes(label, left, right, ctx);
+            }
         };
 
         match (left_text, right_text) {
@@ -4129,6 +4178,7 @@ impl DiffEngine {
             ctx,
         )?;
         if let Some(options) = &self.options.decompile
+            && options.allow_native
             && left_kind == FileKind::Executable
             && right_kind == FileKind::Executable
         {
@@ -4275,12 +4325,12 @@ impl DiffEngine {
         Ok(complete_unless(node, comparison.truncated))
     }
 
-    fn decompress_gzip(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Option<Vec<u8>> {
+    fn decompress_gzip(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
         let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "gzip", ctx)
     }
 
-    fn decompress_zstd(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Option<Vec<u8>> {
+    fn decompress_zstd(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
         let decoder = match zstd::stream::read::Decoder::new(std::io::Cursor::new(bytes)) {
             Ok(decoder) => decoder,
             Err(error) => {
@@ -4288,23 +4338,23 @@ impl DiffEngine {
                     "{}: could not decompress zstd ({error}); falling back to binary",
                     display_label(label)
                 ));
-                return None;
+                return Decompressed::Invalid;
             }
         };
         self.read_decompressed(decoder, label, "zstd", ctx)
     }
 
-    fn decompress_lz4(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Option<Vec<u8>> {
+    fn decompress_lz4(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
         let decoder = lz4_flex::frame::FrameDecoder::new(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "lz4", ctx)
     }
 
-    fn decompress_bzip2(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Option<Vec<u8>> {
+    fn decompress_bzip2(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
         let decoder = bzip2::read::BzDecoder::new(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "bzip2", ctx)
     }
 
-    fn decompress_xz(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Option<Vec<u8>> {
+    fn decompress_xz(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
         let decoder = liblzma::read::XzDecoder::new(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "xz", ctx)
     }
@@ -4315,7 +4365,7 @@ impl DiffEngine {
         label: &str,
         format: &str,
         ctx: &mut Ctx,
-    ) -> Option<Vec<u8>> {
+    ) -> Decompressed {
         let mut data = Vec::new();
         let mut limited = decoder.take(self.options.max_file_bytes + 1);
         if let Err(error) = limited.read_to_end(&mut data) {
@@ -4323,19 +4373,19 @@ impl DiffEngine {
                 "{}: could not decompress {format} ({error}); falling back to binary",
                 display_label(label)
             ));
-            return None;
+            return Decompressed::Invalid;
         }
         if data.len() as u64 > self.options.max_file_bytes {
             ctx.warn(format!(
                 "{}: decompressed {format} exceeds the detailed-diff limit",
                 display_label(label)
             ));
-            return None;
+            return Decompressed::Limit;
         }
         if !ctx.charge_expanded(label, data.len()) {
-            return None;
+            return Decompressed::Limit;
         }
-        Some(data)
+        Decompressed::Data(data)
     }
 
     fn read_tar_entries(
@@ -4463,20 +4513,20 @@ impl DiffEngine {
         Ok(entries)
     }
 
-    fn build_excludes(&self, ctx: &mut Ctx) -> Option<GlobSet> {
+    fn build_excludes(&self) -> Result<Option<GlobSet>> {
         if self.options.excludes.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut builder = GlobSetBuilder::new();
         for pattern in &self.options.excludes {
-            match Glob::new(pattern) {
-                Ok(glob) => {
-                    builder.add(glob);
-                }
-                Err(error) => ctx.warn(format!("invalid exclude glob {pattern:?}: {error}")),
-            }
+            let glob = Glob::new(pattern).map_err(|error| {
+                DiffError::Invalid(format!("invalid exclude glob {pattern:?}: {error}"))
+            })?;
+            builder.add(glob);
         }
-        builder.build().ok()
+        Ok(Some(builder.build().map_err(|error| {
+            DiffError::Invalid(format!("exclude glob: {error}"))
+        })?))
     }
 
     fn collect_files(&self, root: &Path, ctx: &mut Ctx) -> Result<WalkedFiles> {
@@ -4520,7 +4570,13 @@ impl DiffEngine {
                         walked.files.insert(key, entry.path().to_path_buf());
                     }
                 }
-                Err(err) => ctx.warn(format!("{}: directory walk error: {err}", root.display())),
+                Err(err) => {
+                    // An unreadable subtree is not an empty subtree. Mark the
+                    // scan incomplete so an EQUAL verdict exits 3 instead of
+                    // silently claiming the unread files matched.
+                    walked.scan_truncated = true;
+                    ctx.warn(format!("{}: directory walk error: {err}", root.display()));
+                }
             }
         }
 
@@ -4814,6 +4870,15 @@ impl FormatParser for WorkbookParser {
     }
 }
 
+enum Decompressed {
+    Data(Vec<u8>),
+    /// A configured limit (per-entry or expanded-byte budget) stopped the
+    /// decompression; the contents are unknown, not proven different.
+    Limit,
+    /// The stream itself is invalid.
+    Invalid,
+}
+
 /// Nested compressed streams: unpack both sides (charging the budget) and
 /// recurse one level deeper with the restored file name hint.
 struct CompressionParser;
@@ -4868,11 +4933,25 @@ impl FormatParser for CompressionParser {
             ),
             _ => unreachable!(),
         };
-        let Some(left_inner) = left_inner else {
-            return Ok(engine.compare_binary_bytes(args.label, args.left, args.right, ctx));
-        };
-        let Some(right_inner) = right_inner else {
-            return Ok(engine.compare_binary_bytes(args.label, args.left, args.right, ctx));
+        let (left_inner, right_inner) = match (left_inner, right_inner) {
+            (Decompressed::Data(left), Decompressed::Data(right)) => (left, right),
+            (Decompressed::Limit, _) | (_, Decompressed::Limit) => {
+                ctx.warn(format!(
+                    "{}: decompressed contents were not compared because a limit was reached",
+                    display_label(args.label)
+                ));
+                return Ok(DiffNode::new(
+                    args.label,
+                    DiffStatus::Equal,
+                    DiffBody::Unsupported(UnsupportedInfo {
+                        note: "decompressed contents not compared (limit reached)".to_string(),
+                    }),
+                )
+                .with_completeness(ComparisonCompleteness::Truncated));
+            }
+            _ => {
+                return Ok(engine.compare_binary_bytes(args.label, args.left, args.right, ctx));
+            }
         };
         let inner_hint = strip_compression_suffix(args.kind, args.hint);
         let left_kind = detect_bytes(inner_hint, &left_inner);
@@ -5224,6 +5303,11 @@ fn is_completely_different(root: &DiffNode) -> bool {
                 .entries
                 .iter()
                 .filter(|entry| entry.status.is_different())
+                // A pure rename is a change of name, not of content. It must
+                // not turn a one-file directory into "completely different".
+                .filter(|entry| {
+                    !(entry.renamed_from.is_some() && matches!(&entry.body, DiffBody::Equal(_)))
+                })
                 .count() as u64;
             fraction(changed, diff.total_entries as u64)
         }

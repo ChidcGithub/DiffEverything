@@ -17,9 +17,21 @@ pub(crate) struct Package<'a> {
     max_entry_bytes: u64,
 }
 
+const DEFAULT_PACKAGE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_PACKAGE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+
 impl<'a> Package<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> std::result::Result<Self, String> {
-        Self::with_limits(bytes, None, u64::MAX / 2)
+        // Fallback text extractors do not receive the engine's file limits.
+        // Give them their own conservative per-entry and total bounds so a
+        // crafted package cannot expand without limit.
+        Self::with_limits(
+            bytes,
+            Some(Arc::new(ResourceBudget::new(
+                DEFAULT_PACKAGE_EXPANDED_BYTES,
+            ))),
+            DEFAULT_PACKAGE_ENTRY_BYTES,
+        )
     }
 
     pub(crate) fn with_limits(
@@ -60,6 +72,7 @@ impl<'a> Package<'a> {
         limited
             .read_to_end(&mut data)
             .map_err(|error| error.to_string())?;
+        // The declared size is untrusted; check what was actually produced.
         if data.len() as u64 > self.max_entry_bytes {
             return Err(format!(
                 "{name}: archive entry exceeds the detailed-diff limit"
@@ -117,14 +130,26 @@ impl<'a> Package<'a> {
         let mut hasher = Sha256::new();
         let mut size = 0u64;
         loop {
+            let remaining = self.max_entry_bytes.saturating_add(1).saturating_sub(size);
+            if remaining == 0 {
+                return Err(format!(
+                    "{name}: archive entry exceeds the detailed-diff limit"
+                ));
+            }
+            let take = remaining.min(scratch.len() as u64) as usize;
             let read = entry
-                .read(&mut scratch)
+                .read(&mut scratch[..take])
                 .map_err(|error| error.to_string())?;
             if read == 0 {
                 break;
             }
             hasher.update(&scratch[..read]);
             size += read as u64;
+            if size > self.max_entry_bytes {
+                return Err(format!(
+                    "{name}: archive entry exceeds the detailed-diff limit"
+                ));
+            }
         }
         if let Some(budget) = &self.budget
             && !budget.charge(size)

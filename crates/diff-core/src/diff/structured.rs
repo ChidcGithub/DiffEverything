@@ -60,14 +60,27 @@ fn parse_json(bytes: &[u8]) -> std::result::Result<Value, String> {
     }
 }
 
+/// Structured formats are decoded into a `serde_json::Value` and then walked
+/// recursively. Cap the nesting while building so an untrusted input cannot
+/// exhaust the stack in either phase.
+const MAX_STRUCTURED_DEPTH: usize = 256;
+
 fn parse_html(bytes: &[u8]) -> std::result::Result<Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let document = scraper::Html::parse_document(text);
     let root = document.root_element();
-    Ok(element_to_value(root))
+    element_to_value(root, 0)
 }
 
-fn element_to_value(element: scraper::ElementRef<'_>) -> Value {
+fn element_to_value(
+    element: scraper::ElementRef<'_>,
+    depth: usize,
+) -> std::result::Result<Value, String> {
+    if depth > MAX_STRUCTURED_DEPTH {
+        return Err(format!(
+            "HTML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
+        ));
+    }
     let mut map = Map::new();
     map.insert(
         "tag".to_string(),
@@ -89,7 +102,7 @@ fn element_to_value(element: scraper::ElementRef<'_>) -> Value {
             scraper::node::Node::Text(value) => append_normalized_text(&mut text, value),
             scraper::node::Node::Element(_) => {
                 if let Some(element) = scraper::ElementRef::wrap(child) {
-                    children.push(element_to_value(element));
+                    children.push(element_to_value(element, depth + 1)?);
                 }
             }
             _ => {}
@@ -97,7 +110,7 @@ fn element_to_value(element: scraper::ElementRef<'_>) -> Value {
     }
     map.insert("text".to_string(), Value::String(text));
     map.insert("children".to_string(), Value::Array(children));
-    Value::Object(map)
+    Ok(Value::Object(map))
 }
 
 fn append_normalized_text(text: &mut String, value: &str) {
@@ -409,6 +422,11 @@ fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(start)) => {
+                if stack.len() >= MAX_STRUCTURED_DEPTH {
+                    return Err(format!(
+                        "XML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
+                    ));
+                }
                 stack.push(element_value(&start)?);
             }
             Ok(Event::Empty(start)) => {

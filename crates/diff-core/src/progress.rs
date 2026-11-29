@@ -29,13 +29,17 @@ struct Inner {
     root_active: AtomicBool,
     entry_active: AtomicBool,
     entry_generation: AtomicU64,
+    entry_owner: Mutex<Option<thread::ThreadId>>,
     entry_label: Mutex<String>,
     entry_total: AtomicU64,
     entry_current: AtomicU64,
     last_render: Mutex<Instant>,
+    render_lock: Mutex<()>,
     spinner: AtomicUsize,
     drawn_lines: AtomicUsize,
     ticker: Mutex<Option<Ticker>>,
+    #[cfg(test)]
+    ticker_starts: AtomicUsize,
 }
 
 struct Ticker {
@@ -71,13 +75,17 @@ impl ProgressHandle {
                 root_active: AtomicBool::new(false),
                 entry_active: AtomicBool::new(false),
                 entry_generation: AtomicU64::new(0),
+                entry_owner: Mutex::new(None),
                 entry_label: Mutex::new(String::new()),
                 entry_total: AtomicU64::new(0),
                 entry_current: AtomicU64::new(0),
                 last_render: Mutex::new(Instant::now() - Duration::from_secs(1)),
+                render_lock: Mutex::new(()),
                 spinner: AtomicUsize::new(0),
                 drawn_lines: AtomicUsize::new(0),
                 ticker: Mutex::new(None),
+                #[cfg(test)]
+                ticker_starts: AtomicUsize::new(0),
             }),
         }
     }
@@ -111,7 +119,7 @@ impl ProgressHandle {
         self.inner.root_active.store(false, Ordering::Relaxed);
         self.inner.root_total.store(0, Ordering::Relaxed);
         self.inner.root_current.store(0, Ordering::Relaxed);
-        self.inner.entry_active.store(false, Ordering::Relaxed);
+        self.invalidate_entry();
         self.set_message(label);
         render(self, true);
     }
@@ -161,21 +169,35 @@ impl ProgressHandle {
     /// Claim the shared per-entry bar. Returns `None` when another worker is
     /// already showing an entry or progress is disabled. The returned guard
     /// clears the slot on drop.
+    ///
+    /// A worker may replace its own outer bar with a nested archive's entry,
+    /// but a different worker must not steal the single shared bar: competing
+    /// byte counters and labels otherwise make the bar jump or appear stuck.
     pub fn try_start_entry(&self, label: &str, total_bytes: u64) -> Option<EntryProgress> {
         if !self.enabled() {
             return None;
         }
+        let current_thread = thread::current().id();
+        {
+            let Ok(mut owner) = self.inner.entry_owner.lock() else {
+                return None;
+            };
+            if owner.is_some_and(|owner| owner != current_thread) {
+                return None;
+            }
+            *owner = Some(current_thread);
+        }
         // Nested archives replace the outer entry bar while they are being
         // expanded. The generation makes an older guard's Drop harmless.
-        self.inner.entry_active.store(true, Ordering::Relaxed);
         let generation = self.inner.entry_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inner.entry_active.store(true, Ordering::Relaxed);
         self.inner.entry_total.store(total_bytes, Ordering::Relaxed);
         self.inner.entry_current.store(0, Ordering::Relaxed);
         if let Ok(mut current) = self.inner.entry_label.lock() {
             *current = label.to_string();
         }
         render(self, false);
-        self.ensure_ticker();
+        self.start_ticker();
         Some(EntryProgress {
             handle: self.clone(),
             generation,
@@ -193,25 +215,39 @@ impl ProgressHandle {
         if !self.enabled() {
             return;
         }
-        if self.inner.entry_generation.load(Ordering::Relaxed) == generation {
-            self.inner.entry_active.store(false, Ordering::Relaxed);
-            render(self, false);
+        let Ok(mut owner) = self.inner.entry_owner.lock() else {
+            return;
+        };
+        if self.inner.entry_generation.load(Ordering::Relaxed) != generation {
+            return;
         }
+        self.inner.entry_active.store(false, Ordering::Relaxed);
+        *owner = None;
+        drop(owner);
+        render(self, false);
     }
 
-    fn ensure_ticker(&self) {
-        let running = self
-            .inner
-            .ticker
-            .lock()
-            .map(|slot| slot.is_some())
-            .unwrap_or(false);
-        if !running {
-            self.start_ticker();
-        }
+    /// Invalidate any live entry guard (for example when a comparison ends)
+    /// and release the entry-bar owner.
+    fn invalidate_entry(&self) {
+        let Ok(mut owner) = self.inner.entry_owner.lock() else {
+            return;
+        };
+        self.inner.entry_generation.fetch_add(1, Ordering::Relaxed);
+        self.inner.entry_active.store(false, Ordering::Relaxed);
+        *owner = None;
     }
 
     fn start_ticker(&self) {
+        // Creation is atomic with respect to the slot: two workers entering
+        // the same archive at once must not detach one ticker by overwriting
+        // the other's handle, which would leave a thread rendering forever.
+        let Ok(mut slot) = self.inner.ticker.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
         let weak = Arc::downgrade(&self.inner);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -224,9 +260,9 @@ impl ProgressHandle {
                 render_inner(&inner, false);
             }
         });
-        if let Ok(mut ticker) = self.inner.ticker.lock() {
-            *ticker = Some(Ticker { stop, join });
-        }
+        #[cfg(test)]
+        self.inner.ticker_starts.fetch_add(1, Ordering::Relaxed);
+        *slot = Some(Ticker { stop, join });
     }
 
     fn stop_ticker(&self) {
@@ -286,7 +322,7 @@ impl ProgressHandle {
         self.inner.root_active.store(false, Ordering::Relaxed);
         self.inner.root_total.store(0, Ordering::Relaxed);
         self.inner.root_current.store(0, Ordering::Relaxed);
-        self.inner.entry_active.store(false, Ordering::Relaxed);
+        self.invalidate_entry();
         self.inner.entry_total.store(0, Ordering::Relaxed);
         self.inner.entry_current.store(0, Ordering::Relaxed);
         clear_progress_lines(&self.inner);
@@ -305,7 +341,7 @@ impl ProgressHandle {
         self.inner.root_active.store(false, Ordering::Relaxed);
         self.inner.root_total.store(0, Ordering::Relaxed);
         self.inner.root_current.store(0, Ordering::Relaxed);
-        self.inner.entry_active.store(false, Ordering::Relaxed);
+        self.invalidate_entry();
         self.inner.entry_total.store(0, Ordering::Relaxed);
         self.inner.entry_current.store(0, Ordering::Relaxed);
         self.inner.total.store(0, Ordering::Relaxed);
@@ -351,6 +387,13 @@ fn render_inner(inner: &Inner, force: bool) {
     if !inner.enabled.load(Ordering::Relaxed) {
         return;
     }
+    // Serialize whole frames. The throttle and the `drawn_lines` cursor state
+    // are only coherent when a frame is formatted and written as one unit;
+    // otherwise a ticker and a worker can both satisfy the throttle and
+    // interleave cursor movement.
+    let Ok(_render) = inner.render_lock.lock() else {
+        return;
+    };
     let now = Instant::now();
     {
         let Ok(mut last) = inner.last_render.lock() else {
@@ -499,8 +542,10 @@ fn entry_line(
 }
 
 fn draw_progress_lines(inner: &Inner, lines: &[String], terminal: bool) {
-    let drawn = inner.drawn_lines.load(Ordering::Relaxed);
     let mut stderr = std::io::stderr().lock();
+    // Read the cursor state only after taking the output lock. Another frame
+    // may have advanced it between the caller's formatting and this point.
+    let drawn = inner.drawn_lines.load(Ordering::Relaxed);
     if !terminal {
         let joined = lines.join(" | ");
         let joined: String = joined.chars().take(100).collect();
@@ -534,7 +579,14 @@ fn draw_progress_lines(inner: &Inner, lines: &[String], terminal: bool) {
     let _ = stderr.flush();
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/progress.rs"]
+mod tests;
+
 fn clear_progress_lines(inner: &Inner) {
+    let Ok(_render) = inner.render_lock.lock() else {
+        return;
+    };
     let drawn = inner.drawn_lines.swap(0, Ordering::Relaxed);
     let terminal = std::io::stderr().is_terminal();
     let mut stderr = std::io::stderr().lock();

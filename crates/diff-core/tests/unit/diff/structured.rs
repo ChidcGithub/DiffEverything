@@ -97,6 +97,23 @@ fn identical_json_has_no_changes() {
 }
 
 #[test]
+fn rejects_deeply_nested_xml_and_html() {
+    let xml = format!(
+        "{}value{}",
+        "<a>".repeat(MAX_STRUCTURED_DEPTH + 10),
+        "</a>".repeat(MAX_STRUCTURED_DEPTH + 10)
+    );
+    assert!(parse_xml(xml.as_bytes()).is_err());
+
+    let html = format!(
+        "{}value{}",
+        "<div>".repeat(MAX_STRUCTURED_DEPTH + 10),
+        "</div>".repeat(MAX_STRUCTURED_DEPTH + 10)
+    );
+    assert!(parse_html(html.as_bytes()).is_err());
+}
+
+#[test]
 fn parses_yaml_and_toml() {
     let yaml = b"name: demo\nitems:\n  - a\n  - b\n";
     let yaml_value = parse_structured(FileKind::Yaml, yaml).unwrap();

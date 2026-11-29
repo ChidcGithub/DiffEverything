@@ -763,7 +763,10 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
             let mut header = format!(
                 "{pad}{marker} {label}{}: {} sheet(s), {} changed cell(s)",
                 diff.format,
-                diff.sheets.len() + diff.sheets_added.len() + diff.sheets_removed.len(),
+                diff.sheets.len()
+                    + diff.sheets_added.len()
+                    + diff.sheets_removed.len()
+                    + diff.sheets_renamed.len(),
                 diff.sheets
                     .iter()
                     .map(|sheet| sheet.cells.len())
@@ -774,10 +777,10 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
             }
             let _ = writeln!(out, "{header}");
             for name in &diff.sheets_added {
-                let _ = writeln!(out, "{pad}  + sheet {name}");
+                let _ = writeln!(out, "{pad}  + sheet {}", sanitize_controls(name));
             }
             for name in &diff.sheets_removed {
-                let _ = writeln!(out, "{pad}  - sheet {name}");
+                let _ = writeln!(out, "{pad}  - sheet {}", sanitize_controls(name));
             }
             for sheet in &diff.sheets_moved {
                 let _ = writeln!(
@@ -801,8 +804,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                     out,
                     "{pad}  ~ defined name {}: {} -> {}",
                     sanitize_controls(&name.path),
-                    name.left.as_deref().unwrap_or("-"),
-                    name.right.as_deref().unwrap_or("-")
+                    sanitize_controls(name.left.as_deref().unwrap_or("-")),
+                    sanitize_controls(name.right.as_deref().unwrap_or("-"))
                 );
             }
             for sheet in &diff.sheets {
@@ -851,44 +854,53 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                     let _ = writeln!(
                         out,
                         "{pad}    ~ column {} moved to {}",
-                        column.left_column, column.right_column
+                        sanitize_controls(&column.left_column),
+                        sanitize_controls(&column.right_column)
                     );
                 }
                 for merge in &sheet.merges_added {
-                    let _ = writeln!(out, "{pad}    + merge {merge}");
+                    let _ = writeln!(out, "{pad}    + merge {}", sanitize_controls(merge));
                 }
                 for merge in &sheet.merges_removed {
-                    let _ = writeln!(out, "{pad}    - merge {merge}");
+                    let _ = writeln!(out, "{pad}    - merge {}", sanitize_controls(merge));
                 }
                 for dimension in &sheet.hidden_dimensions {
                     let _ = writeln!(
                         out,
                         "{pad}    ~ {}: {} -> {}",
-                        dimension.path,
-                        dimension.left.as_deref().unwrap_or("-"),
-                        dimension.right.as_deref().unwrap_or("-")
+                        sanitize_controls(&dimension.path),
+                        sanitize_controls(dimension.left.as_deref().unwrap_or("-")),
+                        sanitize_controls(dimension.right.as_deref().unwrap_or("-"))
                     );
                 }
                 for drawing in &sheet.drawings_added {
-                    let _ = writeln!(out, "{pad}    + drawing {drawing}");
+                    let _ = writeln!(out, "{pad}    + drawing {}", sanitize_controls(drawing));
                 }
                 for drawing in &sheet.drawings_removed {
-                    let _ = writeln!(out, "{pad}    - drawing {drawing}");
+                    let _ = writeln!(out, "{pad}    - drawing {}", sanitize_controls(drawing));
                 }
                 for change in &sheet.chart_changes {
                     let _ = writeln!(
                         out,
                         "{pad}    ~ {}: {} -> {}",
-                        change.path,
-                        change.left.as_deref().unwrap_or("-"),
-                        change.right.as_deref().unwrap_or("-")
+                        sanitize_controls(&change.path),
+                        sanitize_controls(change.left.as_deref().unwrap_or("-")),
+                        sanitize_controls(change.right.as_deref().unwrap_or("-"))
                     );
                 }
                 for rule in &sheet.conditional_formats_added {
-                    let _ = writeln!(out, "{pad}    + conditional format {rule}");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    + conditional format {}",
+                        sanitize_controls(rule)
+                    );
                 }
                 for rule in &sheet.conditional_formats_removed {
-                    let _ = writeln!(out, "{pad}    - conditional format {rule}");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    - conditional format {}",
+                        sanitize_controls(rule)
+                    );
                 }
                 for cell in &sheet.cells {
                     let mut line = format!(

@@ -42,6 +42,35 @@ fn common_prefix_and_suffix_keep_original_line_numbers() {
 }
 
 #[test]
+fn zero_length_ranges_point_before_the_edit() {
+    // Insertion after the first line: `-1,0 +2,1`, not `-2,0`.
+    let diff = compare_text("a\nb\n", "a\nX\nb\n", 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    assert_eq!(diff.hunks[0].old_start, 1);
+    assert_eq!(diff.hunks[0].old_len, 0);
+    assert_eq!(diff.hunks[0].new_start, 2);
+
+    // Deletion of the first line: `-1,1 +0,0`, not `+1,0`.
+    let diff = compare_text("a\nb\n", "b\n", 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    assert_eq!(diff.hunks[0].old_start, 1);
+    assert_eq!(diff.hunks[0].new_start, 0);
+    assert_eq!(diff.hunks[0].new_len, 0);
+}
+
+#[test]
+fn huge_context_still_reports_changes() {
+    // `--context` accepts any usize. Values close to usize::MAX used to wrap
+    // the context-expanded line range and produce an empty diff (false EQUAL).
+    let diff = compare_text("a\nb\n", "a\nB\n", usize::MAX, 100);
+    assert_eq!(diff.added_lines, 1);
+    assert_eq!(diff.removed_lines, 1);
+    assert_eq!(diff.hunks.len(), 1);
+    assert!(diff.hunks[0].lines.iter().any(|line| line.text == "b"));
+    assert!(diff.hunks[0].lines.iter().any(|line| line.text == "B"));
+}
+
+#[test]
 fn equal_text_has_no_hunks() {
     let diff = compare_text("same\n", "same\n", 3, 100);
     assert_eq!(diff.added_lines, 0);

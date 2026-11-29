@@ -2,6 +2,22 @@
 use super::*;
 
 #[test]
+fn text_starting_with_image_or_font_tags_is_not_misclassified() {
+    assert_eq!(
+        detect_bytes("notes.txt", b"BMW is a car manufacturer\n"),
+        FileKind::Text
+    );
+    assert_eq!(
+        detect_bytes("notes.txt", b"true story, not a font\n"),
+        FileKind::Text
+    );
+    assert_eq!(
+        detect_bytes("notes.txt", b"typ1 is just a word here\n"),
+        FileKind::Text
+    );
+}
+
+#[test]
 fn detects_common_formats() {
     assert_eq!(
         detect_bytes("a.png", b"\x89PNG\r\n\x1a\nrest"),

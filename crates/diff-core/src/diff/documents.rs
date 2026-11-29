@@ -385,12 +385,33 @@ pub fn compare_pdf_documents(
     let (left_parsed, right_parsed) = rayon::join(|| parse_pdf(left), || parse_pdf(right));
     let left_parsed = left_parsed?;
     let right_parsed = right_parsed?;
-    let left_blocks = if left_parsed.blocks.is_empty() {
+    // Positioned blocks decode content strings as UTF-8/UTF-16. Ordinary PDF
+    // text is often a font byte string (WinAnsi/PDFDocEncoding), so invalid
+    // bytes become U+FFFD and distinct characters can collapse into the same
+    // block text. Fall back to the font-decoded page text only when the block
+    // text falsely matches while the page text differs; otherwise keep the
+    // positioned blocks and their layout information.
+    let left_blocks_text: String = left_parsed
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    let right_blocks_text: String = right_parsed
+        .blocks
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect();
+    let use_page_text = !left_parsed.blocks.is_empty()
+        && !right_parsed.blocks.is_empty()
+        && left_blocks_text == right_blocks_text
+        && normalize_text(left_parsed.pages.concat())
+            != normalize_text(right_parsed.pages.concat());
+    let left_blocks = if use_page_text || left_parsed.blocks.is_empty() {
         pages_to_blocks(&left_parsed.pages)
     } else {
         left_parsed.blocks
     };
-    let right_blocks = if right_parsed.blocks.is_empty() {
+    let right_blocks = if use_page_text || right_parsed.blocks.is_empty() {
         pages_to_blocks(&right_parsed.pages)
     } else {
         right_parsed.blocks
@@ -2582,24 +2603,37 @@ fn compare_shapes(
     slide_index: usize,
     max_table_rows: usize,
 ) -> Vec<ShapeChange> {
-    let left_by_name: BTreeMap<&str, &ParsedShape> = left
-        .iter()
-        .map(|shape| (shape.name.as_str(), shape))
-        .collect();
-    let right_by_name: BTreeMap<&str, &ParsedShape> = right
-        .iter()
-        .map(|shape| (shape.name.as_str(), shape))
-        .collect();
-    let names: BTreeSet<&str> = left_by_name
+    // Shape names are user-editable and not guaranteed unique. Key duplicates
+    // by occurrence as well; a plain name map kept only the last shape and
+    // could hide a change in the first one.
+    let mut left_by_key: BTreeMap<(&str, usize), &ParsedShape> = BTreeMap::new();
+    let mut left_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for shape in left {
+        let occurrence = left_counts.entry(shape.name.as_str()).or_default();
+        left_by_key.insert((shape.name.as_str(), *occurrence), shape);
+        *occurrence += 1;
+    }
+    let mut right_by_key: BTreeMap<(&str, usize), &ParsedShape> = BTreeMap::new();
+    let mut right_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for shape in right {
+        let occurrence = right_counts.entry(shape.name.as_str()).or_default();
+        right_by_key.insert((shape.name.as_str(), *occurrence), shape);
+        *occurrence += 1;
+    }
+    let keys: BTreeSet<(&str, usize)> = left_by_key
         .keys()
-        .chain(right_by_name.keys())
+        .chain(right_by_key.keys())
         .copied()
         .collect();
     let mut changes = Vec::new();
-    for name in names {
-        let left_shape = left_by_name.get(name);
-        let right_shape = right_by_name.get(name);
-        let path = format!("slide[{slide_index}]/shape[{name}]");
+    for (name, occurrence) in keys {
+        let left_shape = left_by_key.get(&(name, occurrence));
+        let right_shape = right_by_key.get(&(name, occurrence));
+        let path = if occurrence == 0 {
+            format!("slide[{slide_index}]/shape[{name}]")
+        } else {
+            format!("slide[{slide_index}]/shape[{name}#{}]", occurrence + 1)
+        };
         match (left_shape, right_shape) {
             (Some(left_shape), Some(right_shape)) => {
                 let text_diff = (left_shape.text != right_shape.text)

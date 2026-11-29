@@ -25,6 +25,34 @@ fn parses_messagepack_map_and_binary() {
 }
 
 #[test]
+fn top_level_sequences_are_not_arrays() {
+    // One array containing 1,2 vs two top-level values 1,2.
+    let cbor_array = parse_cbor(&[0x82, 0x01, 0x02]).unwrap();
+    let cbor_sequence = parse_cbor(&[0x01, 0x02]).unwrap();
+    assert_ne!(cbor_array, cbor_sequence);
+    assert!(cbor_sequence.get("$sequence").is_some());
+
+    let msgpack_array = parse_messagepack(&[0x92, 0x01, 0x02]).unwrap();
+    let msgpack_sequence = parse_messagepack(&[0x01, 0x02]).unwrap();
+    assert_ne!(msgpack_array, msgpack_sequence);
+    assert!(msgpack_sequence.get("$sequence").is_some());
+}
+
+#[test]
+fn rejects_deeply_nested_serialization_payloads() {
+    let mut cbor = vec![0x81; 2_000];
+    cbor.push(0x00);
+    assert!(parse_cbor(&cbor).is_err());
+
+    let mut msgpack = vec![0x91; 2_000];
+    msgpack.push(0x00);
+    assert!(parse_messagepack(&msgpack).is_err());
+
+    let protobuf = vec![0x0b; 2_000];
+    assert!(parse_protobuf(&protobuf).is_err());
+}
+
+#[test]
 fn parses_protobuf_scalars_and_nested_messages() {
     let bytes = [
         0x08, 0x96, 0x01, 0x12, 0x02, b'h', b'i', 0x1a, 0x04, 0x08, 0x01, 0x10, 0x02,
