@@ -36,7 +36,7 @@ cargo test -p diff-core --lib dex_semantic           passed: 5 tests
 cargo test -p diff-core --test integration docx_parts_are_charged passed: 1 test
 ```
 
-Release artifact: `target/release/diff-everything.exe`, size/SHA-256 and compile time recorded after the release build.
+Release artifact: `target/release/diff-everything.exe`, 60,678,144 bytes (57.87 MiB), SHA-256 `C44BEAC8F18BB9BF50DB2D9D464FC9E5F1B96E7F2996957ED36C8DF6CC7778E7`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from commit `705d5031a4b5` (tag `v1.3.1`). Compile time: `2026-11-29 10:00:46 UTC`.
 
 ## Release Verification (v1.3.0 - Toyger)
 
