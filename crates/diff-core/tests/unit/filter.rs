@@ -8,6 +8,7 @@ fn line(tag: TextTag, old: Option<usize>, new: Option<usize>, text: &str) -> Tex
         old_lineno: old,
         new_lineno: new,
         text: text.to_string(),
+        ending: crate::model::LineEnding::Lf,
         spans: Vec::new(),
     }
 }

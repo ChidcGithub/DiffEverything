@@ -1878,6 +1878,13 @@ impl DiffEngine {
                 ctx.summary.table_rows_removed += rows_removed;
                 ctx.summary.table_rows_changed += rows_changed;
                 ctx.summary.table_cells_changed += cells_changed;
+                if diff.key_missing {
+                    ctx.warn(format!(
+                        "{}: key column {:?} was not found on both sides; using fallback row alignment",
+                        display_label(label),
+                        self.options.key_column.as_deref().unwrap_or_default()
+                    ));
+                }
                 if let Some(key) = &diff.implicit_key {
                     ctx.warn(format!(
                         "{}: inferred unique column {key:?} for row alignment; pass --key to override",

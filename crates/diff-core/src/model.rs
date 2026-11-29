@@ -566,12 +566,34 @@ pub struct TextHunk {
     pub lines: Vec<TextLine>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+    Cr,
+    NoNewline,
+}
+
+impl LineEnding {
+    /// Terminator written to a unified patch. A missing final newline still
+    /// needs a newline in the patch stream before the `\ No newline` marker.
+    pub fn patch_terminator(self) -> &'static str {
+        match self {
+            Self::Lf | Self::NoNewline => "\n",
+            Self::Crlf => "\r\n",
+            Self::Cr => "\r",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TextLine {
     pub tag: TextTag,
     pub old_lineno: Option<usize>,
     pub new_lineno: Option<usize>,
     pub text: String,
+    pub ending: LineEnding,
     /// Word-level marking for modified lines. Empty for unchanged lines or
     /// when the line is too large to annotate.
     pub spans: Vec<InlineSpan>,
@@ -863,6 +885,9 @@ pub struct TableDiff {
     /// propagates completeness even when the display cap is active.
     #[serde(default)]
     pub input_truncated: bool,
+    /// `--key` was supplied but the column was not present on both sides.
+    #[serde(default)]
+    pub key_missing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

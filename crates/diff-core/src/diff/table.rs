@@ -196,6 +196,7 @@ pub fn compare_tables_with_options(
         duplicate_keys,
         truncated,
         input_truncated: left_table.input_truncated || right_table.input_truncated,
+        key_missing: options.key_column.is_some() && key_indexes.is_none(),
     })
 }
 

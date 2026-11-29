@@ -234,17 +234,19 @@ fn compare_text_impl(
                     ChangeTag::Delete => TextTag::Delete,
                     ChangeTag::Insert => TextTag::Insert,
                 };
+                let (text, ending) = original_line(
+                    change.tag(),
+                    change.old_index().map(|index| index + middle_start),
+                    change.new_index().map(|index| index + middle_start),
+                    &original_left_lines,
+                    &original_right_lines,
+                );
                 TextLine {
                     tag,
                     old_lineno: change.old_index().map(|index| index + middle_start + 1),
                     new_lineno: change.new_index().map(|index| index + middle_start + 1),
-                    text: original_line(
-                        change.tag(),
-                        change.old_index().map(|index| index + middle_start),
-                        change.new_index().map(|index| index + middle_start),
-                        &original_left_lines,
-                        &original_right_lines,
-                    ),
+                    text,
+                    ending,
                     spans: Vec::new(),
                 }
             })
@@ -287,16 +289,26 @@ fn original_line(
     new_index: Option<usize>,
     left_lines: &[&str],
     right_lines: &[&str],
-) -> String {
+) -> (String, crate::model::LineEnding) {
+    use crate::model::LineEnding;
     let (index, lines) = match tag {
         ChangeTag::Equal => (old_index.or(new_index), left_lines),
         ChangeTag::Delete => (old_index, left_lines),
         ChangeTag::Insert => (new_index, right_lines),
     };
-    index
-        .and_then(|index| lines.get(index))
-        .map(|line| line.trim_end_matches(['\n', '\r']).to_string())
-        .unwrap_or_default()
+    let Some(line) = index.and_then(|index| lines.get(index)) else {
+        return (String::new(), LineEnding::NoNewline);
+    };
+    let ending = if line.ends_with("\r\n") {
+        LineEnding::Crlf
+    } else if line.ends_with('\n') {
+        LineEnding::Lf
+    } else if line.ends_with('\r') {
+        LineEnding::Cr
+    } else {
+        LineEnding::NoNewline
+    };
+    (line.trim_end_matches(['\n', '\r']).to_string(), ending)
 }
 
 fn annotate_word_changes(hunks: &mut [TextHunk]) {

@@ -1710,6 +1710,28 @@ fn unified_reports_missing_final_newline() {
 }
 
 #[test]
+fn unified_preserves_crlf_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let crlf = dir.path().join("crlf.txt");
+    let lf = dir.path().join("lf.txt");
+    std::fs::write(&crlf, b"a\r\nb\r\n").unwrap();
+    std::fs::write(&lf, b"a\nb\n").unwrap();
+    let output = run_str(&[
+        crlf.to_str().unwrap(),
+        lf.to_str().unwrap(),
+        "--format",
+        "unified",
+        "--detail",
+        "full",
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("-a\r\n"), "{text:?}");
+    assert!(text.contains("+a\n"), "{text:?}");
+}
+
+#[test]
 fn unified_head_selects_changed_lines() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.txt");
@@ -1854,6 +1876,33 @@ fn identical_trees_truncated_by_depth_exit_three() {
         "--quiet",
     ]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+}
+
+#[test]
+fn missing_key_column_is_warned_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.csv");
+    let new = dir.path().join("new.csv");
+    std::fs::write(&old, "id,name\n1,a\n").unwrap();
+    std::fs::write(&new, "id,name\n1,b\n").unwrap();
+    let output = run_str(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--key",
+        "nope",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        value["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.iter().any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("key column")))),
+        "{value}"
+    );
 }
 
 #[test]

@@ -89,8 +89,7 @@ impl RemoteSpec {
             .call()
             .with_context(|| format!("WebDAV/HTTP GET failed for {}", self.url))?;
         let mut reader = response.into_reader();
-        let mut file = fs::File::create(destination)?;
-        std::io::copy(&mut reader, &mut file)?;
+        copy_remote_to_file(&mut reader, destination, self.url.as_str())?;
         Ok(())
     }
 
@@ -144,6 +143,11 @@ impl RemoteSpec {
                     .read_file(&mut tree, &remote_path)
                     .await
                     .map_err(|error| anyhow::anyhow!("SMB read failed: {error}"))?;
+                if data.len() as u64 > MAX_REMOTE_FILE_BYTES {
+                    anyhow::bail!(
+                        "SMB file {remote_path} exceeds the {MAX_REMOTE_FILE_BYTES} byte limit"
+                    );
+                }
                 let mut output = fs::File::create(destination)?;
                 output.write_all(&data)?;
             }
@@ -258,6 +262,11 @@ async fn download_smb_dir(
                 .read_file(tree, &child_remote)
                 .await
                 .map_err(|error| anyhow::anyhow!("SMB read failed for {child_remote}: {error}"))?;
+            if data.len() as u64 > MAX_REMOTE_FILE_BYTES {
+                anyhow::bail!(
+                    "SMB file {child_remote} exceeds the {MAX_REMOTE_FILE_BYTES} byte limit"
+                );
+            }
             let mut output = fs::File::create(&child_local)?;
             output.write_all(&data)?;
         }
@@ -324,8 +333,7 @@ fn get_http_file(url: &Url, destination: &Path, auth: &RemoteAuth) -> Result<()>
         .call()
         .with_context(|| format!("HTTP GET failed for {url}"))?;
     let mut reader = response.into_reader();
-    let mut file = fs::File::create(destination)?;
-    std::io::copy(&mut reader, &mut file)?;
+    copy_remote_to_file(&mut reader, destination, url.as_str())?;
     Ok(())
 }
 

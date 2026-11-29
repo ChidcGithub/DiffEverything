@@ -91,7 +91,9 @@ fn write_unified_line(
     left_final_newline: bool,
     right_final_newline: bool,
 ) {
-    let _ = writeln!(out, "{prefix}{}", line.text);
+    out.push(prefix);
+    out.push_str(&line.text);
+    out.push_str(line.ending.patch_terminator());
     let old_missing =
         line.tag != TextTag::Insert && line.old_lineno == Some(left_lines) && !left_final_newline;
     let new_missing =

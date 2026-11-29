@@ -30,6 +30,7 @@ fn text_node() -> DiffNode {
                         old_lineno: Some(1),
                         new_lineno: Some(1),
                         text: "same".into(),
+                        ending: crate::model::LineEnding::Lf,
                         spans: Vec::new(),
                     },
                     TextLine {
@@ -37,6 +38,7 @@ fn text_node() -> DiffNode {
                         old_lineno: Some(2),
                         new_lineno: None,
                         text: "old".into(),
+                        ending: crate::model::LineEnding::Lf,
                         spans: Vec::new(),
                     },
                     TextLine {
@@ -44,6 +46,7 @@ fn text_node() -> DiffNode {
                         old_lineno: None,
                         new_lineno: Some(2),
                         text: "new".into(),
+                        ending: crate::model::LineEnding::Lf,
                         spans: Vec::new(),
                     },
                 ],
@@ -107,6 +110,7 @@ fn custom_limit_caps_changed_lines() {
                 old_lineno: None,
                 new_lineno: Some(index + 1),
                 text: format!("line {index}"),
+                ending: crate::model::LineEnding::Lf,
                 spans: Vec::new(),
             })
             .collect();
