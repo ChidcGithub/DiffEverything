@@ -40,7 +40,7 @@ cargo test --release -p diff-core mapping::tests     passed: 3 tests
 cargo test --release -p diff-cli mapping_option_applies_to_apk_dex passed
 ```
 
-Release artifact: `target/release/diff-everything.exe`, size/SHA-256 and compile time recorded after the release build.
+Release artifact: `target/release/diff-everything.exe`, 60,568,064 bytes (57.76 MiB), SHA-256 `492B802F7F95C3D99A617336044A398B57C7B5F3FDA9E9E3C44E973F6110E383`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from commit `ba7a980e667c` (tag `v1.3.0`). Compile time: `2026-11-29 05:39:02 UTC`.
 
 ## Release Verification (v1.2.23 - Toyger)
 
