@@ -191,7 +191,7 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 1.2.23 (Toyger) built 2026-11-29 02:27:44 UTC
+diff-everything 1.2.23 (Toyger) built 2026-11-29 02:59:31 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Rust:       <rustc-version>
