@@ -1,6 +1,6 @@
 # DiffEverything
 
-**Current release: 1.2.23 (Toyger)**
+**Current release: 1.3.0 (Toyger)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
@@ -194,7 +194,7 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 1.2.23 (Toyger) built 2026-11-29 02:59:31 UTC
+diff-everything 1.3.0 (Toyger) built 2026-11-29 00:00:00 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Rust:       <rustc-version>
@@ -352,7 +352,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 1.2.23 (Toyger)
+DiffEverything 1.3.0 (Toyger)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]

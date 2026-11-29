@@ -6,9 +6,9 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
-## Development Verification (unreleased, after v1.2.23)
+## Release Verification (v1.3.0 - Toyger)
 
-This work adds advanced APK/DEX semantics without moving the `v1.2.23` tag:
+DiffEverything 1.3.0 makes APK/DEX comparison semantic rather than textual:
 
 - `--mapping mapping.txt` parses ProGuard/R8 class, method and field mappings, translates descriptors back to original names, and labels unmapped obfuscated names `[obfuscated]`.
 - DEX `code_item` comparison normalizes first-use register numbers, branch targets to instruction indices, pool references, switch payload targets, try/catch ranges and handler addresses. Methods are compared by mapped signature/descriptor plus opcode, block and call-summary hashes.
@@ -40,7 +40,7 @@ cargo test --release -p diff-core mapping::tests     passed: 3 tests
 cargo test --release -p diff-cli mapping_option_applies_to_apk_dex passed
 ```
 
-Local release-profile build: `target/release/diff-everything.exe`, 60,571,136 bytes, SHA-256 `4CAA1B846DBE2B6248364291E2E3D692F70E3630AEBA9C3732CF13D5A00219A0`. This is a development build from the tree after `96ffa92` plus unreleased anonymous-class work; it is not a new release and the `v1.2.23` tag remains at `a8cb074fcb7c`.
+Release artifact: `target/release/diff-everything.exe`, size/SHA-256 and compile time recorded after the release build.
 
 ## Release Verification (v1.2.23 - Toyger)
 
