@@ -2416,7 +2416,7 @@ fn version_reports_codename_and_build_info() {
     assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
     let text = stdout(&long);
     for field in [
-        "1.3.1 (Toyger)",
+        "1.3.2 (Toyger)",
         "Commit:",
         "Build:",
         "Built:",
@@ -2434,7 +2434,7 @@ fn version_reports_codename_and_build_info() {
     let text = stdout(&short);
     assert!(
         text.trim()
-            .starts_with("diff-everything 1.3.1 (Toyger) built "),
+            .starts_with("diff-everything 1.3.2 (Toyger) built "),
         "{text}"
     );
     assert!(text.trim().ends_with(" UTC"), "{text}");

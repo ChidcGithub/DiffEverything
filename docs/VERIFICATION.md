@@ -6,6 +6,29 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Release Verification (v1.3.2 - Toyger)
+
+DiffEverything 1.3.2 adds measured verdicts and compact CLI aliases:
+
+- `DiffReport.difference_ratio` is computed for text/binary leaves, images, tables, workbooks, notebooks, audio and containers. Directories and archives average each entry's content ratio over total entries; one-sided entries count as fully changed and nested containers recurse. Structured formats without a reliable total leave the ratio unset instead of reporting a fabricated zero.
+- Verdicts are `IDENTICAL`, `MINIMAL CHANGES`, `MINOR CHANGES`, `DIFFERENT`, `MOSTLY DIFFERENT` and `COMPLETELY DIFFERENT`. The complete-change verdict still appears automatically above 99%; `--detail full` now always shows the verdict, and `--verdict`/`--verd` adds it to concise reports.
+- JSON exposes `difference_ratio` and `verdict`; ANSI/Markdown/HTML render the verdict text and percentage when requested.
+- Unambiguous long options may be abbreviated (`--sum`, `--forma`, `--verd`). `--detail` has the visible alias `--d` and accepts `c`/`concise`, `f`/`full` or a positive number, so `--d f` equals `--detail full`.
+- Container verdicts are no longer triggered merely because every entry has a small change; a fully replaced container still qualifies.
+
+Verification performed locally:
+
+```text
+cargo fmt --all                                      passed
+cargo clippy --workspace --all-targets -- -D warnings passed
+cargo test --workspace                               passed: 494 tests
+cargo test --release --workspace                     passed: 494 tests
+cargo build --release                                passed
+scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 failed
+```
+
+Release artifact: `target/release/diff-everything.exe`, size/SHA-256 and compile time recorded after the release build.
+
 ## Release Verification (v1.3.1 - Toyger)
 
 DiffEverything 1.3.1 tightens resource accounting and semantic normalization:
