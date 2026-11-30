@@ -27,7 +27,7 @@ cargo build --release                                passed
 scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 failed
 ```
 
-Release artifact: `target/release/diff-everything.exe`, size/SHA-256 and compile time recorded after the release build.
+Release artifact: `target/release/diff-everything.exe`, 60,757,504 bytes (57.94 MiB), SHA-256 `50FA5AC615FAFA11ADCD906CEBA2A58B65CE98A088B05AC4D8C8344E88B31885`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from commit `96be9af64641` (tag `v1.3.2`). Compile time: `2026-11-30 05:11:06 UTC`.
 
 ## Release Verification (v1.3.1 - Toyger)
 
