@@ -236,11 +236,13 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 
 ## Completely Different Verdict
 
-- `DiffReport.completely_different` is true when more than 99% of the compared content changed (`COMPLETELY_DIFFERENT_THRESHOLD = 0.99`).
+- `DiffReport.difference_ratio` stores the measured fraction of changed content; `DiffReport.completely_different` is true when it exceeds 99% (`COMPLETELY_DIFFERENT_THRESHOLD = 0.99`).
 - Text and binary leaves use `(changed_bytes / left_bytes + changed_bytes / right_bytes) / 2`, where `changed_bytes` counts unequal positions plus the length difference; zero-length sides are handled explicitly.
-- Images, tables, workbooks, notebooks, audio and directories/archives use semantic ratios: pixel ratio, changed rows / max rows, changed cells / max cells, changed waveform windows / total windows, and changed entries / total entries.
-- Top-level containers use their entry ratio rather than the maximum child ratio, so one heavily changed file in a large directory does not mislabel the whole comparison.
-- ANSI, Markdown, HTML and JSON expose the verdict; the normal `DIFFERENT` status and exit code are unchanged.
+- Images, tables, workbooks, notebooks and audio use semantic ratios: pixel ratio, changed rows / max rows, changed cells / max cells, and changed waveform windows / total windows.
+- Directories and archives average each entry's content ratio over the container's total entries. Entries present on only one side count as fully changed, and nested containers recurse. A container whose every entry has a small edit therefore stays below the threshold; a fully replaced container still qualifies. This replaces the old "any changed entry / total entries" rule for containers.
+- Structured documents, syntax trees and token diffs do not have a reliable total, so they leave `difference_ratio` unset instead of fabricating a zero. They can still be `DIFFERENT`.
+- Verdicts are `IDENTICAL`, `MINIMAL CHANGES` (<1%), `MINOR CHANGES` (1-25%), `DIFFERENT` (25-50%), `MOSTLY DIFFERENT` (50-99%) and `COMPLETELY DIFFERENT` (>=99%). A complete-change verdict appears automatically; `--detail full` and `--verdict`/`--verd` show the full verdict and percentage in other cases.
+- ANSI, Markdown, HTML and JSON expose the verdict and ratio; the normal `DIFFERENT` status and exit code are unchanged.
 
 ## Runtime Errors
 

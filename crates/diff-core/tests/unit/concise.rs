@@ -76,6 +76,7 @@ fn report(node: DiffNode) -> DiffReport {
         warnings: Vec::new(),
         elapsed_ms: 0,
         completely_different: false,
+        difference_ratio: None,
         completeness: crate::model::ComparisonCompleteness::Complete,
         expanded_bytes: 0,
         decompiled: None,

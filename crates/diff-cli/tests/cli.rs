@@ -452,6 +452,19 @@ fn concise_detail_suppresses_equal_context() {
     let full = run_str(&[old, new, "--no-color", "--detail", "full"]);
     let full_text = stdout(&full);
     assert!(full_text.contains("KEEP-CONTEXT-LINE"), "{full_text}");
+    assert!(full_text.contains("verdict:"), "{full_text}");
+    assert!(full_text.contains("% changed"), "{full_text}");
+
+    let abbreviated_full = run_str(&[old, new, "--no-color", "--d", "f"]);
+    let abbreviated_full_text = stdout(&abbreviated_full);
+    assert!(
+        abbreviated_full_text.contains("KEEP-CONTEXT-LINE"),
+        "{abbreviated_full_text}"
+    );
+    assert!(
+        abbreviated_full_text.contains("verdict:"),
+        "{abbreviated_full_text}"
+    );
 
     let concise = run_str(&[old, new, "--no-color", "--detail", "concise"]);
     let concise_text = stdout(&concise);
@@ -462,8 +475,67 @@ fn concise_detail_suppresses_equal_context() {
     assert!(concise_text.contains("-old-value"), "{concise_text}");
     assert!(concise_text.contains("+new-value"), "{concise_text}");
     assert!(
+        !concise_text.contains("verdict:"),
+        "concise should only show the verdict for a total change: {concise_text}"
+    );
+    assert!(
         concise_text.lines().count() < full_text.lines().count(),
         "concise should be shorter"
+    );
+
+    let explicit_verdict = run_str(&[old, new, "--no-color", "--verd"]);
+    let explicit_verdict_text = stdout(&explicit_verdict);
+    assert!(
+        explicit_verdict_text.contains("verdict:"),
+        "{explicit_verdict_text}"
+    );
+    assert!(
+        explicit_verdict_text.contains("% changed"),
+        "{explicit_verdict_text}"
+    );
+
+    let verdict_json = run_str(&[old, new, "--format", "json", "--verd"]);
+    let verdict_value: Value = serde_json::from_slice(&verdict_json.stdout).unwrap();
+    assert!(
+        verdict_value["difference_ratio"].as_f64().is_some(),
+        "{verdict_value}"
+    );
+    assert!(verdict_value["verdict"].is_string(), "{verdict_value}");
+
+    let verdict_markdown = run_str(&[old, new, "--format", "markdown", "--verd"]);
+    assert!(
+        stdout(&verdict_markdown).contains("| Result | **"),
+        "{}",
+        stdout(&verdict_markdown)
+    );
+
+    let verdict_html = run_str(&[old, new, "--format", "html", "--verd"]);
+    assert!(
+        stdout(&verdict_html).contains("class=\"verdict\""),
+        "{}",
+        stdout(&verdict_html)
+    );
+
+    let abbreviated_concise = run_str(&[old, new, "--no-color", "--d", "c"]);
+    let abbreviated_concise_text = stdout(&abbreviated_concise);
+    assert!(
+        !abbreviated_concise_text.contains("KEEP-CONTEXT-LINE"),
+        "{abbreviated_concise_text}"
+    );
+    assert!(
+        abbreviated_concise_text.contains("-old-value"),
+        "{abbreviated_concise_text}"
+    );
+
+    let abbreviated_summary = run_str(&[old, new, "--no-color", "--sum"]);
+    let abbreviated_summary_text = stdout(&abbreviated_summary);
+    assert!(
+        abbreviated_summary_text.contains("changed paths:"),
+        "{abbreviated_summary_text}"
+    );
+    assert!(
+        !abbreviated_summary_text.contains("-old-value"),
+        "{abbreviated_summary_text}"
     );
 
     let custom = run_str(&[old, new, "--no-color", "--detail", "1"]);
@@ -2656,6 +2728,11 @@ fn completely_different_is_reported_above_99_percent() {
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["completely_different"], true);
     assert_eq!(value["status"], "different");
+    assert_eq!(value["verdict"], "completely_different");
+    assert!(
+        value["difference_ratio"].as_f64().unwrap() > 0.99,
+        "{value}"
+    );
 
     let ansi = run_str(&[
         left.to_str().unwrap(),
@@ -2678,6 +2755,66 @@ fn completely_different_is_reported_above_99_percent() {
     ]);
     let near_value: Value = serde_json::from_slice(&near_output.stdout).unwrap();
     assert_eq!(near_value["completely_different"], false);
+}
+
+#[test]
+fn container_verdict_does_not_equate_any_entry_change_with_total_change() {
+    for (left, right) in [
+        ("zip/old.zip", "zip/new.zip"),
+        ("dir/left", "dir/right"),
+        ("apk/old.apk", "apk/new.apk"),
+    ] {
+        let output = run_str(&[
+            fixture(left).to_str().unwrap(),
+            fixture(right).to_str().unwrap(),
+            "--format",
+            "json",
+            "--no-progress",
+        ]);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["status"], "different", "{left} vs {right}");
+        assert_eq!(
+            value["completely_different"], false,
+            "small semantic changes must not produce a total-change verdict: {left} vs {right}"
+        );
+
+        let ansi = run_str(&[
+            fixture(left).to_str().unwrap(),
+            fixture(right).to_str().unwrap(),
+            "--no-color",
+            "--no-progress",
+        ]);
+        assert!(
+            !stdout(&ansi).contains("COMPLETELY DIFFERENT"),
+            "{left} vs {right}: {}",
+            stdout(&ansi)
+        );
+    }
+}
+
+#[test]
+fn verdict_flag_reports_container_difference_ratio() {
+    let output = run_str(&[
+        fixture("zip/old.zip").to_str().unwrap(),
+        fixture("zip/new.zip").to_str().unwrap(),
+        "--format",
+        "json",
+        "--verd",
+    ]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ratio = value["difference_ratio"].as_f64().unwrap();
+    assert!((0.5..0.9).contains(&ratio), "{value}");
+    assert_eq!(value["verdict"], "mostly_different", "{value}");
+
+    let ansi = run_str(&[
+        fixture("zip/old.zip").to_str().unwrap(),
+        fixture("zip/new.zip").to_str().unwrap(),
+        "--no-color",
+        "--verd",
+    ]);
+    let text = stdout(&ansi);
+    assert!(text.contains("verdict: MOSTLY DIFFERENT"), "{text}");
+    assert!(text.contains("% changed"), "{text}");
 }
 
 #[test]

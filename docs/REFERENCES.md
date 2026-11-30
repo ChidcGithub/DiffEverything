@@ -143,7 +143,7 @@ DiffEverything mapping:
 - `diff-core/src/merge.rs` (diffy three-way merge);
 - `diff-core/src/folder_merge.rs` (directory three-way merge plan/apply);
 - `--ignore-whitespace`, `--ignore-case`, `--ignore-comments`, `--exclude`;
-- `--format html`, `--detail concise|full`, `-y`/`--objdump` decompilation authorization, `--head` / `--last` / `--filter`, `--name-only`, `--quiet`, `--summary-only`.
+- `--format html`, `--detail`/`--d concise|c|full|f`, `--verdict`/`--verd`, `-y`/`--objdump` decompilation authorization, `--head` / `--last` / `--filter`, `--name-only`, `--quiet`, `--summary-only`; unambiguous long options may be abbreviated.
 
 Directory sync (plan/apply/backup), session save/load, WebDAV/SFTP/SMB remote files, aria2-backed HTTP(S) linked files and Git repository history comparison are implemented.
 

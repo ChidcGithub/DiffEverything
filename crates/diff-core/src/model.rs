@@ -408,6 +408,11 @@ pub struct DiffReport {
     /// True when more than 99% of the compared content changed.
     #[serde(default)]
     pub completely_different: bool,
+    /// Measured fraction of compared content that changed, when the root
+    /// format has a meaningful ratio. Containers aggregate child content
+    /// ratios; structured formats without a reliable total leave this unset.
+    #[serde(default)]
+    pub difference_ratio: Option<f64>,
     /// `Truncated` when any limit omitted part of the input; an `Equal` status
     /// then only covers what was compared.
     #[serde(default)]
@@ -436,6 +441,57 @@ impl DiffReport {
 
     pub fn is_complete(&self) -> bool {
         self.completeness.is_complete()
+    }
+
+    /// Machine-readable verdict key used by JSON and renderers.
+    pub fn verdict_key(&self) -> &'static str {
+        match self.status {
+            DiffStatus::Equal => "identical",
+            DiffStatus::Unsupported => "unsupported",
+            DiffStatus::Error => "error",
+            DiffStatus::Different => match self.difference_ratio {
+                Some(ratio) if ratio >= COMPLETELY_DIFFERENT_THRESHOLD => "completely_different",
+                Some(ratio) if ratio >= 0.50 => "mostly_different",
+                Some(ratio) if ratio >= 0.25 => "different",
+                Some(ratio) if ratio >= 0.01 => "minor_changes",
+                Some(_) => "minimal_changes",
+                None => "different",
+            },
+        }
+    }
+
+    /// Human-readable verdict label.
+    pub fn verdict_label(&self) -> &'static str {
+        match self.verdict_key() {
+            "identical" => "IDENTICAL",
+            "unsupported" => "UNSUPPORTED",
+            "error" => "ERROR",
+            "mostly_different" => "MOSTLY DIFFERENT",
+            "completely_different" => "COMPLETELY DIFFERENT",
+            "minor_changes" => "MINOR CHANGES",
+            "minimal_changes" => "MINIMAL CHANGES",
+            _ => "DIFFERENT",
+        }
+    }
+
+    /// Verdict label plus the measured percentage when available.
+    pub fn verdict_text(&self) -> String {
+        let label = self.verdict_label();
+        match self.status {
+            DiffStatus::Equal => format!("{label} (0.0% changed)"),
+            DiffStatus::Different => match self.difference_ratio {
+                Some(ratio) => {
+                    let percent = ratio.clamp(0.0, 1.0) * 100.0;
+                    if percent < 0.1 {
+                        format!("{label} (<0.1% changed)")
+                    } else {
+                        format!("{label} ({percent:.1}% changed)")
+                    }
+                }
+                None => format!("{label} (change ratio unavailable)"),
+            },
+            _ => label.to_string(),
+        }
     }
 }
 

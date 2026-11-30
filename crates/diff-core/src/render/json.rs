@@ -1,5 +1,15 @@
 pub fn render(report: &crate::model::DiffReport) -> String {
-    serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string())
+    let mut value = match serde_json::to_value(report) {
+        Ok(value) => value,
+        Err(_) => return "{}".to_string(),
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "verdict".to_string(),
+            serde_json::Value::String(report.verdict_key().to_string()),
+        );
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub fn render_summary(report: &crate::model::DiffReport) -> String {
@@ -15,6 +25,8 @@ pub fn render_summary(report: &crate::model::DiffReport) -> String {
         "status": report.status,
         "completeness": report.completeness,
         "completely_different": report.completely_different,
+        "difference_ratio": report.difference_ratio,
+        "verdict": report.verdict_key(),
         "summary": report.summary,
         "elapsed_ms": report.elapsed_ms,
         "expanded_bytes": report.expanded_bytes,

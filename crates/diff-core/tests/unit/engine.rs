@@ -191,6 +191,80 @@ fn resource_budget_reservations_are_atomic_and_return_unused_bytes() {
     assert_eq!(budget.expanded_bytes(), 25);
 }
 
+fn binary_entry(name: &str, differing_bytes: u64) -> DiffNode {
+    DiffNode::new(
+        name,
+        DiffStatus::Different,
+        DiffBody::Binary(BinaryDiff {
+            left_len: 100,
+            right_len: 100,
+            differing_bytes,
+            first_difference: (differing_bytes > 0).then_some(0),
+            rows: Vec::new(),
+            tail: None,
+            truncated: false,
+        }),
+    )
+}
+
+fn one_sided_entry(name: &str) -> DiffNode {
+    DiffNode::new(
+        name,
+        DiffStatus::Different,
+        DiffBody::OneSided(OneSidedInfo {
+            side: PresenceSide::RightOnly,
+            kind: FileKind::Text,
+            size: 10,
+        }),
+    )
+}
+
+#[test]
+fn container_verdict_uses_content_ratios_instead_of_entry_count() {
+    let archive = DiffNode::new(
+        "archive",
+        DiffStatus::Different,
+        DiffBody::Archive(ArchiveDiff {
+            format: "zip".to_string(),
+            entries: vec![
+                binary_entry("a.bin", 10),
+                binary_entry("b.bin", 10),
+                one_sided_entry("new.txt"),
+            ],
+            total_entries: 3,
+            truncated: false,
+        }),
+    );
+    // 10%, 10%, and a one-sided entry average to 40%, not 100%.
+    assert!(!is_completely_different(&archive));
+
+    let directory = DiffNode::new(
+        "directory",
+        DiffStatus::Different,
+        DiffBody::Directory(DirectoryDiff {
+            entries: vec![binary_entry("a.bin", 10), binary_entry("b.bin", 10)],
+            total_entries: 2,
+            truncated: false,
+        }),
+    );
+    assert!(!is_completely_different(&directory));
+}
+
+#[test]
+fn container_verdict_still_detects_full_replacement() {
+    let archive = DiffNode::new(
+        "archive",
+        DiffStatus::Different,
+        DiffBody::Archive(ArchiveDiff {
+            format: "zip".to_string(),
+            entries: vec![binary_entry("a.bin", 100), one_sided_entry("new.txt")],
+            total_entries: 2,
+            truncated: false,
+        }),
+    );
+    assert!(is_completely_different(&archive));
+}
+
 #[test]
 fn cab_reader_stops_when_the_expanded_budget_is_spent() {
     let bytes = fs::read(fixture("cab/old.cab")).unwrap();

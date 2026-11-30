@@ -6,11 +6,19 @@ use crate::render::{
 use std::fmt::Write;
 
 pub fn render(report: &DiffReport) -> String {
-    render_impl(report, false)
+    render_impl(report, false, false)
 }
 
 pub fn render_summary(report: &DiffReport) -> String {
-    render_impl(report, true)
+    render_impl(report, true, false)
+}
+
+pub fn render_with_verdict(report: &DiffReport, show_verdict: bool) -> String {
+    render_impl(report, false, show_verdict)
+}
+
+pub fn render_summary_with_verdict(report: &DiffReport, show_verdict: bool) -> String {
+    render_impl(report, true, show_verdict)
 }
 
 pub fn render_name_only(report: &DiffReport) -> String {
@@ -34,7 +42,7 @@ pub fn render_name_only(report: &DiffReport) -> String {
     out
 }
 
-fn render_impl(report: &DiffReport, summary_only: bool) -> String {
+fn render_impl(report: &DiffReport, summary_only: bool, show_verdict: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# DiffEverything report\n");
     let _ = writeln!(out, "| Field | Value |");
@@ -60,8 +68,8 @@ fn render_impl(report: &DiffReport, summary_only: bool) -> String {
             "| Completeness | **TRUNCATED** (part of the input was skipped by limits) |"
         );
     }
-    if report.completely_different {
-        let _ = writeln!(out, "| Result | **COMPLETELY DIFFERENT (>99% changed)** |");
+    if show_verdict || report.completely_different {
+        let _ = writeln!(out, "| Result | **{}** |", report.verdict_text());
     }
     let _ = writeln!(out, "| Elapsed | {} ms |", report.elapsed_ms);
     let _ = writeln!(

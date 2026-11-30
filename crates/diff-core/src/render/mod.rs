@@ -11,6 +11,8 @@ use std::borrow::Cow;
 pub struct RenderOptions {
     pub color: bool,
     pub summary_only: bool,
+    /// Show the verdict/difference ratio even when it is not a complete change.
+    pub show_verdict: bool,
     /// Use the decorated terminal layout (headers, rules and line-number
     /// gutters). Piped/redirected output uses the compact plain layout.
     pub rich: bool,
@@ -21,6 +23,7 @@ impl Default for RenderOptions {
         Self {
             color: true,
             summary_only: false,
+            show_verdict: false,
             rich: true,
         }
     }

@@ -5,11 +5,19 @@ use crate::render::{
 use std::fmt::Write;
 
 pub fn render(report: &DiffReport) -> String {
-    render_impl(report, false)
+    render_impl(report, false, false)
 }
 
 pub fn render_summary(report: &DiffReport) -> String {
-    render_impl(report, true)
+    render_impl(report, true, false)
+}
+
+pub fn render_with_verdict(report: &DiffReport, show_verdict: bool) -> String {
+    render_impl(report, false, show_verdict)
+}
+
+pub fn render_summary_with_verdict(report: &DiffReport, show_verdict: bool) -> String {
+    render_impl(report, true, show_verdict)
 }
 
 pub fn render_name_only(report: &DiffReport) -> String {
@@ -29,7 +37,7 @@ pub fn render_name_only(report: &DiffReport) -> String {
     out
 }
 
-fn render_impl(report: &DiffReport, summary_only: bool) -> String {
+fn render_impl(report: &DiffReport, summary_only: bool, show_verdict: bool) -> String {
     let mut out = String::new();
     out.push_str(
         r#"<!doctype html>
@@ -149,10 +157,11 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
         status_class = status_class(report.status),
         status = report.status.label()
     );
-    if report.completely_different {
+    if show_verdict || report.completely_different {
         let _ = writeln!(
             out,
-            r#"<div class="verdict">COMPLETELY DIFFERENT (&gt;99% changed)</div>"#
+            r#"<div class="verdict">{}</div>"#,
+            esc(&report.verdict_text())
         );
     }
     if !report.is_complete() {

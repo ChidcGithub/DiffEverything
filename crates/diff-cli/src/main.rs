@@ -73,7 +73,11 @@ Examples:
 
 Exit codes: 0 same, 1 differences or merge conflicts, 2 runtime error,
 3 equal but the comparison was truncated by a limit.
-Use --style rich for the decorated terminal layout; --style plain keeps the compact layout.";
+Use --style rich for the decorated terminal layout; --style plain keeps the compact layout.
+Unambiguous long options may be abbreviated: --d f = --detail full,
+--sum = --summary-only, --verd = --verdict. Detail also accepts c/concise
+or a positive number. --detail full and --verdict include the measured
+difference ratio; --verdict adds it to concise reports too.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,7 +90,8 @@ Use --style rich for the decorated terminal layout; --style plain keeps the comp
     after_help = CLI_AFTER_HELP,
     override_usage = "diff-everything [OPTIONS] [LEFT] [RIGHT]",
     styles = HELP_STYLES,
-    max_term_width = 100
+    max_term_width = 100,
+    infer_long_args = true
 )]
 struct Cli {
     /// Left / old input (optional with --load-session)
@@ -182,11 +187,16 @@ struct Cli {
     #[arg(
         help_heading = "Output & display",
         long,
+        visible_alias = "d",
         value_parser = parse_detail,
         default_value = "concise",
-        value_name = "N|concise|full"
+        value_name = "N|c|concise|f|full"
     )]
     detail: DetailMode,
+
+    /// Show the verdict and difference ratio even outside full detail
+    #[arg(help_heading = "Output & display", long, visible_alias = "verd")]
+    verdict: bool,
 
     /// Terminal layout: auto, plain, or rich (Ansi/TUI only)
     #[arg(
@@ -589,15 +599,15 @@ enum DetailMode {
 }
 
 fn parse_detail(value: &str) -> std::result::Result<DetailMode, String> {
-    match value {
-        "full" => Ok(DetailMode::Full),
-        "concise" => Ok(DetailMode::Concise(10)),
+    match value.to_ascii_lowercase().as_str() {
+        "f" | "full" => Ok(DetailMode::Full),
+        "c" | "concise" => Ok(DetailMode::Concise(10)),
         other => other
             .parse::<usize>()
             .ok()
             .filter(|limit| *limit > 0)
             .map(DetailMode::Concise)
-            .ok_or_else(|| "expected concise, full, or a positive number".to_string()),
+            .ok_or_else(|| "expected c/concise, f/full, or a positive number".to_string()),
     }
 }
 
@@ -1507,12 +1517,14 @@ fn run() -> Result<i32> {
         StyleMode::Plain => false,
         StyleMode::Rich => true,
     };
+    let show_verdict = cli.verdict || detail_full;
     let render_options = RenderOptions {
         color: !cli.no_color
             && cli.output.is_none()
             && std::env::var_os("NO_COLOR").is_none()
             && io::stdout().is_terminal(),
         summary_only: cli.summary_only,
+        show_verdict,
         rich,
     };
 
@@ -1526,6 +1538,7 @@ fn run() -> Result<i32> {
             &RenderOptions {
                 color: true,
                 summary_only: cli.summary_only,
+                show_verdict,
                 rich: true,
             },
         );
@@ -1537,10 +1550,14 @@ fn run() -> Result<i32> {
         Format::Ansi | Format::Tui => render::ansi::render(&report, &render_options),
         Format::Json if cli.summary_only => render::json::render_summary(&report),
         Format::Json => render::json::render(&report),
-        Format::Markdown if cli.summary_only => render::markdown::render_summary(&report),
-        Format::Markdown => render::markdown::render(&report),
-        Format::Html if cli.summary_only => render::html::render_summary(&report),
-        Format::Html => render::html::render(&report),
+        Format::Markdown if cli.summary_only => {
+            render::markdown::render_summary_with_verdict(&report, show_verdict)
+        }
+        Format::Markdown => render::markdown::render_with_verdict(&report, show_verdict),
+        Format::Html if cli.summary_only => {
+            render::html::render_summary_with_verdict(&report, show_verdict)
+        }
+        Format::Html => render::html::render_with_verdict(&report, show_verdict),
         Format::Unified if cli.summary_only => render::unified::render_summary(&report),
         Format::Unified => render::unified::render(&report),
     };

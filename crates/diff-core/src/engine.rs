@@ -833,7 +833,9 @@ impl DiffEngine {
                 return Err(error);
             }
         };
-        let completely_different = is_completely_different(&root);
+        let difference_ratio = root_difference_ratio(&root);
+        let completely_different =
+            difference_ratio.is_some_and(|ratio| ratio > COMPLETELY_DIFFERENT_THRESHOLD);
         let completeness = root.completeness_of();
         let mut report = DiffReport {
             tool: TOOL_NAME,
@@ -846,6 +848,7 @@ impl DiffEngine {
             warnings: ctx.warnings,
             elapsed_ms: started.elapsed().as_millis(),
             completely_different,
+            difference_ratio,
             completeness,
             expanded_bytes: ctx.budget.expanded_bytes(),
             decompiled: None,
@@ -5670,35 +5673,68 @@ fn body_difference_ratio(body: &DiffBody) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn is_completely_different(root: &DiffNode) -> bool {
+    root_difference_ratio(root).is_some_and(|ratio| ratio > COMPLETELY_DIFFERENT_THRESHOLD)
+}
+
+fn root_difference_ratio(root: &DiffNode) -> Option<f64> {
     if root.status == DiffStatus::Equal {
-        return false;
+        return Some(0.0);
     }
-    let ratio = match &root.body {
-        DiffBody::Directory(diff) => {
-            let changed = diff
-                .entries
-                .iter()
-                .filter(|entry| entry.status.is_different())
-                // A pure rename is a change of name, not of content. It must
-                // not turn a one-file directory into "completely different".
-                .filter(|entry| {
-                    !(entry.renamed_from.is_some() && matches!(&entry.body, DiffBody::Equal(_)))
-                })
-                .count() as u64;
-            fraction(changed, diff.total_entries as u64)
-        }
-        DiffBody::Archive(diff) => {
-            let changed = diff
-                .entries
-                .iter()
-                .filter(|entry| entry.status.is_different())
-                .count() as u64;
-            fraction(changed, diff.total_entries as u64)
-        }
-        body => body_difference_ratio(body),
-    };
-    ratio > COMPLETELY_DIFFERENT_THRESHOLD
+    match &root.body {
+        DiffBody::Directory(diff) => container_difference_ratio(&diff.entries, diff.total_entries),
+        DiffBody::Archive(diff) => container_difference_ratio(&diff.entries, diff.total_entries),
+        body => measurable_body_ratio(body),
+    }
+}
+
+/// A container is not "completely different" merely because every entry has
+/// some change. Weight each entry by how much of its content changed, using the
+/// same ratios as leaf reports. Entries that are only present on one side count
+/// as fully changed. Recursing into nested containers keeps the verdict honest
+/// for archives inside archives. If a changed entry has no measurable ratio,
+/// the container ratio is unknown rather than being reported as zero.
+fn container_difference_ratio(entries: &[DiffNode], total_entries: usize) -> Option<f64> {
+    let total = total_entries.max(entries.len());
+    if total == 0 {
+        return Some(0.0);
+    }
+    let mut changed = 0.0;
+    for entry in entries {
+        changed += node_difference_ratio(entry)?;
+    }
+    Some((changed / total as f64).clamp(0.0, 1.0))
+}
+
+fn node_difference_ratio(node: &DiffNode) -> Option<f64> {
+    if node.status == DiffStatus::Equal {
+        return Some(0.0);
+    }
+    match &node.body {
+        DiffBody::Equal(_) => Some(0.0),
+        DiffBody::Directory(diff) => container_difference_ratio(&diff.entries, diff.total_entries),
+        DiffBody::Archive(diff) => container_difference_ratio(&diff.entries, diff.total_entries),
+        body => measurable_body_ratio(body),
+    }
+}
+
+/// Semantic bodies without a meaningful total (structured documents, syntax
+/// trees, tokens) return `None`. They can still be reported as different, but
+/// they never trigger a "completely different" claim or fabricate a percentage.
+fn measurable_body_ratio(body: &DiffBody) -> Option<f64> {
+    match body {
+        DiffBody::Text(_)
+        | DiffBody::Binary(_)
+        | DiffBody::Image(_)
+        | DiffBody::Table(_)
+        | DiffBody::Workbook(_)
+        | DiffBody::Notebook(_)
+        | DiffBody::Audio(_)
+        | DiffBody::OneSided(_)
+        | DiffBody::Equal(_) => Some(body_difference_ratio(body)),
+        _ => None,
+    }
 }
 
 struct EntryComparison {

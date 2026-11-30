@@ -103,6 +103,14 @@ Common examples:
 .\target\release\diff-everything.exe old.txt new.txt --detail concise
 .\target\release\diff-everything.exe old.txt new.txt --detail full
 
+# Unambiguous long options can be abbreviated; detail accepts c/f aliases
+.\target\release\diff-everything.exe old.apk new.apk --d f -y
+.\target\release\diff-everything.exe old.txt new.txt --sum
+
+# Show the verdict and measured difference ratio in concise mode
+.\target\release\diff-everything.exe old.txt new.txt --verd
+.\target\release\diff-everything.exe old.zip new.zip --verd
+
 # Rich terminal layout (auto on a TTY; force it for captures/logs)
 .\target\release\diff-everything.exe old.txt new.txt --style rich
 .\target\release\diff-everything.exe old.txt new.txt --style plain
@@ -237,7 +245,8 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | `--image-threshold <0..1>` | YIQ perceptual tolerance for images; higher ignores subtle color changes, default 0 |
 | **Output and filtering** | |
 | `-o, --output <FILE>` | Write the report to a file |
-| `--detail <N\|concise\|full>` | Concise removes equal context and keeps at most N changed units (default 10); numeric values set a custom limit; full keeps the complete report and enables decompilation |
+| `--detail <N\|concise\|full>` | Concise removes equal context and keeps at most N changed units (default 10); numeric values set a custom limit; full keeps the complete report and enables decompilation. `--d`/`--detail` accepts `c`/`concise`, `f`/`full` or a number; unambiguous long options may be abbreviated (`--sum` = `--summary-only`) |
+| `--verdict` / `--verd` | Show the verdict and measured difference ratio even in concise mode; `--detail full` implies it. JSON exposes `verdict` and `difference_ratio` |
 | `--style <auto\|plain\|rich>` | ANSI/TUI layout; `auto` uses rich only on a terminal, `plain` keeps the compact piped layout, `rich` forces the decorated layout |
 | `--head <N>` / `--last <N>` | Keep only the first/last N detail units per file or entry |
 | `--filter <PATTERN>` | Match paths/labels or content; repeatable, glob supported; text keeps matching lines and `--context` context |
@@ -368,7 +377,8 @@ elapsed  7 ms
 ```
 
 - Packed/protected executables and APKs are detected before comparison from executable section names and APK shell-library entries (UPX, ASPack, Themida, VMProtect, Enigma, MPRESS, PECompact, NSPack, Armadillo, Obsidium, PELock, tElock, MoleBox, BoxedApp, 360 Jiagu, Tencent Legu, Bangcle, Alibaba, Baidu, Naqu and NetEase shells). Raw strings inside the binary are not treated as evidence, so the tool's own signature table cannot trigger a false positive. The CLI lists the detected packer and warns that analyzing or unpacking it may violate its license or applicable law, then asks whether to continue. `-y` accepts; non-interactive runs without `-y` stop with exit code `2`.
-- When more than 99% of a single file or top-level container changed, the report adds a `COMPLETELY DIFFERENT` verdict. Text and binary files use `(changed bytes / left bytes + changed bytes / right bytes) / 2`; images, tables, workbooks, notebooks, audio and containers use semantic ratios (pixels, rows, cells, windows or entries). JSON exposes it as `completely_different`.
+- Reports measure a difference ratio when the format provides one. Text and binary files use `(changed bytes / left bytes + changed bytes / right bytes) / 2`; images, tables, workbooks, notebooks and audio use semantic ratios (pixels, rows, cells or windows). Directories and archives average each entry's content ratio over the container's total entries, so touching every entry slightly no longer counts as a total change; one-sided entries count as fully changed. Structured formats without a reliable total report an unavailable ratio instead of a fabricated zero.
+- The ratio drives `IDENTICAL`, `MINIMAL CHANGES`, `MINOR CHANGES`, `DIFFERENT`, `MOSTLY DIFFERENT` and `COMPLETELY DIFFERENT` verdicts. A complete-change verdict still appears automatically above 99%; `--detail full` and `--verdict`/`--verd` display the verdict and percentage in other cases. JSON exposes `completely_different`, `difference_ratio` and `verdict`.
 - `--security-scan` uses only Kaspersky's local `avp.com` interface. Common installation paths are auto-detected; `--kaspersky <FILE>` overrides detection. Scans use `/i0` (report only), so files are never disinfected or deleted. Detected threats abort with exit code `2`; a missing Kaspersky installation or stopped service produces a warning and the diff continues. `--scan-timeout` bounds each scan.
 - Linked inputs (HTTP(S) files and Git repository URLs) are scanned automatically with the same local Kaspersky interface. `--no-security-scan` disables this default; `--security-scan` still enables it manually for any comparison.
 

@@ -115,16 +115,8 @@ fn render_plain_header(report: &DiffReport, options: &RenderOptions, out: &mut S
             paint("TRUNCATED", BOLD_YELLOW, options.color)
         );
     }
-    if report.completely_different {
-        let _ = writeln!(
-            out,
-            "verdict: {}",
-            paint(
-                "COMPLETELY DIFFERENT (>99% changed)",
-                BOLD_RED,
-                options.color
-            )
-        );
+    if report.completely_different || options.show_verdict {
+        let _ = writeln!(out, "verdict: {}", paint_verdict(report, options.color));
     }
     let _ = writeln!(
         out,
@@ -172,16 +164,12 @@ fn render_rich_header(report: &DiffReport, options: &RenderOptions, out: &mut St
             )
         );
     }
-    if report.completely_different {
+    if report.completely_different || options.show_verdict {
         let _ = writeln!(
             out,
             "{} {}",
             field_label("verdict", options),
-            paint(
-                "COMPLETELY DIFFERENT (>99% changed)",
-                BOLD_RED,
-                options.color
-            )
+            paint_verdict(report, options.color)
         );
     }
     let summary = summary_parts(&report.summary).join(" | ");
@@ -1242,6 +1230,15 @@ fn status_badge(status: DiffStatus, options: &RenderOptions) -> String {
 fn paint_status(status: DiffStatus, color: bool) -> String {
     let (text, code) = status_style(status);
     paint(text, code, color)
+}
+
+fn paint_verdict(report: &DiffReport, color: bool) -> String {
+    let code = match report.verdict_key() {
+        "identical" => BOLD_GREEN,
+        "completely_different" | "error" => BOLD_RED,
+        _ => BOLD_YELLOW,
+    };
+    paint(&report.verdict_text(), code, color)
 }
 
 fn marker_color(status: DiffStatus) -> &'static str {
