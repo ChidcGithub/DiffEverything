@@ -14,30 +14,24 @@ fn line(tag: TextTag, old: Option<usize>, new: Option<usize>, text: &str) -> Tex
 }
 
 fn report(node: DiffNode) -> DiffReport {
-    DiffReport {
-        tool: "test",
-        version: "0",
-        left: crate::model::ArtifactInfo {
+    let mut report = DiffReport::new(
+        crate::model::ArtifactInfo {
             path: "left".into(),
             kind: crate::model::FileKind::Text,
             size: 0,
         },
-        right: crate::model::ArtifactInfo {
+        crate::model::ArtifactInfo {
             path: "right".into(),
             kind: crate::model::FileKind::Text,
             size: 0,
         },
-        status: DiffStatus::Different,
-        summary: Default::default(),
-        root: node,
-        warnings: Vec::new(),
-        elapsed_ms: 0,
-        completely_different: false,
-        difference_ratio: None,
-        completeness: crate::model::ComparisonCompleteness::Complete,
-        expanded_bytes: 0,
-        decompiled: None,
-    }
+        DiffStatus::Different,
+        Default::default(),
+        node,
+    );
+    report.tool = "test";
+    report.version = "0";
+    report
 }
 
 #[test]

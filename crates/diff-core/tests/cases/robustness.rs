@@ -226,9 +226,8 @@ fn large_files_use_streaming_summary() {
     fs::write(&left, vec![0u8; 100]).unwrap();
     fs::write(&right, vec![1u8; 100]).unwrap();
 
-    let options = DiffOptions {
-        max_file_bytes: 10,
-        ..DiffOptions::default()
+    let options = options! {
+        max_file_bytes: 10
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     match report.root.body {
@@ -255,9 +254,8 @@ fn archive_entry_limit_is_enforced() {
     write_zip(&left, 5, "left");
     write_zip(&right, 5, "right");
 
-    let options = DiffOptions {
-        max_zip_entries: 2,
-        ..DiffOptions::default()
+    let options = options! {
+        max_zip_entries: 2
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     assert!(matches!(report.root.body, DiffBody::Archive(_)));
@@ -364,9 +362,8 @@ fn xar_table_of_contents_is_read_through_the_limit() {
     fs::write(&left, xar_header(&toc, 16)).unwrap();
     fs::write(&right, xar_header(&toc, 17)).unwrap();
 
-    let options = DiffOptions {
-        max_file_bytes: 200,
-        ..DiffOptions::default()
+    let options = options! {
+        max_file_bytes: 200
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     assert!(matches!(report.root.body, DiffBody::Binary(_)));
@@ -392,9 +389,8 @@ fn directory_scan_stops_at_the_entry_limit_and_stays_indeterminate() {
         }
     }
 
-    let options = DiffOptions {
-        max_dir_entries: 2,
-        ..DiffOptions::default()
+    let options = options! {
+        max_dir_entries: 2
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     // Everything that was compared is equal, but the scan stopped after the
@@ -434,9 +430,8 @@ fn directory_scan_at_the_exact_entry_limit_is_complete() {
         }
     }
 
-    let options = DiffOptions {
-        max_dir_entries: 3,
-        ..DiffOptions::default()
+    let options = options! {
+        max_dir_entries: 3
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     assert_eq!(report.status, DiffStatus::Equal);
@@ -464,9 +459,8 @@ fn table_change_limit_marks_the_comparison_incomplete() {
     let right = dir.path().join("right.csv");
     fs::write(&left, "id,name\n1,Alice\n2,Bob\n3,Carol\n").unwrap();
     fs::write(&right, "id,name\n1,Alicia\n2,Robert\n3,Caroline\n").unwrap();
-    let options = DiffOptions {
-        max_table_rows: 1,
-        ..DiffOptions::default()
+    let options = options! {
+        max_table_rows: 1
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     assert_eq!(report.status, DiffStatus::Different);
@@ -632,9 +626,8 @@ fn zip_stream_compares_many_entries_without_losing_order() {
     fs::write(&left, zip_bytes(&left_refs)).unwrap();
     fs::write(&right, zip_bytes(&right_refs)).unwrap();
 
-    let report = DiffEngine::new(DiffOptions {
-        max_zip_entries: 2_000,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_zip_entries: 2_000
     })
     .compare(&left, &right)
     .unwrap();
@@ -672,9 +665,8 @@ fn tar_stream_compares_many_entries_and_renames() {
     fs::write(&left, tar_bytes(&entries)).unwrap();
     fs::write(&right, tar_bytes(&right_entries)).unwrap();
 
-    let report = DiffEngine::new(DiffOptions {
-        max_zip_entries: 2_000,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_zip_entries: 2_000
     })
     .compare(&left, &right)
     .unwrap();
@@ -745,9 +737,8 @@ fn nested_archives_do_not_deadlock_with_a_tiny_inflight_gate() {
     fs::write(&left, zip_bytes(&[("inner.zip", inner_left.as_slice())])).unwrap();
     fs::write(&right, zip_bytes(&[("inner.zip", inner_right.as_slice())])).unwrap();
 
-    let report = DiffEngine::new(DiffOptions {
-        max_inflight_bytes: 1,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_inflight_bytes: 1
     })
     .compare(&left, &right)
     .unwrap();
@@ -770,9 +761,8 @@ fn sparse_xlsx_ranges_are_rejected_before_dense_allocation() {
         workbook.save(path).unwrap();
     }
 
-    let report = DiffEngine::new(DiffOptions {
-        max_workbook_cells: 100,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_workbook_cells: 100
     })
     .compare(&left, &right)
     .unwrap();
@@ -814,10 +804,9 @@ fn docx_parts_are_charged_against_the_expanded_budget() {
 
     // Relaxing the per-file limit must not bypass the expanded-bytes budget:
     // the part is reserved before decompression begins.
-    let report = DiffEngine::new(DiffOptions {
+    let report = DiffEngine::new(options! {
         max_file_bytes: diff_core::engine::UNLIMITED_FILE_BYTES,
-        max_expanded_bytes: 100,
-        ..DiffOptions::default()
+        max_expanded_bytes: 100
     })
     .compare(&left, &right)
     .unwrap();
@@ -835,9 +824,8 @@ fn docx_parts_are_charged_against_the_expanded_budget() {
 
 #[test]
 fn seven_zip_entry_cap_marks_the_archive_incomplete() {
-    let report = DiffEngine::new(DiffOptions {
-        max_zip_entries: 1,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_zip_entries: 1
     })
     .compare(&fixture("archives/old.7z"), &fixture("archives/new.7z"))
     .unwrap();
@@ -866,9 +854,8 @@ fn xlsx_parts_are_charged_against_the_expanded_budget() {
         workbook.save(path).unwrap();
     }
 
-    let report = DiffEngine::new(DiffOptions {
-        max_expanded_bytes: 8,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_expanded_bytes: 8
     })
     .compare(&left, &right)
     .unwrap();
@@ -898,9 +885,8 @@ fn odt_parts_are_charged_against_the_expanded_budget() {
     fs::write(&left, left_bytes).unwrap();
     fs::write(&right, right_bytes).unwrap();
 
-    let report = DiffEngine::new(DiffOptions {
-        max_expanded_bytes: 8,
-        ..DiffOptions::default()
+    let report = DiffEngine::new(options! {
+        max_expanded_bytes: 8
     })
     .compare(&left, &right)
     .unwrap();
@@ -930,9 +916,8 @@ fn expanded_bytes_budget_limits_nested_archives() {
 
     // Unpacking the nested archive alone would exceed the budget, so the
     // comparison stops before reading it; nothing differs, hence Equal.
-    let options = DiffOptions {
-        max_expanded_bytes: 10,
-        ..DiffOptions::default()
+    let options = options! {
+        max_expanded_bytes: 10
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     assert_eq!(report.status, DiffStatus::Equal);
@@ -964,18 +949,16 @@ fn inflight_gate_serializes_large_files_without_changing_results() {
     // Each pair has a 4 MiB footprint against a 3 MiB in-flight budget, so
     // the scheduler clamps and serializes the large comparisons; the result
     // must be identical to an ungated run.
-    let gated = DiffEngine::new(DiffOptions {
-        max_inflight_bytes: 3 * 1024 * 1024,
-        ..DiffOptions::default()
+    let gated = DiffEngine::new(options! {
+        max_inflight_bytes: 3 * 1024 * 1024
     })
     .compare(&left, &right)
     .unwrap();
     assert_eq!(gated.status, DiffStatus::Equal);
     assert_eq!(gated.completeness, ComparisonCompleteness::Complete);
 
-    let ungated = DiffEngine::new(DiffOptions {
-        max_inflight_bytes: 0,
-        ..DiffOptions::default()
+    let ungated = DiffEngine::new(options! {
+        max_inflight_bytes: 0
     })
     .compare(&left, &right)
     .unwrap();
@@ -993,9 +976,8 @@ fn directory_at_the_depth_limit_is_reported_not_skipped() {
         fs::write(root.join("a/b/deep.txt"), text).unwrap();
     }
 
-    let options = DiffOptions {
-        max_depth: 1,
-        ..DiffOptions::default()
+    let options = options! {
+        max_depth: 1
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     match &report.root.body {
@@ -1048,9 +1030,8 @@ fn depth_limit_applies_identically_to_archives_and_directories() {
     fs::write(tree_left.join("inner/a.txt"), b"old\n").unwrap();
     fs::write(tree_right.join("inner/a.txt"), b"new\n").unwrap();
 
-    let options = DiffOptions {
-        max_depth: 1,
-        ..DiffOptions::default()
+    let options = options! {
+        max_depth: 1
     };
     let engine = DiffEngine::new(options);
     let archive = engine.compare(&archive_left, &archive_right).unwrap();

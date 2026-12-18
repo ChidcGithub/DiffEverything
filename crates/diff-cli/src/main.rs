@@ -33,13 +33,13 @@ const HELP_STYLES: Styles = Styles::styled()
 
 const SHORT_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    " (Toyger) built ",
+    " (Cyprus) built ",
     env!("BUILD_TIME")
 );
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    " (Toyger)\n",
+    " (Cyprus)\n",
     "Commit:     ",
     env!("BUILD_COMMIT"),
     "\n",
@@ -742,30 +742,28 @@ fn run() -> Result<i32> {
         anyhow::bail!("--head/--last/--filter are only supported for diff reports");
     }
 
-    let mut options = DiffOptions {
-        context: cli.context,
-        max_rows: cli.max_rows,
-        max_table_rows: cli.max_table_rows,
-        max_workbook_cells: cli.max_workbook_cells,
-        key_column: cli.key.clone(),
-        ignore_columns: cli.ignore_columns.clone(),
-        numeric_tolerance: cli.numeric_tolerance,
-        compare_formulas: cli.compare_formulas,
-        excludes: cli.exclude.clone(),
-        mapping: cli.mapping.clone(),
-        mode: match cli.mode {
-            Mode::Text => DiffMode::Text,
-            Mode::Token => DiffMode::Token,
-            Mode::Tree => DiffMode::Tree,
-            Mode::Graph => DiffMode::Graph,
-        },
-        ignore_comments: cli.ignore_comments,
-        ignore_whitespace: cli.ignore_whitespace,
-        ignore_case: cli.ignore_case,
-        image_threshold: cli.image_threshold,
-        jobs: cli.jobs,
-        ..DiffOptions::default()
+    let mut options = DiffOptions::default();
+    options.context = cli.context;
+    options.max_rows = cli.max_rows;
+    options.max_table_rows = cli.max_table_rows;
+    options.max_workbook_cells = cli.max_workbook_cells;
+    options.key_column = cli.key.clone();
+    options.ignore_columns = cli.ignore_columns.clone();
+    options.numeric_tolerance = cli.numeric_tolerance;
+    options.compare_formulas = cli.compare_formulas;
+    options.excludes = cli.exclude.clone();
+    options.mapping = cli.mapping.clone();
+    options.mode = match cli.mode {
+        Mode::Text => DiffMode::Text,
+        Mode::Token => DiffMode::Token,
+        Mode::Tree => DiffMode::Tree,
+        Mode::Graph => DiffMode::Graph,
     };
+    options.ignore_comments = cli.ignore_comments;
+    options.ignore_whitespace = cli.ignore_whitespace;
+    options.ignore_case = cli.ignore_case;
+    options.image_threshold = cli.image_threshold;
+    options.jobs = cli.jobs;
     if let DetailMode::Concise(limit) = cli.detail {
         options.concise_limit = Some(limit);
         options.max_hunks = options.max_hunks.min(limit);
@@ -1495,6 +1493,7 @@ fn run() -> Result<i32> {
                     })
                     .collect::<Vec<_>>();
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "schema_version": report.schema_version,
                     "tool": report.tool,
                     "version": report.version,
                     "left": report.left,

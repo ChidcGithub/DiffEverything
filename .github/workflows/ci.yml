@@ -15,6 +15,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Check version metadata
+        if: runner.os == 'Linux'
+        run: python3 tools/bump-version.py --check
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

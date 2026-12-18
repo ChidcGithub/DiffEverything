@@ -2,12 +2,19 @@ use serde::Serialize;
 use std::path::Path;
 
 pub const TOOL_NAME: &str = "DiffEverything";
-pub const TOOL_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (Toyger)");
+pub const TOOL_CODENAME: &str = "Cyprus";
+pub const TOOL_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (Cyprus)");
+/// Version of the serialized report envelope (`DiffReport` JSON).
+///
+/// This is independent of the package version. It changes only when the
+/// report schema makes an incompatible change.
+pub const REPORT_SCHEMA_VERSION: &str = "2.0";
 pub const COMPLETELY_DIFFERENT_THRESHOLD: f64 = 0.99;
 
 /// Broad category of an input artifact. Handlers are selected from this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FileKind {
     Text,
     Json,
@@ -256,6 +263,7 @@ impl FileKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DiffStatus {
     Equal,
     Different,
@@ -287,6 +295,7 @@ impl DiffStatus {
 /// resource budget) omitted the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ComparisonCompleteness {
     #[default]
     Complete,
@@ -395,7 +404,11 @@ impl Summary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct DiffReport {
+    /// Version of the serialized report envelope. Stable consumers should
+    /// check this before relying on fields added in a later schema.
+    pub schema_version: &'static str,
     pub tool: &'static str,
     pub version: &'static str,
     pub left: ArtifactInfo,
@@ -435,6 +448,35 @@ pub struct DecompilationDiff {
 }
 
 impl DiffReport {
+    /// Builds a report envelope with default metrics. Fields remain public
+    /// for the CLI and tests; the constructor exists so the non-exhaustive
+    /// struct can be created without enumerating every field.
+    pub fn new(
+        left: ArtifactInfo,
+        right: ArtifactInfo,
+        status: DiffStatus,
+        summary: Summary,
+        root: DiffNode,
+    ) -> Self {
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            tool: TOOL_NAME,
+            version: TOOL_VERSION,
+            left,
+            right,
+            status,
+            summary,
+            root,
+            warnings: Vec::new(),
+            elapsed_ms: 0,
+            completely_different: false,
+            difference_ratio: None,
+            completeness: ComparisonCompleteness::Complete,
+            expanded_bytes: 0,
+            decompiled: None,
+        }
+    }
+
     pub fn has_differences(&self) -> bool {
         self.status.is_different()
     }
@@ -496,6 +538,7 @@ impl DiffReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
 pub struct DiffNode {
     pub label: String,
     pub status: DiffStatus,
@@ -564,6 +607,7 @@ impl DiffNode {
 /// leaf nodes carry format-specific detail.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DiffBody {
     Text(TextDiff),
     Tokens(TokenDiff),

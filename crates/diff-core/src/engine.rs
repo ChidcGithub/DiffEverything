@@ -625,6 +625,7 @@ impl Drop for BudgetReservation<'_> {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct DiffOptions {
     pub context: usize,
     pub max_hunks: usize,
@@ -837,22 +838,20 @@ impl DiffEngine {
         let completely_different =
             difference_ratio.is_some_and(|ratio| ratio > COMPLETELY_DIFFERENT_THRESHOLD);
         let completeness = root.completeness_of();
-        let mut report = DiffReport {
-            tool: TOOL_NAME,
-            version: TOOL_VERSION,
-            left: ArtifactInfo::from_path(left, left_kind),
-            right: ArtifactInfo::from_path(right, right_kind),
-            status: root.status,
-            summary: ctx.summary,
+        let expanded_bytes = ctx.budget.expanded_bytes();
+        let mut report = DiffReport::new(
+            ArtifactInfo::from_path(left, left_kind),
+            ArtifactInfo::from_path(right, right_kind),
+            root.status,
+            ctx.summary,
             root,
-            warnings: ctx.warnings,
-            elapsed_ms: started.elapsed().as_millis(),
-            completely_different,
-            difference_ratio,
-            completeness,
-            expanded_bytes: ctx.budget.expanded_bytes(),
-            decompiled: None,
-        };
+        );
+        report.warnings = ctx.warnings;
+        report.elapsed_ms = started.elapsed().as_millis();
+        report.completely_different = completely_different;
+        report.difference_ratio = difference_ratio;
+        report.completeness = completeness;
+        report.expanded_bytes = expanded_bytes;
         if let Some(options) = &self.options.decompile
             && options.allow_native
             && left_kind == FileKind::Executable

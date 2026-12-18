@@ -122,9 +122,8 @@ fn compares_images() {
 #[test]
 fn parallel_and_sequential_reports_match() {
     let compare = |left: &Path, right: &Path, jobs: usize| {
-        let options = DiffOptions {
-            jobs,
-            ..DiffOptions::default()
+        let options = options! {
+            jobs
         };
         DiffEngine::new(options)
             .with_progress(ProgressHandle::disabled())

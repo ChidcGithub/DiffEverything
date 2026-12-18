@@ -18,6 +18,7 @@ pub fn render_summary(report: &crate::model::DiffReport) -> String {
         .map(|(marker, path)| serde_json::json!({"marker": marker.to_string(), "path": path}))
         .collect::<Vec<_>>();
     serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": report.schema_version,
         "tool": report.tool,
         "version": report.version,
         "left": report.left,
@@ -35,3 +36,7 @@ pub fn render_summary(report: &crate::model::DiffReport) -> String {
     }))
     .unwrap_or_else(|_| "{}".to_string())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/render_json.rs"]
+mod tests;

@@ -737,9 +737,8 @@ fn compares_git_indexes() {
 
 #[test]
 fn compares_apk_dex_decompiled_code() {
-    let options = DiffOptions {
-        decompile: Some(diff_core::engine::DecompileOptions::default()),
-        ..DiffOptions::default()
+    let options = options! {
+        decompile: Some(diff_core::engine::DecompileOptions::default())
     };
     let engine = DiffEngine::new(options);
     let report = engine
@@ -1002,9 +1001,8 @@ fn compares_json_against_yaml() {
 
 #[test]
 fn compares_csv_with_key_column() {
-    let options = DiffOptions {
-        key_column: Some("id".to_string()),
-        ..DiffOptions::default()
+    let options = options! {
+        key_column: Some("id".to_string())
     };
     let report = DiffEngine::new(options)
         .compare(&fixture("table/old.csv"), &fixture("table/new.csv"))
@@ -1037,9 +1035,8 @@ fn compares_csv_with_key_column() {
 
 #[test]
 fn compares_tsv_tables() {
-    let options = DiffOptions {
-        key_column: Some("id".to_string()),
-        ..DiffOptions::default()
+    let options = options! {
+        key_column: Some("id".to_string())
     };
     let report = DiffEngine::new(options)
         .compare(&fixture("table/old.tsv"), &fixture("table/new.tsv"))
@@ -1682,9 +1679,8 @@ fn compares_images_and_binaries() {
 
 #[test]
 fn excludes_paths_in_directory_comparison() {
-    let options = DiffOptions {
-        excludes: vec!["*.txt".to_string()],
-        ..DiffOptions::default()
+    let options = options! {
+        excludes: vec!["*.txt".to_string()]
     };
     let report = DiffEngine::new(options)
         .compare(&fixture("dir/left"), &fixture("dir/right"))

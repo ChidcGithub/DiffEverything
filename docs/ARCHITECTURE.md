@@ -87,7 +87,9 @@ The core principle is the same as diffoscope: **detect → normalize → compare
 `DiffReport` is the only input to renderers:
 
 ```rust
+#[non_exhaustive]
 pub struct DiffReport {
+    pub schema_version: &'static str, // "2.0"
     pub tool: &'static str,
     pub version: &'static str,
     pub left: ArtifactInfo,
@@ -97,16 +99,31 @@ pub struct DiffReport {
     pub root: DiffNode,
     pub warnings: Vec<String>,
     pub elapsed_ms: u128,
+    // difference_ratio, completely_different, completeness,
+    // expanded_bytes and optional decompiled are omitted here for brevity.
 }
 ```
+
+`schema_version` is the serialized report envelope version, independent of the
+package version. It is covered by a golden envelope test, a JSON Schema at
+`docs/diff-report-v2.schema.json`, and the policy in `docs/REPORT-SCHEMA.md`.
+`DiffReport`, `DiffNode`, `DiffBody`, `DiffStatus`, `FileKind`,
+`ComparisonCompleteness` and `DiffOptions` are `#[non_exhaustive]` in 2.0, so
+future minor releases can add fields or variants without breaking downstream
+crates. Construct a report with `DiffReport::new(...)` and options with
+`DiffOptions::default()` followed by field assignment.
 
 `DiffNode` is a recursive tree:
 
 ```rust
+#[non_exhaustive]
 pub struct DiffNode {
     pub label: String,      // relative path inside a directory/archive; empty for the root
     pub status: DiffStatus,
     pub body: DiffBody,
+    pub completeness: ComparisonCompleteness,
+    pub decompiled: Option<DecompilationDiff>,
+    pub renamed_from: Option<String>,
 }
 ```
 
@@ -260,9 +277,17 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 
 ## Version and Build Metadata
 
-- The package/display version is `1.3.2`, codename `Toyger`.
-- `diff-cli/build.rs` captures the git commit, Cargo target/profile and `rustc --version` at compile time. Missing git data falls back to `unknown`.
-- `-V` / `version` exposes the short semantic version; `--version` / `long_version` appends commit, build profile/target, rustc, license, repository and feature metadata. Build metadata is display-only and does not affect diff behavior.
+- The package/display version is `2.0.0-indev`, codename `Cyprus`.
+- `tools/bump-version.py <version> <codename>` updates `Cargo.toml`, `Cargo.lock`, `TOOL_CODENAME`/`TOOL_VERSION`, the CLI version constants, the version CLI test, README and this document. `python tools/bump-version.py --check` verifies they agree and runs in CI and the release preflight job.
+- `diff-cli/build.rs` captures the git commit, Cargo target/profile and `rustc --version` at compile time. Missing git data falls back to `unknown`. `SOURCE_DATE_EPOCH` pins the embedded build timestamp for reproducible builds.
+- `-V` / `version` exposes the short semantic version; `--version` / `long_version` appends commit, build profile/target, rustc, license and repository metadata. Build metadata is display-only and does not affect diff behavior.
+
+## Release Automation
+
+- `.github/workflows/release.yml` triggers on `v*` tags. A preflight job runs `tools/bump-version.py --check`, requires the tag to equal `v` + the Cargo package version, and classifies hyphenated versions (for example `2.0.0-indev`) as pre-releases.
+- Three native builders (Windows x86_64, Linux x86_64, macOS arm64) run formatting/Clippy/tests, build the release binary, package the binary with README/LICENSE/third-party notices, attest build provenance and upload artifacts.
+- A release job generates a CycloneDX 1.5 SBOM from `cargo metadata --locked` (`tools/generate-sbom.py`), writes `SHA256SUMS`, and creates the GitHub release with `docs/releases/v<TAG>.md` notes when present. Pre-releases pass `--prerelease --latest=false`; stable releases are marked Latest.
+- `docs/RELEASING.md` records the complete manual and automated checklist.
 
 ## Performance and Safety Boundaries
 

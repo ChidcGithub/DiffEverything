@@ -6,6 +6,31 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Release Verification (v2.0.0-indev - Cyprus)
+
+DiffEverything 2.0.0-indev is the first pre-release of the 2.0 line and is not marked Latest. It introduces the versioned report contract and tag-driven release automation:
+
+- JSON reports now include `schema_version: "2.0"` in the full report envelope and in the name-only/summary envelope. The schema version is independent of the tool `version`; `docs/REPORT-SCHEMA.md` and `docs/diff-report-v2.schema.json` document it, and unit tests check the rendered top-level keys, verdict injection and schema consistency.
+- `DiffReport`, `DiffNode`, `DiffBody`, `DiffStatus`, `FileKind`, `ComparisonCompleteness` and `DiffOptions` are `#[non_exhaustive]`. Reports are built through `DiffReport::new(...)` and options through `DiffOptions::default()` plus field assignment; internal tests use the same construction path so future additive fields do not break downstream crates.
+- `tools/bump-version.py` updates `Cargo.toml`, `Cargo.lock`, the Rust version/codename constants, the CLI version test, README and `docs/ARCHITECTURE.md`; `--check` verifies them and runs in CI and the release preflight job.
+- `.github/workflows/release.yml` triggers on `v*` tags: it validates the tag against `Cargo.toml`, classifies hyphenated versions as pre-releases (`--prerelease --latest=false`), builds Windows x86_64, Linux x86_64 and macOS arm64 archives after fmt/Clippy/tests, attests build provenance, generates a CycloneDX 1.5 SBOM with `tools/generate-sbom.py`, writes `SHA256SUMS`, and creates the GitHub release using `docs/releases/v<TAG>.md` when present.
+- `docs/RELEASING.md` records the release checklist. README now states the 2.0 behavior contracts for `--detail full` decompilation approval/headless DEX authorization/`--no-decompile` and for linked-input download/security-scan defaults.
+
+Verification performed locally (release build from the working tree on top of commit `abfcaafc1efc`):
+
+```text
+cargo fmt --all -- --check                            passed
+cargo clippy --workspace --all-targets -- -D warnings passed
+cargo test --workspace                               passed: 497 tests
+cargo test --release --workspace                     passed: 497 tests
+cargo build --release                                passed
+scripts/smoke-test.ps1 (release binary)              passed: 189 passed, 0 failed
+python tools/bump-version.py --check                 passed: 2.0.0-indev (Cyprus)
+python tools/generate-sbom.py                        passed: CycloneDX 1.5, 626 components
+```
+
+Local pre-release artifact: `target/release/diff-everything.exe`, 60,700,672 bytes (57.89 MiB), SHA-256 `21CB005D744DF4EAA94C9B8222C868A8E38E81DC198F36C7EF33942B7179AEBE`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from the working tree at commit `abfcaafc1efc`; build time `2026-12-18 09:23:48 UTC`. Final `v2.0.0-indev` assets (three platform archives, SBOM, `SHA256SUMS` and build-provenance attestations) are produced by the tag workflow described in `docs/RELEASING.md`.
+
 ## Release Verification (v1.3.2 - Toyger)
 
 DiffEverything 1.3.2 adds measured verdicts and compact CLI aliases:

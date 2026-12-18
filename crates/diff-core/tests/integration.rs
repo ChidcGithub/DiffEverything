@@ -5,6 +5,20 @@
 //! large win on Windows, where each test executable links the full dependency
 //! graph.
 
+#![allow(clippy::field_reassign_with_default)]
+
+/// Builds `DiffOptions` from a `Default` value. `DiffOptions` is
+/// `#[non_exhaustive]`, so downstream crates cannot use struct-update syntax.
+macro_rules! options {
+    ($($field:ident $(: $value:expr)?),* $(,)?) => {{
+        let mut options = diff_core::DiffOptions::default();
+        $(options.$field = options!(@value $field $(: $value)?);)*
+        options
+    }};
+    (@value $field:ident : $value:expr) => { $value };
+    (@value $field:ident) => { $field };
+}
+
 #[path = "cases/engine.rs"]
 mod engine;
 

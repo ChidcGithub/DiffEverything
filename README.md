@@ -1,10 +1,12 @@
 # DiffEverything
 
-**Current release: 1.3.2 (Toyger)**
+**Current release: 2.0.0-indev (Cyprus)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
 The design draws on diffoscope, Graphtage, difftastic, Open Diff, uni-diff, diff-pdf, nbdime, HDiffPatch and others. See [docs/REFERENCES.md](docs/REFERENCES.md).
+
+**2.0 pre-release:** `2.0.0-indev (Cyprus)` introduces the versioned report envelope (`schema_version: "2.0"`), `#[non_exhaustive]` public model types, version-bump tooling and a tag-driven multi-platform release workflow. See [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md) and [docs/RELEASING.md](docs/RELEASING.md). This pre-release is not marked Latest.
 
 ## Features
 
@@ -202,9 +204,10 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 1.3.2 (Toyger) built 2026-11-30 05:11:06 UTC
+diff-everything 2.0.0-indev (Cyprus) built 2026-12-18 09:23:48 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
+Built:      <build-time>
 Rust:       <rustc-version>
 License:    MIT
 Repository: https://github.com/ChidcGithub/DiffEverything
@@ -246,7 +249,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | **Output and filtering** | |
 | `-o, --output <FILE>` | Write the report to a file |
 | `--detail <N\|concise\|full>` | Concise removes equal context and keeps at most N changed units (default 10); numeric values set a custom limit; full keeps the complete report and enables decompilation. `--d`/`--detail` accepts `c`/`concise`, `f`/`full` or a number; unambiguous long options may be abbreviated (`--sum` = `--summary-only`) |
-| `--verdict` / `--verd` | Show the verdict and measured difference ratio even in concise mode; `--detail full` implies it. JSON exposes `verdict` and `difference_ratio` |
+| `--verdict` / `--verd` | Show the verdict and measured difference ratio even in concise mode; `--detail full` implies it. JSON exposes `verdict`, `difference_ratio` and the top-level `schema_version` (`"2.0"`, see [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md)) |
 | `--style <auto\|plain\|rich>` | ANSI/TUI layout; `auto` uses rich only on a terminal, `plain` keeps the compact piped layout, `rich` forces the decorated layout |
 | `--head <N>` / `--last <N>` | Keep only the first/last N detail units per file or entry |
 | `--filter <PATTERN>` | Match paths/labels or content; repeatable, glob supported; text keeps matching lines and `--context` context |
@@ -336,7 +339,7 @@ Twenty reference repositories were reviewed in total. Licenses and detailed mapp
 ## Testing
 
 ```powershell
-# 382 Rust tests (unit + integration + CLI)
+# Workspace unit, integration and CLI tests
 cargo test --workspace
 
 # Strict lint
@@ -361,7 +364,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 1.3.2 (Toyger)
+DiffEverything 2.0.0-indev (Cyprus)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
@@ -378,9 +381,16 @@ elapsed  7 ms
 
 - Packed/protected executables and APKs are detected before comparison from executable section names and APK shell-library entries (UPX, ASPack, Themida, VMProtect, Enigma, MPRESS, PECompact, NSPack, Armadillo, Obsidium, PELock, tElock, MoleBox, BoxedApp, 360 Jiagu, Tencent Legu, Bangcle, Alibaba, Baidu, Naqu and NetEase shells). Raw strings inside the binary are not treated as evidence, so the tool's own signature table cannot trigger a false positive. The CLI lists the detected packer and warns that analyzing or unpacking it may violate its license or applicable law, then asks whether to continue. `-y` accepts; non-interactive runs without `-y` stop with exit code `2`.
 - Reports measure a difference ratio when the format provides one. Text and binary files use `(changed bytes / left bytes + changed bytes / right bytes) / 2`; images, tables, workbooks, notebooks and audio use semantic ratios (pixels, rows, cells or windows). Directories and archives average each entry's content ratio over the container's total entries, so touching every entry slightly no longer counts as a total change; one-sided entries count as fully changed. Structured formats without a reliable total report an unavailable ratio instead of a fabricated zero.
-- The ratio drives `IDENTICAL`, `MINIMAL CHANGES`, `MINOR CHANGES`, `DIFFERENT`, `MOSTLY DIFFERENT` and `COMPLETELY DIFFERENT` verdicts. A complete-change verdict still appears automatically above 99%; `--detail full` and `--verdict`/`--verd` display the verdict and percentage in other cases. JSON exposes `completely_different`, `difference_ratio` and `verdict`.
+- The ratio drives `IDENTICAL`, `MINIMAL CHANGES`, `MINOR CHANGES`, `DIFFERENT`, `MOSTLY DIFFERENT` and `COMPLETELY DIFFERENT` verdicts. A complete-change verdict still appears automatically above 99%; `--detail full` and `--verdict`/`--verd` display the verdict and percentage in other cases. JSON exposes `schema_version`, `completely_different`, `difference_ratio` and `verdict`; the versioned envelope is documented in [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md) with a JSON Schema in [docs/diff-report-v2.schema.json](docs/diff-report-v2.schema.json).
 - `--security-scan` uses only Kaspersky's local `avp.com` interface. Common installation paths are auto-detected; `--kaspersky <FILE>` overrides detection. Scans use `/i0` (report only), so files are never disinfected or deleted. Detected threats abort with exit code `2`; a missing Kaspersky installation or stopped service produces a warning and the diff continues. `--scan-timeout` bounds each scan.
 - Linked inputs (HTTP(S) files and Git repository URLs) are scanned automatically with the same local Kaspersky interface. `--no-security-scan` disables this default; `--security-scan` still enables it manually for any comparison.
+
+## 2.0 Behavior Contracts: Decompilation and Linked Inputs
+
+- Local file/folder comparison is offline: it performs no network access and no security scan.
+- `--detail full` is the code-decompilation opt-in for APK/DEX and executable/shared-library inputs. With an interactive terminal it asks for approval (`Allow decompiled code comparison? [y/N]`); `-y`/`--yes` approves in advance. Non-interactive native disassembly without `-y` is skipped. When stdin is not a terminal, APK/DEX runs may authorize **only the embedded DEX-to-Java decompiler** automatically because `--detail full` already requested it; native disassembly still requires `-y` or interactive approval. `--no-decompile` keeps full detail and skips all decompilation. Explicit `--detail concise`/numeric detail clears any decompile options loaded from a session.
+- Linked inputs (HTTP(S) files, Git repository URLs) are downloaded into a temporary directory and scanned by default with the local Kaspersky installation when available; `--no-security-scan` turns that off. A missing Kaspersky installation only warns and the comparison continues. Downloads with a declared size above 100 MiB ask for confirmation; `-y` accepts and non-interactive runs without `-y` fail. URL credentials are redacted from reports and error messages.
+- These defaults are unchanged from 1.3.x but are documented as explicit 2.0 contracts so scripts can rely on them.
 
 ## Linked Files and Git History
 
@@ -391,6 +401,7 @@ elapsed  7 ms
 - Remote Git repositories are cloned as bare mirrors into the temporary directory. The clone first requests a blob-filtered mirror and retries a full mirror when the server does not support partial clones.
 - Two `.git` URLs (HTTP(S), `file://`, `git://`, `ssh://` or `git@host:path`) enable Git-history mode automatically. One repository URL mixed with a local path requires `--git-history`.
 - Linked inputs run the Kaspersky scan by default. Use `--no-security-scan` for an offline or non-Windows environment that has no Kaspersky installation.
+- URL credentials are redacted from report left/right labels and error messages.
 
 ## Performance, Size and Hardening
 

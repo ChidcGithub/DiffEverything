@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ChidcGithub/DiffEverything/blob/main/docs/diff-report-v2.schema.json",
+  "title": "DiffEverything report envelope v2.0",
+  "description": "Top-level contract for JSON reports emitted by DiffEverything 2.x. Format-specific bodies inside `root.body` are documented separately; consumers should ignore unknown fields so additive minor schema changes remain compatible.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "version",
+    "left",
+    "right",
+    "status",
+    "verdict",
+    "summary",
+    "root",
+    "warnings",
+    "elapsed_ms",
+    "completely_different",
+    "difference_ratio",
+    "completeness",
+    "expanded_bytes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "2.0"
+    },
+    "tool": {
+      "const": "DiffEverything"
+    },
+    "version": {
+      "type": "string",
+      "description": "Tool display version, for example `2.0.0-indev (Cyprus)`. Independent of schema_version."
+    },
+    "left": {
+      "$ref": "#/$defs/artifact"
+    },
+    "right": {
+      "$ref": "#/$defs/artifact"
+    },
+    "status": {
+      "enum": ["equal", "different", "unsupported", "error"]
+    },
+    "verdict": {
+      "enum": [
+        "identical",
+        "minimal_changes",
+        "minor_changes",
+        "different",
+        "mostly_different",
+        "completely_different",
+        "unsupported",
+        "error"
+      ]
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "root": {
+      "$ref": "#/$defs/node"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "elapsed_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "completely_different": {
+      "type": "boolean"
+    },
+    "difference_ratio": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "completeness": {
+      "enum": ["complete", "truncated"]
+    },
+    "expanded_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "decompiled": {
+      "type": "object"
+    },
+    "changed_paths": {
+      "type": "array",
+      "description": "Present in name-only/summary JSON reports.",
+      "items": {
+        "type": "object",
+        "required": ["marker", "path"],
+        "properties": {
+          "marker": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "artifact": {
+      "type": "object",
+      "required": ["path", "kind", "size"],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
+    },
+    "summary": {
+      "type": "object",
+      "description": "Aggregate counters. All counters are non-negative integers; new counters may be added in a minor schema revision.",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": ["label", "status", "body", "completeness"],
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "status": {
+          "enum": ["equal", "different", "unsupported", "error"]
+        },
+        "completeness": {
+          "enum": ["complete", "truncated"]
+        },
+        "decompiled": {
+          "type": "object"
+        },
+        "renamed_from": {
+          "type": "string"
+        },
+        "body": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

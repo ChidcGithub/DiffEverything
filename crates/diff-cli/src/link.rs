@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use diff_core::model::{
-    ArtifactInfo, DiffBody, DiffNode, DiffReport, DiffStatus, FileKind, Summary, TOOL_NAME,
-    TOOL_VERSION,
+    ArtifactInfo, DiffBody, DiffNode, DiffReport, DiffStatus, FileKind, Summary,
 };
 use diff_core::progress::ProgressHandle;
 use serde_json::{Map, Value, json};
@@ -689,15 +688,13 @@ pub fn history_report(
         DiffBody::Structured(diff),
     );
     progress.finish();
-    Ok(DiffReport {
-        tool: TOOL_NAME,
-        version: TOOL_VERSION,
-        left: ArtifactInfo {
+    let mut report = DiffReport::new(
+        ArtifactInfo {
             path: left_label.to_string(),
             kind: FileKind::GitHistory,
             size: 0,
         },
-        right: ArtifactInfo {
+        ArtifactInfo {
             path: right_label.to_string(),
             kind: FileKind::GitHistory,
             size: 0,
@@ -705,14 +702,10 @@ pub fn history_report(
         status,
         summary,
         root,
-        warnings,
-        elapsed_ms: started.elapsed().as_millis(),
-        completely_different: false,
-        difference_ratio: None,
-        completeness: diff_core::model::ComparisonCompleteness::Complete,
-        expanded_bytes: 0,
-        decompiled: None,
-    })
+    );
+    report.warnings = warnings;
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok(report)
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> Result<String> {

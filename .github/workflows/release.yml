@@ -1,0 +1,172 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      codename: ${{ steps.meta.outputs.codename }}
+      title: ${{ steps.meta.outputs.title }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Check version metadata
+        run: |
+          python3 tools/bump-version.py --check
+          python3 -m py_compile tools/*.py
+      - name: Validate tag and derive release metadata
+        id: meta
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          codename=$(sed -n 's/^pub const TOOL_CODENAME: &str = "\(.*\)";/\1/p' crates/diff-core/src/model.rs)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+          prerelease=false
+          case "${version}" in
+            *-*) prerelease=true ;;
+          esac
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "codename=${codename}" >> "$GITHUB_OUTPUT"
+          echo "title=${version} (${codename})" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: preflight
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check version metadata
+        run: python tools/bump-version.py --check
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Build release binary
+        run: cargo build --release --locked -p diff-cli
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "diff-everything-$env:VERSION-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force dist\pkg | Out-Null
+          Copy-Item target\release\diff-everything.exe dist\pkg\diff-everything.exe
+          Copy-Item README.md, LICENSE, THIRD_PARTY_LICENSES.md dist\pkg\
+          Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$name.zip"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="diff-everything-${VERSION}-${{ matrix.target }}"
+          mkdir -p dist/pkg
+          cp target/release/diff-everything dist/pkg/diff-everything
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md dist/pkg/
+          tar -czf "dist/${name}.tar.gz" -C dist/pkg \
+            diff-everything README.md LICENSE THIRD_PARTY_LICENSES.md
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/diff-everything-*
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/diff-everything-*
+          if-no-files-found: error
+
+  release:
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Generate SBOM
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: python3 tools/generate-sbom.py --output "artifacts/diff-everything-${VERSION}-sbom.cdx.json"
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum diff-everything-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          TITLE: ${{ needs.preflight.outputs.title }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          shopt -s nullglob
+          notes_file="docs/releases/${TAG}.md"
+          if [ "$PRERELEASE" = "true" ]; then
+            if [ -f "$notes_file" ]; then
+              gh release create "$TAG" artifacts/* \
+                --title "$TITLE" --notes-file "$notes_file" --prerelease --latest=false
+            else
+              gh release create "$TAG" artifacts/* \
+                --title "$TITLE" --generate-notes --prerelease --latest=false
+            fi
+          else
+            if [ -f "$notes_file" ]; then
+              gh release create "$TAG" artifacts/* \
+                --title "$TITLE" --notes-file "$notes_file" --latest
+            else
+              gh release create "$TAG" artifacts/* \
+                --title "$TITLE" --generate-notes --latest
+            fi
+          fi
