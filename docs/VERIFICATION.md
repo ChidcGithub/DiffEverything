@@ -29,7 +29,19 @@ python tools/bump-version.py --check                 passed: 2.0.0-indev (Cyprus
 python tools/generate-sbom.py                        passed: CycloneDX 1.5, 626 components
 ```
 
-Local pre-release artifact: `target/release/diff-everything.exe`, 60,700,672 bytes (57.89 MiB), SHA-256 `21CB005D744DF4EAA94C9B8222C868A8E38E81DC198F36C7EF33942B7179AEBE`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from the working tree at commit `abfcaafc1efc`; build time `2026-12-18 09:23:48 UTC`. Final `v2.0.0-indev` assets (three platform archives, SBOM, `SHA256SUMS` and build-provenance attestations) are produced by the tag workflow described in `docs/RELEASING.md`.
+Local pre-release artifact: `target/release/diff-everything.exe`, 60,700,672 bytes (57.89 MiB), SHA-256 `21CB005D744DF4EAA94C9B8222C868A8E38E81DC198F36C7EF33942B7179AEBE`. Built with the release profile (thin LTO, four codegen units, stripped symbols, Rust 1.100.1) from the working tree at commit `abfcaafc1efc`; build time `2026-12-18 09:23:48 UTC`.
+
+Release: tag `v2.0.0-indev` points to commit `14a2ba78c8c53f61cef79994fed8565c4012adfa` (tag object `ad0a54f206dd083cf4ee2e0151552dab78bbc9d6`). The tag workflow run `50270573033` succeeded (preflight, Windows, Linux, macOS and release jobs) and published the GitHub pre-release at <https://github.com/ChidcGithub/DiffEverything/releases/tag/v2.0.0-indev>; it is marked Pre-release and is not Latest (`1.3.2` remains Latest). The tag was moved once to include `14a2ba7` (`fix: make release workflow portable`: CRLF-safe version check and supported `macos-15` runner). The release body matches `docs/releases/v2.0.0-indev.md`.
+
+| Asset | Size (bytes) | SHA-256 |
+|---|---:|---|
+| `diff-everything-2.0.0-indev-x86_64-pc-windows-msvc.zip` | 19,215,235 | `4ffda53e753e0dd162d57fdbf86ea69032503935a80af50ebea56176e46e3cbd` |
+| `diff-everything-2.0.0-indev-x86_64-unknown-linux-gnu.tar.gz` | 16,866,649 | `28ff54297a39ee796f0f856b5bfd4d70bcbf2064fcd234e8951fd38bfa5f9ceb` |
+| `diff-everything-2.0.0-indev-aarch64-apple-darwin.tar.gz` | 15,594,265 | `8de345ed7f1339550f92f44ff5ec0df3f41dbfcec7f75b9b1be75e225fe9c077` |
+| `diff-everything-2.0.0-indev-sbom.cdx.json` | 371,589 | `f84a273afbb5362d51a230b5fd053986cce9022905431b007057ce83f3221600` |
+| `SHA256SUMS` | 477 | `63dc7f998fa41526fe15ed095302f8468446964dd51f9c82573c2268db661f8e` |
+
+The four archive/SBOM hashes match GitHub's asset digests and `SHA256SUMS`; the archives include the binary, README, LICENSE and `THIRD_PARTY_LICENSES.md`. Build-provenance attestations were created for the archives by the workflow.
 
 ## Release Verification (v1.3.2 - Toyger)
 
