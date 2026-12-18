@@ -61,7 +61,8 @@ def transform(version: str, codename: str) -> dict[Path, str]:
     def load(relative: str) -> tuple[Path, str]:
         path = ROOT / relative
         with path.open("r", encoding="utf-8", newline="") as handle:
-            return path, handle.read()
+            # Work in LF internally so `--check` passes on CRLF checkouts.
+            return path, handle.read().replace("\r\n", "\n")
 
     path, text = load("Cargo.toml")
     text = replace_exact(
@@ -191,12 +192,15 @@ def main() -> int:
     stale = []
     for path, expected in files.items():
         with path.open("r", encoding="utf-8", newline="") as handle:
-            current = handle.read()
+            raw = handle.read()
+        newline = "\r\n" if "\r\n" in raw else "\n"
+        current = raw.replace("\r\n", "\n")
         if current != expected:
             stale.append(path)
             if not args.check:
+                payload = expected if newline == "\n" else expected.replace("\n", newline)
                 with path.open("w", encoding="utf-8", newline="") as handle:
-                    handle.write(expected)
+                    handle.write(payload)
     relative = [str(path.relative_to(ROOT)).replace("\\", "/") for path in stale]
     if args.check:
         if stale:
