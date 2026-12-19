@@ -36,18 +36,16 @@ pub fn extract_pdf_text(bytes: &[u8]) -> std::result::Result<String, String> {
 
 fn page_aware_pdf_text(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
     let document = lopdf::Document::load_mem(bytes).map_err(|error| error.to_string())?;
-    let pages: Vec<u32> = document.get_pages().keys().copied().collect();
+    let pages: Vec<(u32, lopdf::ObjectId)> = document.get_pages().into_iter().collect();
     if pages.is_empty() {
         return Ok(None);
     }
 
     let mut out = format!("# PDF pages: {}\n", pages.len());
     let mut extracted_chars = 0usize;
-    for page in pages {
-        let mut page_text = String::new();
-        for text in document.extract_text_chunks(&[page]).into_iter().flatten() {
-            page_text.push_str(&text);
-        }
+    for (page, page_id) in pages {
+        let extraction = PdfPageWalker::extract(&document, page, page_id);
+        let page_text = extraction.text;
         let page_text = page_text.trim();
         if page_text.is_empty() {
             continue;
@@ -441,86 +439,989 @@ pub fn compare_pdf_documents(
     Ok(diff)
 }
 
-/// Extract the page text layer from an already decoded content stream. This
-/// mirrors `lopdf::Document::extract_text_chunks` (including `Tf`/`Tj`/`TJ`/
-/// `'`/`"`/`T*`/`ET` handling) but reuses the operations decoded for the
-/// positioned-block pass.
-fn pdf_page_text_from_content(
-    document: &lopdf::Document,
-    page_id: lopdf::ObjectId,
-    content: &lopdf::content::Content,
-) -> String {
-    let encodings: BTreeMap<Vec<u8>, lopdf::Encoding<'_>> = document
-        .get_page_fonts(page_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(name, font)| {
-            font.get_font_encoding(document)
-                .ok()
-                .map(|encoding| (name, encoding))
-        })
-        .collect();
-    let mut current_encoding = None;
-    let mut text = String::new();
-    for operation in &content.operations {
-        match operation.operator.as_ref() {
-            "Tf" => {
-                current_encoding = operation
-                    .operands
-                    .first()
-                    .and_then(|operand| operand.as_name().ok())
-                    .and_then(|font| encodings.get(font));
-            }
-            "Tj" | "TJ" => {
-                if let Some(encoding) = current_encoding {
-                    let _ = collect_pdf_text(&mut text, encoding, &operation.operands);
-                }
-            }
-            "'" => {
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                if let Some(encoding) = current_encoding {
-                    let _ = collect_pdf_text(&mut text, encoding, &operation.operands);
-                }
-            }
-            "\"" => {
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                if let Some(encoding) = current_encoding
-                    && let Some(operand) = operation.operands.get(2)
-                {
-                    let _ = collect_pdf_text(&mut text, encoding, std::slice::from_ref(operand));
-                }
-            }
-            "T*" | "ET" if !text.ends_with('\n') => text.push('\n'),
-            "T*" | "ET" => {}
-            _ => {}
-        }
-    }
-    text
+const PDF_MAX_FORM_DEPTH: usize = 8;
+const PDF_MAX_PAGE_OPERATIONS: usize = 2_000_000;
+
+#[derive(Clone, Copy, Debug)]
+struct PdfMatrix {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    e: f32,
+    f: f32,
 }
 
-fn collect_pdf_text(
+impl PdfMatrix {
+    const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
+
+    fn translation(x: f32, y: f32) -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            e: x,
+            f: y,
+        }
+    }
+
+    /// Concatenates two PDF matrices in row-vector order (`self` first, then
+    /// `other`).
+    fn concat(self, other: Self) -> Self {
+        Self {
+            a: self.a * other.a + self.b * other.c,
+            b: self.a * other.b + self.b * other.d,
+            c: self.c * other.a + self.d * other.c,
+            d: self.c * other.b + self.d * other.d,
+            e: self.e * other.a + self.f * other.c + other.e,
+            f: self.e * other.b + self.f * other.d + other.f,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PdfTextState {
+    ctm: PdfMatrix,
+    tm: PdfMatrix,
+    tlm: PdfMatrix,
+    leading: f32,
+    font_name: Option<Vec<u8>>,
+}
+
+impl Default for PdfTextState {
+    fn default() -> Self {
+        Self {
+            ctm: PdfMatrix::IDENTITY,
+            tm: PdfMatrix::IDENTITY,
+            tlm: PdfMatrix::IDENTITY,
+            leading: 0.0,
+            font_name: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PdfCodeSpace {
+    low: Vec<u8>,
+    high: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct PdfCodeRange {
+    len: u8,
+    low: u32,
+    high: u32,
+    target: PdfCodeRangeTarget,
+}
+
+#[derive(Debug)]
+enum PdfCodeRangeTarget {
+    Increment(Vec<u16>),
+    Values(Vec<Vec<u16>>),
+}
+
+#[derive(Debug)]
+struct PdfToUnicode {
+    codespaces: Vec<PdfCodeSpace>,
+    chars: BTreeMap<(u8, u32), String>,
+    ranges: Vec<PdfCodeRange>,
+    lengths: Vec<u8>,
+}
+
+impl PdfToUnicode {
+    fn parse(content: &[u8]) -> Option<Self> {
+        let tokens = pdf_cmap_tokens(content);
+        let mut map = Self {
+            codespaces: Vec::new(),
+            chars: BTreeMap::new(),
+            ranges: Vec::new(),
+            lengths: Vec::new(),
+        };
+        let mut index = 0usize;
+        while index < tokens.len() {
+            match &tokens[index] {
+                PdfCMapToken::Word(word) if word == "begincodespacerange" => {
+                    index += 1;
+                    while index < tokens.len() {
+                        if matches!(&tokens[index], PdfCMapToken::Word(word) if word == "endcodespacerange")
+                        {
+                            index += 1;
+                            break;
+                        }
+                        let (Some(PdfCMapToken::Hex(low)), Some(PdfCMapToken::Hex(high))) =
+                            (tokens.get(index), tokens.get(index + 1))
+                        else {
+                            index += 1;
+                            continue;
+                        };
+                        if low.len() == high.len() && !low.is_empty() && low.len() <= 4 {
+                            map.codespaces.push(PdfCodeSpace {
+                                low: low.clone(),
+                                high: high.clone(),
+                            });
+                        }
+                        index += 2;
+                    }
+                }
+                PdfCMapToken::Word(word) if word == "beginbfchar" => {
+                    index += 1;
+                    while index < tokens.len() {
+                        if matches!(&tokens[index], PdfCMapToken::Word(word) if word == "endbfchar")
+                        {
+                            index += 1;
+                            break;
+                        }
+                        let (Some(PdfCMapToken::Hex(source)), Some(PdfCMapToken::Hex(destination))) =
+                            (tokens.get(index), tokens.get(index + 1))
+                        else {
+                            index += 1;
+                            continue;
+                        };
+                        if !source.is_empty() && source.len() <= 4 && !destination.is_empty() {
+                            let len = source.len() as u8;
+                            map.chars.insert(
+                                (len, pdf_bytes_code(source)),
+                                pdf_utf16be_string(destination),
+                            );
+                            map.lengths.push(len);
+                        }
+                        index += 2;
+                    }
+                }
+                PdfCMapToken::Word(word) if word == "beginbfrange" => {
+                    index += 1;
+                    while index < tokens.len() {
+                        if matches!(&tokens[index], PdfCMapToken::Word(word) if word == "endbfrange")
+                        {
+                            index += 1;
+                            break;
+                        }
+                        let (Some(PdfCMapToken::Hex(low)), Some(PdfCMapToken::Hex(high))) =
+                            (tokens.get(index), tokens.get(index + 1))
+                        else {
+                            index += 1;
+                            continue;
+                        };
+                        if low.is_empty() || low.len() > 4 || low.len() != high.len() {
+                            index += 1;
+                            continue;
+                        }
+                        let low_code = pdf_bytes_code(low);
+                        let high_code = pdf_bytes_code(high);
+                        let len = low.len() as u8;
+                        index += 2;
+                        match tokens.get(index) {
+                            Some(PdfCMapToken::Hex(destination)) => {
+                                let units = pdf_utf16be_units(destination);
+                                if !units.is_empty() && high_code >= low_code {
+                                    map.ranges.push(PdfCodeRange {
+                                        len,
+                                        low: low_code,
+                                        high: high_code,
+                                        target: PdfCodeRangeTarget::Increment(units),
+                                    });
+                                    map.lengths.push(len);
+                                }
+                                index += 1;
+                            }
+                            Some(PdfCMapToken::ArrayStart) => {
+                                index += 1;
+                                let mut values = Vec::new();
+                                while index < tokens.len() {
+                                    match &tokens[index] {
+                                        PdfCMapToken::ArrayEnd => {
+                                            index += 1;
+                                            break;
+                                        }
+                                        PdfCMapToken::Hex(destination) => {
+                                            values.push(pdf_utf16be_units(destination));
+                                            index += 1;
+                                        }
+                                        _ => index += 1,
+                                    }
+                                }
+                                if !values.is_empty() && high_code >= low_code {
+                                    map.ranges.push(PdfCodeRange {
+                                        len,
+                                        low: low_code,
+                                        high: high_code,
+                                        target: PdfCodeRangeTarget::Values(values),
+                                    });
+                                    map.lengths.push(len);
+                                }
+                            }
+                            _ => index += 1,
+                        }
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        if map.chars.is_empty() && map.ranges.is_empty() {
+            return None;
+        }
+        if map.lengths.is_empty() {
+            map.lengths = map
+                .codespaces
+                .iter()
+                .filter_map(|space| u8::try_from(space.low.len()).ok())
+                .collect();
+        }
+        map.lengths.sort_unstable();
+        map.lengths.dedup();
+        (!map.lengths.is_empty()).then_some(map)
+    }
+
+    fn decode_into(&self, bytes: &[u8], fallback: Option<&PdfFontDecoder<'_>>, out: &mut String) {
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let remaining = &bytes[index..];
+            let mut matched: Option<(u8, u32)> = None;
+            for &len in &self.lengths {
+                let len = len as usize;
+                if len == 0 || remaining.len() < len {
+                    continue;
+                }
+                let code_bytes = &remaining[..len];
+                if self.codespaces.is_empty() {
+                    let code = pdf_bytes_code(code_bytes);
+                    if self.lookup(len as u8, code).is_some() {
+                        matched = Some((len as u8, code));
+                        break;
+                    }
+                } else if self.codespace_matches(code_bytes) {
+                    matched = Some((len as u8, pdf_bytes_code(code_bytes)));
+                    break;
+                }
+            }
+            if let Some((len, code)) = matched {
+                if let Some(text) = self.lookup(len, code) {
+                    out.push_str(&text);
+                } else if len == 1
+                    && let Some(fallback) = fallback
+                {
+                    fallback.decode_into(&remaining[..1], out);
+                } else {
+                    out.push('\u{FFFD}');
+                }
+                index += len as usize;
+            } else {
+                if let Some(fallback) = fallback {
+                    fallback.decode_into(&remaining[..1], out);
+                } else {
+                    out.push('\u{FFFD}');
+                }
+                index += 1;
+            }
+        }
+    }
+
+    fn codespace_matches(&self, bytes: &[u8]) -> bool {
+        self.codespaces.iter().any(|space| {
+            space.low.len() == bytes.len()
+                && space
+                    .low
+                    .iter()
+                    .zip(bytes)
+                    .zip(&space.high)
+                    .all(|((low, byte), high)| low <= byte && byte <= high)
+        })
+    }
+
+    fn lookup(&self, len: u8, code: u32) -> Option<String> {
+        if let Some(value) = self.chars.get(&(len, code)) {
+            return Some(value.clone());
+        }
+        for range in &self.ranges {
+            if range.len == len && code >= range.low && code <= range.high {
+                let offset = code - range.low;
+                return Some(match &range.target {
+                    PdfCodeRangeTarget::Increment(units) => {
+                        let mut units = units.clone();
+                        if let Some(last) = units.last_mut() {
+                            *last = last.wrapping_add(offset as u16);
+                        }
+                        pdf_units_to_string(&units)
+                    }
+                    PdfCodeRangeTarget::Values(values) => values
+                        .get(offset as usize)
+                        .map(|units| pdf_units_to_string(units))
+                        .unwrap_or_else(|| "\u{FFFD}".to_string()),
+                });
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+enum PdfCMapToken {
+    Hex(Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+    Word(String),
+}
+
+fn pdf_cmap_tokens(data: &[u8]) -> Vec<PdfCMapToken> {
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < data.len() {
+        let byte = data[index];
+        if byte.is_ascii_whitespace() || byte == 0 {
+            index += 1;
+            continue;
+        }
+        if byte == b'%' {
+            while index < data.len() && !matches!(data[index], b'\n' | b'\r') {
+                index += 1;
+            }
+            continue;
+        }
+        match byte {
+            b'<' => {
+                if data.get(index + 1) == Some(&b'<') {
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+                let mut bytes = Vec::new();
+                let mut high_nibble: Option<u8> = None;
+                while index < data.len() && data[index] != b'>' {
+                    let current = data[index];
+                    index += 1;
+                    if current.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if let Some(value) = pdf_hex_nibble(current) {
+                        if let Some(high) = high_nibble.take() {
+                            bytes.push((high << 4) | value);
+                        } else {
+                            high_nibble = Some(value);
+                        }
+                    }
+                }
+                if index < data.len() && data[index] == b'>' {
+                    index += 1;
+                }
+                if let Some(high) = high_nibble {
+                    bytes.push(high << 4);
+                }
+                tokens.push(PdfCMapToken::Hex(bytes));
+            }
+            b'>' => {
+                index += if data.get(index + 1) == Some(&b'>') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'[' => {
+                tokens.push(PdfCMapToken::ArrayStart);
+                index += 1;
+            }
+            b']' => {
+                tokens.push(PdfCMapToken::ArrayEnd);
+                index += 1;
+            }
+            b'(' => {
+                index += 1;
+                let mut depth = 0usize;
+                while index < data.len() {
+                    match data[index] {
+                        b'\\' => index += 2,
+                        b'(' => {
+                            depth += 1;
+                            index += 1;
+                        }
+                        b')' => {
+                            if depth == 0 {
+                                index += 1;
+                                break;
+                            }
+                            depth -= 1;
+                            index += 1;
+                        }
+                        _ => index += 1,
+                    }
+                }
+            }
+            _ => {
+                let start = index;
+                while index < data.len() {
+                    let current = data[index];
+                    if current.is_ascii_whitespace()
+                        || matches!(
+                            current,
+                            b'<' | b'>' | b'[' | b']' | b'(' | b')' | b'%' | b'/' | b'{' | b'}'
+                        )
+                    {
+                        break;
+                    }
+                    index += 1;
+                }
+                if index == start {
+                    index += 1;
+                } else {
+                    tokens.push(PdfCMapToken::Word(
+                        String::from_utf8_lossy(&data[start..index]).into_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn pdf_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn pdf_bytes_code(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .fold(0u32, |code, byte| (code << 8) | u32::from(*byte))
+}
+
+fn pdf_utf16be_units(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
+        .collect()
+}
+
+fn pdf_units_to_string(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
+}
+
+fn pdf_utf16be_string(bytes: &[u8]) -> String {
+    pdf_units_to_string(&pdf_utf16be_units(bytes))
+}
+
+enum PdfFontDecoder<'a> {
+    ToUnicode {
+        cmap: PdfToUnicode,
+        fallback: Option<Box<PdfFontDecoder<'a>>>,
+    },
+    Lopdf(lopdf::Encoding<'a>),
+    Windows1252,
+    MacRoman,
+    Utf16Be,
+}
+
+impl PdfFontDecoder<'_> {
+    fn decode_into(&self, bytes: &[u8], out: &mut String) {
+        if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            out.push_str(encoding_rs::UTF_16BE.decode(rest).0.as_ref());
+            return;
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            out.push_str(encoding_rs::UTF_16LE.decode(rest).0.as_ref());
+            return;
+        }
+        match self {
+            Self::ToUnicode { cmap, fallback } => cmap.decode_into(bytes, fallback.as_deref(), out),
+            Self::Lopdf(encoding) => {
+                if encoding.write_to_string(bytes, out).is_err() {
+                    out.push_str(encoding_rs::WINDOWS_1252.decode(bytes).0.as_ref());
+                }
+            }
+            Self::Windows1252 => out.push_str(encoding_rs::WINDOWS_1252.decode(bytes).0.as_ref()),
+            Self::MacRoman => out.push_str(encoding_rs::MACINTOSH.decode(bytes).0.as_ref()),
+            Self::Utf16Be => out.push_str(&pdf_utf16be_string(bytes)),
+        }
+    }
+}
+
+fn pdf_font_decoder<'a>(
+    document: &'a lopdf::Document,
+    font: &'a lopdf::Dictionary,
+) -> PdfFontDecoder<'a> {
+    let is_type0 = font
+        .get(b"Subtype")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .is_some_and(|name| name == b"Type0");
+    let fallback = if is_type0 {
+        Some(PdfFontDecoder::Utf16Be)
+    } else {
+        pdf_base_font_decoder(document, font)
+    };
+    if let Ok(to_unicode) = font.get_deref(b"ToUnicode", document)
+        && let Ok(stream) = to_unicode.as_stream()
+        && let Ok(content) =
+            stream.get_plain_content_with_limit(lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+        && let Some(cmap) = PdfToUnicode::parse(&content)
+    {
+        return PdfFontDecoder::ToUnicode {
+            cmap,
+            fallback: fallback.map(Box::new),
+        };
+    }
+    fallback.unwrap_or(PdfFontDecoder::Windows1252)
+}
+
+fn pdf_base_font_decoder<'a>(
+    document: &'a lopdf::Document,
+    font: &'a lopdf::Dictionary,
+) -> Option<PdfFontDecoder<'a>> {
+    if let Ok(encoding) = font.get_font_encoding(document) {
+        return Some(PdfFontDecoder::Lopdf(encoding));
+    }
+    if let Ok(encoding) = font.get_deref(b"Encoding", document)
+        && let Ok(name) = encoding.as_name()
+    {
+        return Some(match name {
+            b"MacRomanEncoding" => PdfFontDecoder::MacRoman,
+            b"Identity-H" | b"Identity-V" => PdfFontDecoder::Utf16Be,
+            _ => PdfFontDecoder::Windows1252,
+        });
+    }
+    Some(PdfFontDecoder::Windows1252)
+}
+
+fn decode_pdf_text_operands(
     text: &mut String,
-    encoding: &lopdf::Encoding<'_>,
+    decoder: &PdfFontDecoder<'_>,
     operands: &[lopdf::Object],
-) -> std::result::Result<(), ()> {
+) {
     for operand in operands {
         match operand {
-            lopdf::Object::String(bytes, _) => {
-                encoding.write_to_string(bytes, text).map_err(|_| ())?;
-            }
+            lopdf::Object::String(bytes, _) => decoder.decode_into(bytes, text),
             lopdf::Object::Array(values) => {
-                collect_pdf_text(text, encoding, values)?;
+                decode_pdf_text_operands(text, decoder, values);
                 text.push(' ');
             }
             lopdf::Object::Integer(value) if *value < -100 => text.push(' '),
+            lopdf::Object::Real(value) if *value < -100.0 => text.push(' '),
             _ => {}
         }
     }
-    Ok(())
+}
+
+fn pdf_resolve_dict<'a>(
+    document: &'a lopdf::Document,
+    object: &'a lopdf::Object,
+) -> Option<&'a lopdf::Dictionary> {
+    document
+        .dereference(object)
+        .ok()
+        .and_then(|(_, object)| object.as_dict().ok())
+}
+
+fn pdf_resolve_array<'a>(
+    document: &'a lopdf::Document,
+    object: &'a lopdf::Object,
+) -> Option<&'a Vec<lopdf::Object>> {
+    document
+        .dereference(object)
+        .ok()
+        .and_then(|(_, object)| object.as_array().ok())
+}
+
+fn page_resource_dicts(
+    document: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+) -> Vec<&lopdf::Dictionary> {
+    let Ok((inline, ids)) = document.get_page_resources(page_id) else {
+        return Vec::new();
+    };
+    let mut resources = Vec::new();
+    if let Some(dictionary) = inline {
+        resources.push(dictionary);
+    }
+    for id in ids {
+        if let Ok(dictionary) = document.get_dictionary(id) {
+            resources.push(dictionary);
+        }
+    }
+    resources
+}
+
+fn fonts_from_resources<'a>(
+    document: &'a lopdf::Document,
+    resources: &[&'a lopdf::Dictionary],
+) -> BTreeMap<Vec<u8>, PdfFontDecoder<'a>> {
+    let mut decoders = BTreeMap::new();
+    for resource in resources {
+        let Ok(font_entry) = resource.get(b"Font") else {
+            continue;
+        };
+        let Some(fonts) = pdf_resolve_dict(document, font_entry) else {
+            continue;
+        };
+        for (name, value) in fonts.iter() {
+            if decoders.contains_key(name) {
+                continue;
+            }
+            let Some(font) = pdf_resolve_dict(document, value) else {
+                continue;
+            };
+            decoders.insert(name.clone(), pdf_font_decoder(document, font));
+        }
+    }
+    decoders
+}
+
+fn xobjects_from_resources<'a>(
+    document: &'a lopdf::Document,
+    resources: &[&'a lopdf::Dictionary],
+) -> BTreeMap<Vec<u8>, lopdf::ObjectId> {
+    let mut xobjects = BTreeMap::new();
+    for resource in resources {
+        let Ok(xobject_entry) = resource.get(b"XObject") else {
+            continue;
+        };
+        let Some(dictionary) = pdf_resolve_dict(document, xobject_entry) else {
+            continue;
+        };
+        for (name, value) in dictionary.iter() {
+            if xobjects.contains_key(name) {
+                continue;
+            }
+            if let Ok((Some(id), _)) = document.dereference(value) {
+                xobjects.insert(name.clone(), id);
+            }
+        }
+    }
+    xobjects
+}
+
+fn pdf_matrix_from_values(values: &[f32]) -> Option<PdfMatrix> {
+    if values.len() < 6 {
+        return None;
+    }
+    Some(PdfMatrix {
+        a: values[0],
+        b: values[1],
+        c: values[2],
+        d: values[3],
+        e: values[4],
+        f: values[5],
+    })
+}
+
+fn pdf_block_position(state: &PdfTextState) -> String {
+    let render = state.tm.concat(state.ctm);
+    let mut position = format!("x={:.1},y={:.1}", render.e, render.f);
+    let mut rotation = render.b.atan2(render.a).to_degrees();
+    if rotation < 0.0 {
+        rotation += 360.0;
+    }
+    if rotation >= 359.95 {
+        rotation = 0.0;
+    }
+    if rotation.abs() >= 0.05 {
+        position.push_str(&format!(",rotate={rotation:.1}"));
+    }
+    let scale_x = (render.a * render.a + render.b * render.b).sqrt();
+    let scale_y = (render.c * render.c + render.d * render.d).sqrt();
+    if (scale_x - 1.0).abs() > 0.005 || (scale_y - 1.0).abs() > 0.005 {
+        position.push_str(&format!(",scale={scale_x:.2}x{scale_y:.2}"));
+    }
+    position
+}
+
+struct PdfPageExtraction {
+    text: String,
+    blocks: Vec<ParsedBlock>,
+}
+
+struct PdfPageWalker<'a> {
+    document: &'a lopdf::Document,
+    page_number: u32,
+    blocks: Vec<ParsedBlock>,
+    block_index: usize,
+    text: String,
+    form_stack: Vec<lopdf::ObjectId>,
+    operations_left: usize,
+}
+
+impl<'a> PdfPageWalker<'a> {
+    fn extract(
+        document: &'a lopdf::Document,
+        page_number: u32,
+        page_id: lopdf::ObjectId,
+    ) -> PdfPageExtraction {
+        let resources = page_resource_dicts(document, page_id);
+        let fonts = fonts_from_resources(document, &resources);
+        let mut walker = Self {
+            document,
+            page_number,
+            blocks: Vec::new(),
+            block_index: 0,
+            text: String::new(),
+            form_stack: Vec::new(),
+            operations_left: PDF_MAX_PAGE_OPERATIONS,
+        };
+        if let Ok(content_data) =
+            document.get_page_content_with_limit(page_id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+        {
+            walker.process_content(
+                &content_data,
+                &resources,
+                &fonts,
+                PdfTextState::default(),
+                0,
+            );
+        }
+        PdfPageExtraction {
+            text: walker.text,
+            blocks: walker.blocks,
+        }
+    }
+
+    fn process_content(
+        &mut self,
+        content_data: &[u8],
+        resources: &[&'a lopdf::Dictionary],
+        fonts: &BTreeMap<Vec<u8>, PdfFontDecoder<'a>>,
+        mut state: PdfTextState,
+        depth: usize,
+    ) {
+        let Ok(content) = lopdf::content::Content::decode(content_data) else {
+            return;
+        };
+        let xobjects = xobjects_from_resources(self.document, resources);
+        let default_decoder = PdfFontDecoder::Windows1252;
+        let mut graphics_stack: Vec<PdfTextState> = Vec::new();
+        for operation in &content.operations {
+            if self.operations_left == 0 {
+                break;
+            }
+            self.operations_left -= 1;
+            match operation.operator.as_str() {
+                "q" => graphics_stack.push(state.clone()),
+                "Q" => {
+                    if let Some(saved) = graphics_stack.pop() {
+                        state = saved;
+                    }
+                }
+                "cm" => {
+                    if let Some(values) = operation_numbers(&operation.operands, 6)
+                        && let Some(matrix) = pdf_matrix_from_values(&values)
+                    {
+                        state.ctm = matrix.concat(state.ctm);
+                    }
+                }
+                "BT" => {
+                    state.tm = PdfMatrix::IDENTITY;
+                    state.tlm = PdfMatrix::IDENTITY;
+                }
+                "Tf" => {
+                    if let Some(name) = operation
+                        .operands
+                        .first()
+                        .and_then(|operand| operand.as_name().ok())
+                    {
+                        state.font_name = Some(name.to_vec());
+                    }
+                }
+                "TL" => {
+                    if let Some(value) = operation
+                        .operands
+                        .first()
+                        .and_then(|operand| operand.as_float().ok())
+                    {
+                        state.leading = value;
+                    }
+                }
+                "Tm" => {
+                    if let Some(values) = operation_numbers(&operation.operands, 6)
+                        && let Some(matrix) = pdf_matrix_from_values(&values)
+                    {
+                        state.tm = matrix;
+                        state.tlm = matrix;
+                    }
+                }
+                "Td" | "TD" => {
+                    if let Some(values) = operation_numbers(&operation.operands, 2) {
+                        if operation.operator == "TD" {
+                            state.leading = -values[1];
+                        }
+                        let translate = PdfMatrix::translation(values[0], values[1]);
+                        state.tlm = translate.concat(state.tlm);
+                        state.tm = state.tlm;
+                    }
+                }
+                "T*" => {
+                    let translate = PdfMatrix::translation(0.0, -state.leading);
+                    state.tlm = translate.concat(state.tlm);
+                    state.tm = state.tlm;
+                    if !self.text.ends_with('\n') {
+                        self.text.push('\n');
+                    }
+                }
+                "Tj" | "TJ" => {
+                    let decoder = state
+                        .font_name
+                        .as_ref()
+                        .and_then(|name| fonts.get(name))
+                        .unwrap_or(&default_decoder);
+                    let mut shown = String::new();
+                    decode_pdf_text_operands(&mut shown, decoder, &operation.operands);
+                    if !shown.is_empty() {
+                        let position = pdf_block_position(&state);
+                        self.text.push_str(&shown);
+                        self.push_block(shown, position);
+                    }
+                }
+                "'" => {
+                    let translate = PdfMatrix::translation(0.0, -state.leading);
+                    state.tlm = translate.concat(state.tlm);
+                    state.tm = state.tlm;
+                    if !self.text.ends_with('\n') {
+                        self.text.push('\n');
+                    }
+                    let decoder = state
+                        .font_name
+                        .as_ref()
+                        .and_then(|name| fonts.get(name))
+                        .unwrap_or(&default_decoder);
+                    let mut shown = String::new();
+                    decode_pdf_text_operands(&mut shown, decoder, &operation.operands);
+                    if !shown.is_empty() {
+                        let position = pdf_block_position(&state);
+                        self.text.push_str(&shown);
+                        self.push_block(shown, position);
+                    }
+                }
+                "\"" => {
+                    let translate = PdfMatrix::translation(0.0, -state.leading);
+                    state.tlm = translate.concat(state.tlm);
+                    state.tm = state.tlm;
+                    if !self.text.ends_with('\n') {
+                        self.text.push('\n');
+                    }
+                    if let Some(operand) = operation.operands.get(2) {
+                        let decoder = state
+                            .font_name
+                            .as_ref()
+                            .and_then(|name| fonts.get(name))
+                            .unwrap_or(&default_decoder);
+                        let mut shown = String::new();
+                        decode_pdf_text_operands(
+                            &mut shown,
+                            decoder,
+                            std::slice::from_ref(operand),
+                        );
+                        if !shown.is_empty() {
+                            let position = pdf_block_position(&state);
+                            self.text.push_str(&shown);
+                            self.push_block(shown, position);
+                        }
+                    }
+                }
+                "ET" => {
+                    if !self.text.ends_with('\n') {
+                        self.text.push('\n');
+                    }
+                }
+                "Do" => {
+                    if depth < PDF_MAX_FORM_DEPTH
+                        && let Some(name) = operation
+                            .operands
+                            .first()
+                            .and_then(|operand| operand.as_name().ok())
+                        && let Some(id) = xobjects.get(name).copied()
+                    {
+                        self.process_form(id, resources, &state, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn process_form(
+        &mut self,
+        id: lopdf::ObjectId,
+        inherited_resources: &[&'a lopdf::Dictionary],
+        state: &PdfTextState,
+        depth: usize,
+    ) {
+        if depth > PDF_MAX_FORM_DEPTH || self.form_stack.contains(&id) {
+            return;
+        }
+        let document = self.document;
+        let Ok(stream_object) = document.get_object(id) else {
+            return;
+        };
+        let Ok(stream) = stream_object.as_stream() else {
+            return;
+        };
+        let is_form = stream
+            .dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|object| object.as_name().ok())
+            .is_some_and(|name| name == b"Form");
+        if !is_form {
+            return;
+        }
+        let Ok(content_data) =
+            stream.get_plain_content_with_limit(lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+        else {
+            return;
+        };
+        let resources: Vec<&'a lopdf::Dictionary> = stream
+            .dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|object| pdf_resolve_dict(document, object))
+            .map(|dictionary| vec![dictionary])
+            .unwrap_or_else(|| inherited_resources.to_vec());
+        let fonts = fonts_from_resources(document, &resources);
+        let matrix = stream
+            .dict
+            .get(b"Matrix")
+            .ok()
+            .and_then(|object| pdf_resolve_array(document, object))
+            .and_then(|array| {
+                array
+                    .iter()
+                    .map(|value| value.as_float().ok())
+                    .collect::<Option<Vec<f32>>>()
+            })
+            .and_then(|values| pdf_matrix_from_values(&values))
+            .unwrap_or(PdfMatrix::IDENTITY);
+        let mut form_state = state.clone();
+        form_state.ctm = matrix.concat(form_state.ctm);
+        form_state.tm = PdfMatrix::IDENTITY;
+        form_state.tlm = PdfMatrix::IDENTITY;
+        self.form_stack.push(id);
+        self.process_content(&content_data, &resources, &fonts, form_state, depth);
+        self.form_stack.pop();
+    }
+
+    fn push_block(&mut self, text: String, position: String) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.block_index += 1;
+        self.blocks.push(ParsedBlock {
+            path: format!("page[{}]/block[{}]", self.page_number, self.block_index),
+            kind: "text".to_string(),
+            text: text.to_string(),
+            style: None,
+            position: Some(position),
+        });
+    }
 }
 
 fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
@@ -533,91 +1434,38 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     for (page_number, page_id) in document.get_pages() {
         page_numbers.push(page_number);
 
-        // Decode the page content stream once: both the text layer and the
-        // positioned text blocks are derived from the same operations.
-        // lopdf's public text extractor decodes the stream again internally,
-        // which made this the most expensive duplicate in the PDF path.
-        let content_data = document.get_page_content(page_id);
-        let content = lopdf::content::Content::decode(&content_data).ok();
-        let text = content
-            .as_ref()
-            .map(|content| pdf_page_text_from_content(&document, page_id, content))
-            .unwrap_or_default();
-        pages.push(normalize_text(text));
+        // One decoded content-stream pass derives both the page text layer and
+        // the positioned text blocks, including font decoding and Form XObjects.
+        let extraction = PdfPageWalker::extract(&document, page_number, page_id);
+        pages.push(normalize_text(extraction.text));
+        blocks.extend(extraction.blocks);
 
-        if let Some(content) = content {
-            let mut x = 0.0f32;
-            let mut y = 0.0f32;
-            let mut block_index = 0usize;
-            for operation in &content.operations {
-                match operation.operator.as_str() {
-                    "Tm" => {
-                        if let Some(values) = operation_numbers(&operation.operands, 6) {
-                            x = values[4];
-                            y = values[5];
-                        }
-                    }
-                    "Td" => {
-                        if let Some(values) = operation_numbers(&operation.operands, 2) {
-                            x += values[0];
-                            y += values[1];
-                        }
-                    }
-                    "Tj" | "'" => {
-                        if let Some(text) = operation_text(&operation.operands) {
-                            push_positioned_block(
-                                &mut blocks,
-                                page_number,
-                                &mut block_index,
-                                text,
-                                x,
-                                y,
-                            );
-                        }
-                    }
-                    "TJ" => {
-                        if let Some(text) = operation_array_text(&operation.operands) {
-                            push_positioned_block(
-                                &mut blocks,
-                                page_number,
-                                &mut block_index,
-                                text,
-                                x,
-                                y,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Ok(page) = document
-            .get_object(page_id)
-            .and_then(|object| object.as_dict())
-        else {
-            continue;
-        };
-        let Some(media_box) = page.get(b"MediaBox").ok().and_then(|object| {
-            if let Ok(id) = object.as_reference() {
-                document
-                    .get_object(id)
-                    .ok()
-                    .and_then(|object| object.as_array().ok())
-            } else {
-                object.as_array().ok()
-            }
-        }) else {
-            continue;
-        };
-        let numbers: Vec<String> = media_box
-            .iter()
-            .filter_map(|value| value.as_float().ok().map(|value| format!("{value:.1}")))
-            .collect();
-        if numbers.len() == 4 {
+        let media_box = pdf_page_box(&document, page_id, b"MediaBox")
+            .or_else(|| pdf_page_box(&document, page_id, b"CropBox"));
+        if let Some(media_box) = media_box {
+            let width = (media_box[2] - media_box[0]).abs();
+            let height = (media_box[3] - media_box[1]).abs();
             metadata.insert(
                 format!("page[{page_number}]/size"),
-                format!("{}x{}", numbers[2], numbers[3]),
+                format!("{width:.1}x{height:.1}"),
+            );
+            if let Some(crop_box) = pdf_page_box(&document, page_id, b"CropBox")
+                && !pdf_boxes_match(&media_box, &crop_box)
+            {
+                metadata.insert(
+                    format!("page[{page_number}]/crop-box"),
+                    format!(
+                        "{:.1},{:.1},{:.1},{:.1}",
+                        crop_box[0], crop_box[1], crop_box[2], crop_box[3]
+                    ),
+                );
+            }
+        }
+        let rotation = pdf_page_rotation(&document, page_id);
+        if rotation != 0 {
+            metadata.insert(
+                format!("page[{page_number}]/rotation"),
+                rotation.to_string(),
             );
         }
     }
@@ -635,60 +1483,100 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     })
 }
 
+fn pdf_inherited_page_value<'a>(
+    document: &'a lopdf::Document,
+    page_id: lopdf::ObjectId,
+    key: &[u8],
+) -> Option<&'a lopdf::Object> {
+    let mut current = Some(page_id);
+    let mut seen = BTreeSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let Ok(page) = document.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(value) = page.get(key) {
+            return Some(value);
+        }
+        current = page
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+fn pdf_page_box(
+    document: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+    key: &[u8],
+) -> Option<[f32; 4]> {
+    let value = pdf_inherited_page_value(document, page_id, key)?;
+    let (_, object) = document.dereference(value).ok()?;
+    let array = object.as_array().ok()?;
+    if array.len() < 4 {
+        return None;
+    }
+    let mut numbers = [0.0f32; 4];
+    for (slot, item) in numbers.iter_mut().zip(array.iter()) {
+        let (_, resolved) = document.dereference(item).ok()?;
+        *slot = resolved.as_float().ok()?;
+    }
+    Some(numbers)
+}
+
+fn pdf_boxes_match(left: &[f32; 4], right: &[f32; 4]) -> bool {
+    left.iter()
+        .zip(right.iter())
+        .all(|(left, right)| (left - right).abs() < 0.05)
+}
+
+fn pdf_page_rotation(document: &lopdf::Document, page_id: lopdf::ObjectId) -> i64 {
+    let Some(value) = pdf_inherited_page_value(document, page_id, b"Rotate") else {
+        return 0;
+    };
+    let Some((_, object)) = document.dereference(value).ok() else {
+        return 0;
+    };
+    let rotation = object
+        .as_i64()
+        .ok()
+        .or_else(|| object.as_float().ok().map(|value| value.round() as i64))
+        .unwrap_or(0);
+    rotation.rem_euclid(360)
+}
+
 fn pdf_info_metadata(document: &lopdf::Document) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
-    if let Ok(info) = document.trailer.get(b"Info") {
-        let dictionary = info
-            .as_reference()
-            .ok()
-            .and_then(|id| document.get_object(id).ok())
-            .and_then(|object| object.as_dict().ok())
-            .or_else(|| info.as_dict().ok());
-        if let Some(dictionary) = dictionary {
-            let keys: [&[u8]; 7] = [
-                b"Title",
-                b"Author",
-                b"Subject",
-                b"Creator",
-                b"Producer",
-                b"CreationDate",
-                b"ModDate",
-            ];
-            for key in keys {
-                if let Ok(value) = dictionary.get(key)
-                    && let Ok(text) = value.as_str()
-                {
-                    values.insert(
-                        format!("info/{}", String::from_utf8_lossy(key)),
-                        decode_pdf_string(text),
-                    );
-                }
+    if let Ok(info) = document.trailer.get(b"Info")
+        && let Ok((_, info_object)) = document.dereference(info)
+        && let Ok(dictionary) = info_object.as_dict()
+    {
+        let keys: [&[u8]; 8] = [
+            b"Title",
+            b"Author",
+            b"Subject",
+            b"Keywords",
+            b"Creator",
+            b"Producer",
+            b"CreationDate",
+            b"ModDate",
+        ];
+        for key in keys {
+            if let Ok(value) = dictionary.get(key)
+                && let Ok((_, object)) = document.dereference(value)
+                && let Ok(text) = object.as_str()
+            {
+                values.insert(
+                    format!("info/{}", String::from_utf8_lossy(key)),
+                    decode_pdf_string(text),
+                );
             }
         }
     }
     values
-}
-
-fn push_positioned_block(
-    blocks: &mut Vec<ParsedBlock>,
-    page_number: u32,
-    block_index: &mut usize,
-    text: String,
-    x: f32,
-    y: f32,
-) {
-    let text = text.trim();
-    if text.is_empty() {
-        return;
-    }
-    *block_index += 1;
-    blocks.push(ParsedBlock {
-        path: format!("page[{page_number}]/block[{block_index}]"),
-        kind: "text".to_string(),
-        text: text.to_string(),
-        style: None,
-        position: Some(format!("x={x:.1},y={y:.1}")),
-    });
 }
 
 fn operation_numbers(operands: &[lopdf::Object], count: usize) -> Option<Vec<f32>> {
@@ -699,27 +1587,6 @@ fn operation_numbers(operands: &[lopdf::Object], count: usize) -> Option<Vec<f32
         .iter()
         .map(|object| object.as_float().ok())
         .collect()
-}
-
-fn operation_text(operands: &[lopdf::Object]) -> Option<String> {
-    let first = operands.first()?;
-    match first {
-        lopdf::Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
-        _ => None,
-    }
-}
-
-fn operation_array_text(operands: &[lopdf::Object]) -> Option<String> {
-    let lopdf::Object::Array(items) = operands.first()? else {
-        return None;
-    };
-    let mut text = String::new();
-    for item in items {
-        if let lopdf::Object::String(bytes, _) = item {
-            text.push_str(&decode_pdf_string(bytes));
-        }
-    }
-    (!text.is_empty()).then_some(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1218,7 +2085,12 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return encoding_rs::UTF_16LE.decode(rest).0.into_owned();
     }
-    String::from_utf8_lossy(bytes).to_string()
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    let object = lopdf::Object::String(bytes.to_vec(), lopdf::StringFormat::Literal);
+    lopdf::decode_text_string(&object)
+        .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn ofd_page_texts(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {

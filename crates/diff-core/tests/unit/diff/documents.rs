@@ -45,6 +45,43 @@ fn pdf_with_text(text: &[u8]) -> Vec<u8> {
     pdf
 }
 
+fn pdf_from_objects(objects: &[Vec<u8>], root: u32, info: Option<u32>) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    let info_entry = info
+        .map(|id| format!(" /Info {id} 0 R"))
+        .unwrap_or_default();
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root {root} 0 R{info_entry} >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+fn pdf_stream(dict_entries: &str, content: &[u8]) -> Vec<u8> {
+    let mut stream =
+        format!("<< {dict_entries} /Length {} >>\nstream\n", content.len()).into_bytes();
+    stream.extend_from_slice(content);
+    stream.extend_from_slice(b"\nendstream");
+    stream
+}
+
 fn shape(name: &str, text: &str) -> ParsedShape {
     ParsedShape {
         name: name.to_string(),
@@ -142,6 +179,263 @@ fn pdf_font_byte_strings_do_not_collapse_to_replacement_characters() {
         .join("\n");
     assert!(text.contains("café"), "{text:?}");
     assert!(text.contains("cafè"), "{text:?}");
+    let change = diff
+        .blocks
+        .iter()
+        .find(|block| block.path.contains("/block["))
+        .expect("positioned block change");
+    assert_eq!(change.left.as_deref(), Some("café"));
+    assert_eq!(change.right.as_deref(), Some("cafè"));
+}
+
+#[test]
+fn pdf_positioned_blocks_decode_tounicode_and_tj_spacing() {
+    let cmap = b"/CIDInit /ProcSet findresource begin\n\
+12 dict begin\n\
+begincmap\n\
+1 begincodespacerange\n\
+<00> <FF>\n\
+endcodespacerange\n\
+2 beginbfchar\n\
+<01> <0041>\n\
+<02> <0042>\n\
+endbfchar\n\
+1 beginbfrange\n\
+<03> <04> <0043>\n\
+endbfrange\n\
+endcmap\n\
+end\n\
+end";
+    let content = b"BT /F1 12 Tf 72 720 Td <0102> Tj 0 -14 Td [<03> -300 <04>] TJ ET\n\
+BT /F1 12 Tf 14 TL 72 600 Td <01> Tj <02> ' 0 0 <03> \" ET";
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 5 0 R >>".to_vec(),
+        pdf_stream("", cmap),
+        pdf_stream("", content),
+    ];
+    let pdf = pdf_from_objects(&objects, 1, None);
+    let parsed = parse_pdf(&pdf).unwrap();
+    let blocks: Vec<(&str, Option<&str>)> = parsed
+        .blocks
+        .iter()
+        .map(|block| (block.text.as_str(), block.position.as_deref()))
+        .collect();
+    assert_eq!(
+        blocks,
+        vec![
+            ("AB", Some("x=72.0,y=720.0")),
+            ("C D", Some("x=72.0,y=706.0")),
+            ("A", Some("x=72.0,y=600.0")),
+            ("B", Some("x=72.0,y=586.0")),
+            ("C", Some("x=72.0,y=572.0")),
+        ]
+    );
+    assert_eq!(
+        parsed.pages,
+        vec!["ABC D\nA\nB\nC".to_string()],
+        "{:?}",
+        parsed.pages
+    );
+    assert_eq!(parsed.blocks[0].path, "page[1]/block[1]");
+}
+
+#[test]
+fn pdf_positioned_blocks_decode_multibyte_tounicode_codes() {
+    let cmap = b"/CIDInit /ProcSet findresource begin\n\
+12 dict begin\n\
+begincmap\n\
+1 begincodespacerange\n\
+<0000> <FFFF>\n\
+endcodespacerange\n\
+2 beginbfchar\n\
+<0001> <4E2D>\n\
+<0002> <6587>\n\
+endbfchar\n\
+endcmap\n\
+end\n\
+end";
+    let content = b"BT /F1 12 Tf 72 720 Td <00010002> Tj ET";
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /ToUnicode 5 0 R >>".to_vec(),
+        pdf_stream("", cmap),
+        pdf_stream("", content),
+    ];
+    let pdf = pdf_from_objects(&objects, 1, None);
+    let parsed = parse_pdf(&pdf).unwrap();
+    assert_eq!(parsed.pages, vec!["中文".to_string()]);
+    assert_eq!(parsed.blocks.len(), 1, "{:?}", parsed.blocks);
+    assert_eq!(parsed.blocks[0].text, "中文");
+    assert_eq!(parsed.blocks[0].position.as_deref(), Some("x=72.0,y=720.0"));
+}
+
+#[test]
+fn pdf_tracks_text_lines_matrices_and_rotation() {
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+        .to_vec();
+    let make = |content: &[u8]| {
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            font.clone(),
+            pdf_stream("", content),
+        ];
+        pdf_from_objects(&objects, 1, None)
+    };
+    let content = b"BT /F1 12 Tf 16 TL 72 720 Td (A) Tj T* (B) Tj 0 -4 TD (C) Tj T* (D) Tj ET\n\
+BT /F1 12 Tf 0 1 -1 0 100 200 Tm (Up) Tj ET";
+    let pdf = make(content);
+    let parsed = parse_pdf(&pdf).unwrap();
+    let blocks: Vec<(&str, Option<&str>)> = parsed
+        .blocks
+        .iter()
+        .map(|block| (block.text.as_str(), block.position.as_deref()))
+        .collect();
+    assert_eq!(
+        blocks,
+        vec![
+            ("A", Some("x=72.0,y=720.0")),
+            ("B", Some("x=72.0,y=704.0")),
+            ("C", Some("x=72.0,y=700.0")),
+            ("D", Some("x=72.0,y=696.0")),
+            ("Up", Some("x=100.0,y=200.0,rotate=90.0")),
+        ]
+    );
+
+    let left = make(
+        b"BT /F1 12 Tf 16 TL 72 720 Td (A) Tj T* (B) Tj 0 -4 TD (C) Tj T* (D) Tj ET\n\
+BT /F1 12 Tf 1 0 0 1 100 200 Tm (Up) Tj ET",
+    );
+    let right = make(content);
+    let diff = compare_pdf_documents(&left, &right).expect("valid PDFs");
+    let up = diff
+        .blocks
+        .iter()
+        .find(|block| block.right.as_deref() == Some("Up"))
+        .expect("rotated block change");
+    assert_eq!(up.change, ChangeKind::Changed);
+    let position = up.position.as_ref().expect("position change");
+    assert_eq!(position.left.as_deref(), Some("x=100.0,y=200.0"));
+    assert_eq!(
+        position.right.as_deref(),
+        Some("x=100.0,y=200.0,rotate=90.0")
+    );
+}
+
+#[test]
+fn pdf_extracts_positioned_text_from_form_xobjects() {
+    let form_content = b"BT /F1 12 Tf 10 20 Td (In form) Tj ET";
+    let page_content = b"q 1 0 0 1 5 7 cm /Fm1 Do Q BT /F1 12 Tf 0 0 Td (Top) Tj ET";
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        pdf_stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [2 0 0 2 50 60] /Resources << /Font << /F1 4 0 R >> >>",
+            form_content,
+        ),
+        pdf_stream("", page_content),
+    ];
+    let pdf = pdf_from_objects(&objects, 1, None);
+    let parsed = parse_pdf(&pdf).unwrap();
+    assert_eq!(parsed.pages, vec!["In form\nTop".to_string()]);
+    assert_eq!(parsed.blocks.len(), 2, "{:?}", parsed.blocks);
+    assert_eq!(parsed.blocks[0].text, "In form");
+    assert_eq!(parsed.blocks[0].path, "page[1]/block[1]");
+    assert_eq!(
+        parsed.blocks[0].position.as_deref(),
+        Some("x=75.0,y=107.0,scale=2.00x2.00")
+    );
+    assert_eq!(parsed.blocks[1].text, "Top");
+    assert_eq!(parsed.blocks[1].path, "page[1]/block[2]");
+    assert_eq!(parsed.blocks[1].position.as_deref(), Some("x=0.0,y=0.0"));
+}
+
+#[test]
+fn pdf_page_boxes_inherit_geometry_and_decode_metadata() {
+    let make = |parent_attrs: &str, page_attrs: &str, content: &[u8]| {
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {parent_attrs} >>").into_bytes(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R {page_attrs} >>"
+            )
+            .into_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+            pdf_stream("", content),
+            b"<< /Title (caf\xe9) /Author <FEFF00410042> /Keywords (old) >>".to_vec(),
+        ];
+        pdf_from_objects(&objects, 1, Some(6))
+    };
+    let content = b"BT /F1 12 Tf 72 720 Td (Page box) Tj ET";
+    let left = make(
+        "/MediaBox [10 20 622 812] /Rotate 90",
+        "/CropBox [20 30 522 732]",
+        content,
+    );
+    let parsed = parse_pdf(&left).unwrap();
+    assert_eq!(
+        parsed.metadata.get("info/Title").map(String::as_str),
+        Some("café")
+    );
+    assert_eq!(
+        parsed.metadata.get("info/Author").map(String::as_str),
+        Some("AB")
+    );
+    assert_eq!(
+        parsed.metadata.get("info/Keywords").map(String::as_str),
+        Some("old")
+    );
+    assert_eq!(
+        parsed.metadata.get("page[1]/size").map(String::as_str),
+        Some("612.0x792.0")
+    );
+    assert_eq!(
+        parsed.metadata.get("page[1]/crop-box").map(String::as_str),
+        Some("20.0,30.0,522.0,732.0")
+    );
+    assert_eq!(
+        parsed.metadata.get("page[1]/rotation").map(String::as_str),
+        Some("90")
+    );
+
+    let right = make(
+        "/MediaBox [0 0 612 792] /Rotate 0",
+        "/CropBox [0 0 612 792]",
+        content,
+    );
+    let diff = compare_pdf_documents(&left, &right).expect("valid PDFs");
+    assert!(
+        diff.metadata
+            .iter()
+            .any(|field| field.path == "metadata/page[1]/rotation"),
+        "{:?}",
+        diff.metadata
+    );
+    assert!(
+        diff.metadata
+            .iter()
+            .any(|field| field.path == "metadata/page[1]/crop-box"),
+        "{:?}",
+        diff.metadata
+    );
+    assert!(
+        !diff
+            .metadata
+            .iter()
+            .any(|field| field.path == "metadata/page[1]/size"),
+        "{:?}",
+        diff.metadata
+    );
+    assert!(diff.blocks.is_empty(), "{:?}", diff.blocks);
 }
 
 #[test]
