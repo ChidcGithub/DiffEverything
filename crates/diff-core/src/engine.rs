@@ -150,6 +150,7 @@ struct ZipEntryMeta {
     size: u64,
     compressed_size: u64,
     is_lzma: bool,
+    is_comment: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -240,17 +241,25 @@ impl ZipStream<'_> {
         if self.stopped.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        if name == ZIP_COMMENT_ENTRY && self.entries.contains_key(name) {
-            if let Some(progress) = progress {
-                progress.add_entry_bytes(self.comment.len() as u64);
-            }
-            return Ok(Some(self.comment.clone()));
-        }
         let Some(meta) = self.entries.get(name).copied() else {
             return Ok(None);
         };
         let mut archive = self.archive.lock().expect("zip stream poisoned");
-        let data = if meta.is_lzma {
+        let data = if meta.is_comment {
+            if self.comment.len() as u64 > self.max_file_bytes {
+                drop(archive);
+                ctx.warn(format!(
+                    "{}: archive comment exceeds the detailed-diff limit",
+                    display_label(&self.label)
+                ));
+                ctx.omit();
+                return Ok(None);
+            }
+            if let Some(progress) = progress {
+                progress.add_entry_bytes(self.comment.len() as u64);
+            }
+            self.comment.clone()
+        } else if meta.is_lzma {
             if meta.compressed_size > self.max_file_bytes {
                 drop(archive);
                 ctx.warn(format!(
@@ -285,7 +294,7 @@ impl ZipStream<'_> {
                 .by_index(meta.index)
                 .map_err(|error| DiffError::Invalid(format!("zip entry {name}: {error}")))?;
             let mut data = Vec::new();
-            let mut limited = (&mut entry).take(self.max_file_bytes + 1);
+            let mut limited = (&mut entry).take(limit_plus_one(self.max_file_bytes));
             if let Some(progress) = progress {
                 let mut buffer = vec![0u8; 256 * 1024];
                 loop {
@@ -3012,7 +3021,7 @@ impl DiffEngine {
                     .by_index_raw(index)
                     .map_err(|error| DiffError::Invalid(format!("zip entry #{index}: {error}")))?;
                 (
-                    raw.name().replace('\\', "/"),
+                    normalize_archive_path(raw.name()),
                     raw.size(),
                     raw.compressed_size(),
                     matches!(raw.compression(), zip::CompressionMethod::Lzma),
@@ -3035,6 +3044,7 @@ impl DiffEngine {
                 size,
                 compressed_size,
                 is_lzma,
+                is_comment: false,
             };
             if entries.insert(name.clone(), meta).is_some() {
                 ctx.warn(format!(
@@ -3052,14 +3062,22 @@ impl DiffEngine {
         // ZIP comments are metadata too: two archives whose entries match but
         // whose comments differ are not identical.
         let comment = archive.comment().to_vec();
-        if !comment.is_empty() && !entries.contains_key(ZIP_COMMENT_ENTRY) {
+        if !comment.is_empty() {
+            // Reserve a deterministic synthetic name that cannot collide with
+            // a real entry, otherwise that entry's payload would be replaced
+            // by the archive comment.
+            let mut comment_name = ZIP_COMMENT_ENTRY.to_string();
+            while entries.contains_key(&comment_name) {
+                comment_name.push('_');
+            }
             entries.insert(
-                ZIP_COMMENT_ENTRY.to_string(),
+                comment_name,
                 ZipEntryMeta {
                     index: 0,
                     size: comment.len() as u64,
                     compressed_size: comment.len() as u64,
                     is_lzma: false,
+                    is_comment: true,
                 },
             );
         }
@@ -3446,12 +3464,7 @@ impl DiffEngine {
                     return Ok(false);
                 }
                 seen_entries += 1;
-                let name = entry
-                    .name()
-                    .replace('\\', "/")
-                    .trim_start_matches("./")
-                    .trim_start_matches('/')
-                    .to_string();
+                let name = normalize_archive_path(entry.name());
                 if entry.size() > self.options.max_file_bytes {
                     ctx.warn(format!(
                         "{}: archive entry {name} is larger than the detailed-diff limit",
@@ -3462,7 +3475,7 @@ impl DiffEngine {
                 }
                 let mut data = Vec::new();
                 reader
-                    .take(self.options.max_file_bytes + 1)
+                    .take(limit_plus_one(self.options.max_file_bytes))
                     .read_to_end(&mut data)?;
                 if data.len() as u64 > self.options.max_file_bytes {
                     ctx.warn(format!(
@@ -3533,13 +3546,7 @@ impl DiffEngine {
             if !file.has_payload() {
                 continue;
             }
-            let name = file
-                .metadata
-                .path()
-                .to_string_lossy()
-                .replace('\\', "/")
-                .trim_start_matches('/')
-                .to_string();
+            let name = normalize_archive_path(&file.metadata.path().to_string_lossy());
             if name.is_empty() {
                 continue;
             }
@@ -3561,7 +3568,7 @@ impl DiffEngine {
                 continue;
             }
             let mut data = Vec::new();
-            file.take(self.options.max_file_bytes + 1)
+            file.take(limit_plus_one(self.options.max_file_bytes))
                 .read_to_end(&mut data)?;
             if data.len() as u64 > self.options.max_file_bytes {
                 ctx.warn(format!(
@@ -3620,9 +3627,10 @@ impl DiffEngine {
             ctx.omit();
         }
         let mut entries = BTreeMap::new();
-        for name in names {
+        for raw_name in names {
+            let name = normalize_archive_path(&raw_name);
             let mut reader = cabinet
-                .read_file(&name)
+                .read_file(&raw_name)
                 .map_err(|error| DiffError::Invalid(format!("cab {name}: {error}")))?;
             let mut data = Vec::new();
             read_bounded(&mut reader, self.options.max_file_bytes, &mut data)
@@ -3728,60 +3736,70 @@ impl DiffEngine {
 
         let mut frames: Vec<Frame> = Vec::new();
         let mut directories: Vec<String> = Vec::new();
+        let mut stack: Vec<String> = Vec::new();
         let mut field: Option<String> = None;
         let mut text = String::new();
         let mut entries = BTreeMap::new();
         let mut truncated = false;
         let mut reader = quick_xml::Reader::from_str(&xml);
         reader.config_mut().trim_text(true);
+        let apply_encoding =
+            |frame: &mut Frame, element: &quick_xml::events::BytesStart<'_>| -> Result<()> {
+                for attribute in element.attributes().with_checks(false) {
+                    let attribute = attribute
+                        .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
+                    if attribute.key.local_name().as_ref() == "style" {
+                        frame.encoding = attribute
+                            .normalized_value(XmlVersion::Implicit1_0)
+                            .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?
+                            .into_owned();
+                    }
+                }
+                Ok(())
+            };
 
         loop {
             match reader.read_event() {
                 Ok(Event::Start(start)) => {
                     let name = start.local_name().as_ref().to_string();
+                    let parent = stack.last().map(String::as_str);
+                    let in_main_data = parent == Some("data")
+                        && stack.len() >= 2
+                        && stack[stack.len() - 2] == "file";
                     match name.as_str() {
                         "file" => frames.push(Frame::default()),
-                        "data" => {
+                        "data" if parent == Some("file") => {
                             if let Some(frame) = frames.last_mut() {
-                                for attribute in start.attributes().with_checks(false) {
-                                    let attribute = attribute.map_err(|error| {
-                                        DiffError::Invalid(format!("xar toc: {error}"))
-                                    })?;
-                                    if attribute.key.local_name().as_ref() == "style" {
-                                        frame.encoding = attribute
-                                            .normalized_value(XmlVersion::Implicit1_0)
-                                            .map_err(|error| {
-                                                DiffError::Invalid(format!("xar toc: {error}"))
-                                            })?
-                                            .into_owned();
-                                    }
-                                }
+                                apply_encoding(frame, &start)?;
                             }
                         }
-                        "name" | "type" | "link" | "length" | "offset" | "size" => {
-                            field = Some(name);
+                        "encoding" if in_main_data => {
+                            if let Some(frame) = frames.last_mut() {
+                                apply_encoding(frame, &start)?;
+                            }
+                        }
+                        "name" | "type" | "link" if parent == Some("file") => {
+                            field = Some(name.clone());
+                            text.clear();
+                        }
+                        "length" | "offset" | "size" if in_main_data => {
+                            field = Some(name.clone());
                             text.clear();
                         }
                         _ => {}
                     }
+                    stack.push(name);
                 }
                 Ok(Event::Empty(empty)) => {
                     let name = empty.local_name().as_ref().to_string();
-                    if name == "encoding"
-                        && let Some(frame) = frames.last_mut()
-                    {
-                        for attribute in empty.attributes().with_checks(false) {
-                            let attribute = attribute
-                                .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
-                            if attribute.key.local_name().as_ref() == "style" {
-                                frame.encoding = attribute
-                                    .normalized_value(XmlVersion::Implicit1_0)
-                                    .map_err(|error| {
-                                        DiffError::Invalid(format!("xar toc: {error}"))
-                                    })?
-                                    .into_owned();
-                            }
-                        }
+                    let parent = stack.last().map(String::as_str);
+                    let in_main_data = parent == Some("data")
+                        && stack.len() >= 2
+                        && stack[stack.len() - 2] == "file";
+                    let main_element = (name == "encoding" && in_main_data)
+                        || (name == "data" && parent == Some("file"));
+                    if main_element && let Some(frame) = frames.last_mut() {
+                        apply_encoding(frame, &empty)?;
                     }
                 }
                 Ok(Event::Text(event)) if field.is_some() => {
@@ -3792,27 +3810,28 @@ impl DiffEngine {
                 }
                 Ok(Event::End(end)) => {
                     let name = end.local_name().as_ref().to_string();
-                    if let Some(frame) = frames.last_mut() {
-                        match name.as_str() {
-                            "name" => frame.name = text.clone(),
-                            "type" => {
-                                frame.kind = text.clone();
-                                if frame.kind == "directory" {
-                                    directories.push(frame.name.clone());
-                                }
-                            }
-                            "link" => frame.link = text.clone(),
-                            "length" => frame.length = text.trim().parse().unwrap_or(0),
-                            "offset" => frame.offset = text.trim().parse().unwrap_or(0),
-                            "size" => frame.size = text.trim().parse().unwrap_or(0),
-                            _ => {}
-                        }
-                    }
                     if field.as_deref() == Some(name.as_str()) {
+                        if let Some(frame) = frames.last_mut() {
+                            match name.as_str() {
+                                "name" => frame.name = text.clone(),
+                                "type" => {
+                                    frame.kind = text.clone();
+                                    if frame.kind == "directory" {
+                                        directories.push(frame.name.clone());
+                                    }
+                                }
+                                "link" => frame.link = text.clone(),
+                                "length" => frame.length = text.trim().parse().unwrap_or(0),
+                                "offset" => frame.offset = text.trim().parse().unwrap_or(0),
+                                "size" => frame.size = text.trim().parse().unwrap_or(0),
+                                _ => {}
+                            }
+                        }
                         field = None;
                         text.clear();
                     }
                     if name == "file" {
+                        stack.pop();
                         let frame = frames.pop().ok_or_else(|| {
                             DiffError::Invalid("xar: unbalanced file".to_string())
                         })?;
@@ -3829,6 +3848,7 @@ impl DiffEngine {
                                 path.push('/');
                             }
                             path.push_str(&frame.name);
+                            let path = normalize_archive_path(&path);
                             let data = format!("symlink -> {}", frame.link).into_bytes();
                             if !ctx.charge_expanded(label, data.len()) {
                                 truncated = true;
@@ -3855,6 +3875,7 @@ impl DiffEngine {
                                 path.push('/');
                             }
                             path.push_str(&frame.name);
+                            let path = normalize_archive_path(&path);
                             let start = usize::try_from(frame.offset).map_err(|_| {
                                 DiffError::Invalid("xar: offset overflow".to_string())
                             })?;
@@ -3931,6 +3952,8 @@ impl DiffEngine {
                             }
                             entries.insert(path, data);
                         }
+                    } else if stack.last().map(String::as_str) == Some(name.as_str()) {
+                        stack.pop();
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -3970,7 +3993,13 @@ impl DiffEngine {
         label: &str,
         ctx: &mut Ctx,
     ) -> Result<SliceStream<'a>> {
-        let mut entries = BTreeMap::new();
+        struct PendingEntry {
+            name: String,
+            data: SliceData,
+            size: u64,
+            hardlink: Option<(usize, usize, usize)>,
+        }
+        let mut pending: Vec<PendingEntry> = Vec::new();
         let mut offset = 0usize;
         while offset + 110 <= bytes.len() {
             let header = &bytes[offset..offset + 110];
@@ -3996,10 +4025,7 @@ impl DiffEngine {
                 .iter()
                 .position(|byte| *byte == 0)
                 .unwrap_or(namesize);
-            let name = String::from_utf8_lossy(&name_bytes[..name_end])
-                .trim_start_matches("./")
-                .trim_start_matches('/')
-                .replace('\\', "/");
+            let name = normalize_archive_path(&String::from_utf8_lossy(&name_bytes[..name_end]));
             offset = (offset + namesize + 3) & !3;
             if name == "TRAILER!!!" {
                 break;
@@ -4009,10 +4035,11 @@ impl DiffEngine {
             }
             let data_offset = offset;
             offset = (offset + filesize + 3) & !3;
-            if mode & 0o170000 != 0o100000 {
+            let file_type = mode & 0o170000;
+            if file_type != 0o100000 && file_type != 0o120000 {
                 continue;
             }
-            if entries.len() >= self.options.max_zip_entries {
+            if pending.len() >= self.options.max_zip_entries {
                 ctx.warn(format!(
                     "{}: archive entry limit ({}) reached; some entries were skipped",
                     display_label(label),
@@ -4029,13 +4056,65 @@ impl DiffEngine {
                 ctx.omit();
                 continue;
             }
-            entries.insert(
+            let (data, size, hardlink) = if file_type == 0o120000 {
+                let target = String::from_utf8_lossy(&bytes[data_offset..data_offset + filesize])
+                    .trim_end_matches('\0')
+                    .replace('\\', "/");
+                let link = format!("symlink -> {target}").into_bytes();
+                if link.len() as u64 > self.options.max_file_bytes {
+                    ctx.warn(format!(
+                        "{}: archive entry {name} exceeds the detailed-diff limit",
+                        display_label(label)
+                    ));
+                    ctx.omit();
+                    continue;
+                }
+                let size = link.len() as u64;
+                (SliceData::Owned(link), size, None)
+            } else {
+                let ino = cpio_field(header, 6)?;
+                let nlink = cpio_field(header, 38)?;
+                let devmajor = cpio_field(header, 62)?;
+                let devminor = cpio_field(header, 70)?;
+                let hardlink = (nlink > 1).then_some((devmajor, devminor, ino));
+                (
+                    SliceData::Range(data_offset, filesize),
+                    filesize as u64,
+                    hardlink,
+                )
+            };
+            pending.push(PendingEntry {
                 name,
-                SliceEntryMeta {
-                    data: SliceData::Range(data_offset, filesize),
-                    size: filesize as u64,
-                },
-            );
+                data,
+                size,
+                hardlink,
+            });
+        }
+
+        // Newc hardlinks store the payload in only one member of a link group;
+        // share that payload with the empty siblings so every path compares its
+        // real contents.
+        let mut hardlink_targets: BTreeMap<(usize, usize, usize), (SliceData, u64)> =
+            BTreeMap::new();
+        for entry in &pending {
+            if let Some(key) = entry.hardlink
+                && entry.size > 0
+            {
+                hardlink_targets
+                    .entry(key)
+                    .or_insert_with(|| (entry.data.clone(), entry.size));
+            }
+        }
+        let mut entries = BTreeMap::new();
+        for entry in pending {
+            let (data, size) = match entry.hardlink {
+                Some(key) if entry.size == 0 => hardlink_targets
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((entry.data, entry.size)),
+                _ => (entry.data, entry.size),
+            };
+            entries.insert(entry.name, SliceEntryMeta { data, size });
         }
         Ok(SliceStream {
             bytes,
@@ -4135,7 +4214,7 @@ impl DiffEngine {
                     }
                     let mut data = Vec::new();
                     file.read()
-                        .take(self.options.max_file_bytes + 1)
+                        .take(limit_plus_one(self.options.max_file_bytes))
                         .read_to_end(&mut data)?;
                     if data.len() as u64 > self.options.max_file_bytes {
                         ctx.warn(format!(
@@ -4223,6 +4302,11 @@ impl DiffEngine {
                 long_names = Some(data.to_vec());
                 continue;
             }
+            if raw_name == "/" || raw_name == "/SYM64/" {
+                // GNU ar symbol tables are metadata indexes, not archive
+                // members; comparing them reports noise when offsets change.
+                continue;
+            }
             let name = if let Some(index) = raw_name
                 .strip_prefix('/')
                 .and_then(|rest| rest.parse::<usize>().ok())
@@ -4261,7 +4345,8 @@ impl DiffEngine {
             } else {
                 (name, data_offset, data.len())
             };
-            if name.is_empty() || name == "/" || name.starts_with("__.SYMDEF") {
+            let name = normalize_archive_path(&name);
+            if name.is_empty() || name.starts_with("__.SYMDEF") {
                 continue;
             }
             if entries.len() >= self.options.max_zip_entries {
@@ -4360,6 +4445,7 @@ impl DiffEngine {
                         "{}: cannot read tar entry: {error}",
                         display_label(label)
                     ));
+                    ctx.omit();
                     continue;
                 }
             };
@@ -4378,17 +4464,13 @@ impl DiffEngine {
             }
             count += 1;
             let name = match entry.path() {
-                Ok(path) => path
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_start_matches("./")
-                    .trim_start_matches('/')
-                    .to_string(),
+                Ok(path) => normalize_archive_path(&path.to_string_lossy()),
                 Err(error) => {
                     ctx.warn(format!(
                         "{}: invalid tar entry path: {error}",
                         display_label(label)
                     ));
+                    ctx.omit();
                     continue;
                 }
             };
@@ -4403,9 +4485,12 @@ impl DiffEngine {
             }
             if entry_type.is_gnu_sparse() {
                 // Sparse payload bytes are not a contiguous range; materialise
-                // only this entry rather than returning a wrong slice.
+                // only this entry rather than returning a wrong slice. The
+                // logical size can be much larger than the stored tar entry
+                // size, so bound the expanded read as well.
                 let mut data = Vec::new();
-                entry.read_to_end(&mut data).map_err(|error| {
+                let mut limited = (&mut entry).take(limit_plus_one(self.options.max_file_bytes));
+                limited.read_to_end(&mut data).map_err(|error| {
                     DiffError::Invalid(format!("tar sparse entry {name}: {error}"))
                 })?;
                 if data.len() as u64 > self.options.max_file_bytes {
@@ -4663,7 +4748,7 @@ impl DiffEngine {
     }
 
     fn decompress_gzip(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
-        let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+        let decoder = flate2::read::MultiGzDecoder::new(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "gzip", ctx)
     }
 
@@ -4687,12 +4772,12 @@ impl DiffEngine {
     }
 
     fn decompress_bzip2(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
-        let decoder = bzip2::read::BzDecoder::new(std::io::Cursor::new(bytes));
+        let decoder = bzip2::read::MultiBzDecoder::new(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "bzip2", ctx)
     }
 
     fn decompress_xz(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
-        let decoder = liblzma::read::XzDecoder::new(std::io::Cursor::new(bytes));
+        let decoder = liblzma::read::XzDecoder::new_multi_decoder(std::io::Cursor::new(bytes));
         self.read_decompressed(decoder, label, "xz", ctx)
     }
 
@@ -4704,7 +4789,7 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> Decompressed {
         let mut data = Vec::new();
-        let mut limited = decoder.take(self.options.max_file_bytes + 1);
+        let mut limited = decoder.take(limit_plus_one(self.options.max_file_bytes));
         if let Err(error) = limited.read_to_end(&mut data) {
             ctx.warn(format!(
                 "{}: could not decompress {format} ({error}); falling back to binary",
@@ -4732,11 +4817,17 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         let reader: Box<dyn Read> = if bytes.starts_with(&[0x1f, 0x8b]) {
-            Box::new(flate2::read::GzDecoder::new(std::io::Cursor::new(bytes)))
+            Box::new(flate2::read::MultiGzDecoder::new(std::io::Cursor::new(
+                bytes,
+            )))
         } else if bytes.starts_with(b"BZh") {
-            Box::new(bzip2::read::BzDecoder::new(std::io::Cursor::new(bytes)))
+            Box::new(bzip2::read::MultiBzDecoder::new(std::io::Cursor::new(
+                bytes,
+            )))
         } else if bytes.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0]) {
-            Box::new(liblzma::read::XzDecoder::new(std::io::Cursor::new(bytes)))
+            Box::new(liblzma::read::XzDecoder::new_multi_decoder(
+                std::io::Cursor::new(bytes),
+            ))
         } else if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
             Box::new(
                 zstd::stream::read::Decoder::new(std::io::Cursor::new(bytes))
@@ -4752,6 +4843,7 @@ impl DiffEngine {
         let mut archive = tar::Archive::new(reader);
         let mut entries = BTreeMap::new();
         let mut count = 0usize;
+        let mut stopped = false;
 
         for entry in archive.entries()? {
             let mut entry = match entry {
@@ -4761,7 +4853,9 @@ impl DiffEngine {
                         "{}: cannot read tar entry: {err}",
                         display_label(label)
                     ));
-                    continue;
+                    ctx.omit();
+                    stopped = true;
+                    break;
                 }
             };
             let entry_type = entry.header().entry_type();
@@ -4775,22 +4869,19 @@ impl DiffEngine {
                     self.options.max_zip_entries
                 ));
                 ctx.omit();
+                stopped = true;
                 break;
             }
             count += 1;
 
             let name = match entry.path() {
-                Ok(path) => path
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_start_matches("./")
-                    .trim_start_matches('/')
-                    .to_string(),
+                Ok(path) => normalize_archive_path(&path.to_string_lossy()),
                 Err(err) => {
                     ctx.warn(format!(
                         "{}: invalid tar entry path: {err}",
                         display_label(label)
                     ));
+                    ctx.omit();
                     continue;
                 }
             };
@@ -4818,6 +4909,7 @@ impl DiffEngine {
                 };
                 let link = format!("{kind} -> {target}").into_bytes();
                 if !ctx.charge_expanded(label, link.len()) {
+                    stopped = true;
                     break;
                 }
                 entries.insert(name, link);
@@ -4825,13 +4917,15 @@ impl DiffEngine {
             }
 
             let mut data = Vec::new();
-            let mut limited = (&mut entry).take(self.options.max_file_bytes + 1);
+            let mut limited = (&mut entry).take(limit_plus_one(self.options.max_file_bytes));
             if let Err(err) = limited.read_to_end(&mut data) {
                 ctx.warn(format!(
                     "{}: cannot read tar entry {name}: {err}",
                     display_label(label)
                 ));
-                continue;
+                ctx.omit();
+                stopped = true;
+                break;
             }
             if data.len() as u64 > self.options.max_file_bytes {
                 ctx.warn(format!(
@@ -4842,9 +4936,36 @@ impl DiffEngine {
                 continue;
             }
             if !ctx.charge_expanded(label, data.len()) {
+                stopped = true;
                 break;
             }
             entries.insert(name, data);
+        }
+
+        // tar readers stop at the first end-of-archive block without reading
+        // the rest of the stream. Drain a bounded amount so a truncated or
+        // corrupted compressed stream (checksums/trailers) is detected instead
+        // of being reported as a complete archive. The cap prevents a bomb
+        // hidden after the end marker from being decompressed without bound.
+        if !stopped {
+            let mut reader = archive.into_inner();
+            let mut remaining: u64 = 1024 * 1024;
+            let mut sink = [0u8; 8192];
+            while remaining > 0 {
+                let take = (sink.len() as u64).min(remaining) as usize;
+                match reader.read(&mut sink[..take]) {
+                    Ok(0) => break,
+                    Ok(read) => remaining -= read as u64,
+                    Err(err) => {
+                        ctx.warn(format!(
+                            "{}: cannot finish reading tar stream: {err}",
+                            display_label(label)
+                        ));
+                        ctx.omit();
+                        break;
+                    }
+                }
+            }
         }
 
         Ok(entries)
@@ -5992,7 +6113,8 @@ impl LimitedBuffer {
 
 impl Write for LimitedBuffer {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        if self.data.len() as u64 + buffer.len() as u64 > self.limit {
+        let next = (self.data.len() as u64).checked_add(buffer.len() as u64);
+        if next.is_none_or(|next| next > self.limit) {
             return Err(std::io::Error::other(
                 "zip LZMA output exceeds the detailed-diff limit",
             ));
@@ -6004,6 +6126,25 @@ impl Write for LimitedBuffer {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Adds one to a configured read limit without overflowing when the caller
+/// disables the limit with a value near `u64::MAX`.
+fn limit_plus_one(limit: u64) -> u64 {
+    limit.saturating_add(1)
+}
+
+/// Normalises an archive member path for comparison: backslashes become
+/// slashes and leading root/current-directory prefixes are removed so archives
+/// created with `./name`, `/name`, or `.\name` match `name` consistently
+/// across readers.
+fn normalize_archive_path(raw: &str) -> String {
+    let mut path = raw.replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix('/')) {
+        let next = rest.to_string();
+        path = next;
+    }
+    path
 }
 
 fn cpio_field(header: &[u8], start: usize) -> Result<usize> {

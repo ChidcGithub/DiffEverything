@@ -81,8 +81,7 @@ fn zip_lzma_compressed_payload_respects_the_limit() {
 }
 
 /// Builds a one-entry ZIP with arbitrary header fields. Both headers are
-/// consistent, so the `zip` reader accepts the file; the CRC is left zero
-/// because the reader does not verify it and the payload is never inflated.
+/// consistent, so the `zip` reader accepts the file.
 fn raw_zip(
     name: &str,
     method: u16,
@@ -90,7 +89,21 @@ fn raw_zip(
     compressed_size: u32,
     data: &[u8],
 ) -> Vec<u8> {
+    raw_zip_with_comment(name, method, declared_size, compressed_size, data, b"")
+}
+
+fn raw_zip_with_comment(
+    name: &str,
+    method: u16,
+    declared_size: u32,
+    compressed_size: u32,
+    data: &[u8],
+    comment: &[u8],
+) -> Vec<u8> {
     let name = name.as_bytes();
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    let crc = crc.sum();
     let mut bytes = Vec::new();
     // Local file header.
     bytes.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
@@ -99,7 +112,7 @@ fn raw_zip(
     bytes.extend_from_slice(&method.to_le_bytes());
     bytes.extend_from_slice(&0u16.to_le_bytes()); // modification time
     bytes.extend_from_slice(&0x0021u16.to_le_bytes()); // modification date
-    bytes.extend_from_slice(&0u32.to_le_bytes()); // crc32
+    bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&compressed_size.to_le_bytes());
     bytes.extend_from_slice(&declared_size.to_le_bytes());
     bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -115,7 +128,7 @@ fn raw_zip(
     bytes.extend_from_slice(&method.to_le_bytes());
     bytes.extend_from_slice(&0u16.to_le_bytes()); // modification time
     bytes.extend_from_slice(&0x0021u16.to_le_bytes()); // modification date
-    bytes.extend_from_slice(&0u32.to_le_bytes()); // crc32
+    bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&compressed_size.to_le_bytes());
     bytes.extend_from_slice(&declared_size.to_le_bytes());
     bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -135,7 +148,8 @@ fn raw_zip(
     bytes.extend_from_slice(&1u16.to_le_bytes()); // total entries
     bytes.extend_from_slice(&directory_size.to_le_bytes());
     bytes.extend_from_slice(&directory_offset.to_le_bytes());
-    bytes.extend_from_slice(&0u16.to_le_bytes()); // comment length
+    bytes.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(comment);
     bytes
 }
 
@@ -362,4 +376,334 @@ fn inflight_gate_blocks_until_a_permit_is_released() {
     assert!(!waiter.is_finished());
     drop(held);
     assert_eq!(waiter.join().unwrap(), 30);
+}
+
+fn compress_gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn compress_bzip2(data: &[u8]) -> Vec<u8> {
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn compress_xz(data: &[u8]) -> Vec<u8> {
+    let mut encoder = liblzma::write::XzEncoder::new(Vec::new(), 1);
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn decompressed_data(decompressed: Decompressed) -> Vec<u8> {
+    match decompressed {
+        Decompressed::Data(data) => data,
+        Decompressed::Limit => panic!("decompression hit a limit"),
+        Decompressed::Invalid => panic!("decompression fell back as invalid"),
+    }
+}
+
+fn test_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, name, *data).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+#[test]
+fn concatenated_compressed_streams_decode_all_members() {
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+
+    let gzip_members = [compress_gzip(b"alpha\n"), compress_gzip(b"beta\n")].concat();
+    assert_eq!(
+        decompressed_data(engine.decompress_gzip(&gzip_members, "multi.gz", &mut ctx)),
+        &b"alpha\nbeta\n"[..]
+    );
+
+    let bzip2_members = [compress_bzip2(b"alpha\n"), compress_bzip2(b"beta\n")].concat();
+    assert_eq!(
+        decompressed_data(engine.decompress_bzip2(&bzip2_members, "multi.bz2", &mut ctx)),
+        &b"alpha\nbeta\n"[..]
+    );
+
+    let xz_members = [compress_xz(b"alpha\n"), compress_xz(b"beta\n")].concat();
+    assert_eq!(
+        decompressed_data(engine.decompress_xz(&xz_members, "multi.xz", &mut ctx)),
+        &b"alpha\nbeta\n"[..]
+    );
+}
+
+#[test]
+fn multi_member_compressed_tar_reads_every_entry() {
+    let tar = test_tar(&[("a.txt", b"alpha\n"), ("b.txt", b"beta\n")]);
+    let split = tar.len() / 2;
+    let gz = [compress_gzip(&tar[..split]), compress_gzip(&tar[split..])].concat();
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let entries = engine
+        .read_tar_entries(&gz, "split.tar.gz", &mut ctx)
+        .unwrap();
+    assert_eq!(
+        entries.get("a.txt").map(Vec::as_slice),
+        Some(&b"alpha\n"[..])
+    );
+    assert_eq!(
+        entries.get("b.txt").map(Vec::as_slice),
+        Some(&b"beta\n"[..])
+    );
+}
+
+#[test]
+fn truncated_compressed_tar_is_marked_incomplete() {
+    let payload: Vec<u8> = (0..2048).map(|index| (index * 37 % 251) as u8).collect();
+    let tar = test_tar(&[("one.bin", &payload), ("two.bin", &payload)]);
+    let mut gz = compress_gzip(&tar);
+    // Drop the gzip trailer: every entry still decodes, but the stream no
+    // longer ends with a valid checksum/length footer.
+    gz.truncate(gz.len() - 4);
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let entries = engine
+        .read_tar_entries(&gz, "cut.tar.gz", &mut ctx)
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(ctx.omitted > 0, "warnings: {:?}", ctx.warnings);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("cannot finish reading tar stream")),
+        "{:?}",
+        ctx.warnings
+    );
+}
+
+fn pad4(bytes: &mut Vec<u8>) {
+    while bytes.len() & 3 != 0 {
+        bytes.push(0);
+    }
+}
+
+fn cpio_entry(name: &str, mode: u32, ino: u32, nlink: u32, data: &[u8]) -> Vec<u8> {
+    let namesize = name.len() + 1;
+    let mut out = format!(
+        "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        ino,
+        mode,
+        0u32,
+        0u32,
+        nlink,
+        0u32,
+        data.len() as u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        namesize as u32,
+        0u32
+    )
+    .into_bytes();
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    pad4(&mut out);
+    out.extend_from_slice(data);
+    pad4(&mut out);
+    out
+}
+
+fn cpio_archive(entries: &[(&str, u32, u32, u32, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, mode, ino, nlink, data) in entries {
+        out.extend_from_slice(&cpio_entry(name, *mode, *ino, *nlink, data));
+    }
+    out.extend_from_slice(&cpio_entry("TRAILER!!!", 0, 0, 1, b""));
+    out
+}
+
+#[test]
+fn cpio_compares_symlinks_and_hardlinked_payloads() {
+    let left = cpio_archive(&[
+        ("bin/tool", 0o100755, 1, 1, b"same\n"),
+        ("link", 0o120777, 2, 1, b"bin/tool"),
+        ("hard-a", 0o100644, 3, 2, b"old shared\n"),
+        ("hard-b", 0o100644, 3, 2, b""),
+    ]);
+    let right = cpio_archive(&[
+        ("bin/tool", 0o100755, 1, 1, b"same\n"),
+        ("link", 0o120777, 2, 1, b"other"),
+        ("hard-a", 0o100644, 3, 2, b"new shared\n"),
+        ("hard-b", 0o100644, 3, 2, b""),
+    ]);
+    let mut ctx = Ctx::default();
+    let node = DiffEngine::new(DiffOptions::default())
+        .compare_cpio_bytes("test.cpio", &left, &right, 0, &mut ctx)
+        .unwrap();
+    let diff = match node.body {
+        DiffBody::Archive(diff) => diff,
+        other => panic!("expected archive diff, got {other:?}"),
+    };
+    assert_eq!(diff.total_entries, 4);
+    let status_of = |name: &str| {
+        diff.entries
+            .iter()
+            .find(|entry| entry.label == name)
+            .map(|entry| entry.status)
+    };
+    assert_eq!(status_of("bin/tool"), Some(DiffStatus::Equal));
+    assert_eq!(status_of("link"), Some(DiffStatus::Different));
+    assert_eq!(status_of("hard-a"), Some(DiffStatus::Different));
+    assert_eq!(status_of("hard-b"), Some(DiffStatus::Different));
+}
+
+#[test]
+fn zip_comment_entry_does_not_shadow_real_member() {
+    let payload: &[u8] = b"real payload\n";
+    let bytes = raw_zip_with_comment(
+        ZIP_COMMENT_ENTRY,
+        0,
+        payload.len() as u32,
+        payload.len() as u32,
+        payload,
+        b"archive comment",
+    );
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let stream = engine
+        .open_zip_stream(&bytes, "comment.zip", &mut ctx)
+        .unwrap();
+    assert!(stream.contains(ZIP_COMMENT_ENTRY));
+    assert_eq!(
+        stream.read(ZIP_COMMENT_ENTRY, &mut ctx).unwrap().unwrap(),
+        payload
+    );
+    let comment_key = stream
+        .names()
+        .into_iter()
+        .find(|name| *name != ZIP_COMMENT_ENTRY)
+        .expect("synthetic comment entry")
+        .to_string();
+    assert_eq!(
+        stream.read(&comment_key, &mut ctx).unwrap().unwrap(),
+        &b"archive comment"[..]
+    );
+}
+
+#[test]
+fn archive_entry_paths_are_normalized() {
+    let bytes = raw_zip("./dir\\file.txt", 0, 5, 5, b"hello");
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let stream = engine
+        .open_zip_stream(&bytes, "paths.zip", &mut ctx)
+        .unwrap();
+    assert_eq!(stream.names(), vec!["dir/file.txt"]);
+    assert_eq!(
+        stream.read("dir/file.txt", &mut ctx).unwrap().unwrap(),
+        &b"hello"[..]
+    );
+
+    let cab = fs::read(fixture("cab/old.cab")).unwrap();
+    let entries = engine.read_cab_entries(&cab, "old.cab", &mut ctx).unwrap();
+    assert!(entries.contains_key("data.txt"), "{:?}", entries.keys());
+    assert!(entries.contains_key("keep.txt"), "{:?}", entries.keys());
+}
+
+fn ar_member(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        name,
+        0,
+        0,
+        0,
+        "100644",
+        data.len()
+    )
+    .into_bytes();
+    assert_eq!(out.len(), 60);
+    out.extend_from_slice(data);
+    if data.len() & 1 == 1 {
+        out.push(b'\n');
+    }
+    out
+}
+
+#[test]
+fn ar_skips_gnu_64bit_symbol_table() {
+    let mut bytes = b"!<arch>\n".to_vec();
+    bytes.extend_from_slice(&ar_member("/SYM64/", &[1, 2, 3, 4, 5, 6, 7, 8]));
+    bytes.extend_from_slice(&ar_member("real.txt/", b"payload"));
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let stream = engine.open_ar_stream(&bytes, "lib.a", &mut ctx).unwrap();
+    assert_eq!(stream.names(), vec!["real.txt"]);
+    assert_eq!(
+        stream.read("real.txt", &mut ctx).unwrap().unwrap(),
+        &b"payload"[..]
+    );
+}
+
+fn xar_archive(toc_xml: &[u8], heap: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(toc_xml).unwrap();
+    let toc = encoder.finish().unwrap();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"xar!");
+    bytes.extend_from_slice(&28u16.to_be_bytes());
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    bytes.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(&toc);
+    bytes.extend_from_slice(heap);
+    bytes
+}
+
+#[test]
+fn xar_ignores_nested_attribute_metadata_fields() {
+    let toc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<xar><toc><file id="1"><name>real.txt</name><type>file</type>
+<data><length>5</length><offset>0</offset><size>5</size><encoding style="application/octet-stream"/></data>
+<ea id="2"><name>com.apple.attr</name><data><length>0</length><offset>0</offset><size>0</size><encoding style="application/octet-stream"/></data></ea>
+</file></toc></xar>"#;
+    let bytes = xar_archive(toc, b"hello");
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let entries = engine
+        .read_xar_entries(&bytes, "attrs.xar", &mut ctx)
+        .unwrap();
+    assert_eq!(entries.len(), 1, "{:?}", entries.keys());
+    assert_eq!(
+        entries.get("real.txt").map(Vec::as_slice),
+        Some(&b"hello"[..])
+    );
+}
+
+#[test]
+fn archive_readers_handle_unlimited_file_size_setting() {
+    let engine = DiffEngine::new(DiffOptions {
+        max_file_bytes: u64::MAX,
+        ..DiffOptions::default()
+    });
+    let mut ctx = Ctx::default();
+    let zip = raw_zip("a.txt", 0, 5, 5, b"hello");
+    let stream = engine
+        .open_zip_stream(&zip, "unlimited.zip", &mut ctx)
+        .unwrap();
+    assert_eq!(
+        stream.read("a.txt", &mut ctx).unwrap().unwrap(),
+        &b"hello"[..]
+    );
+
+    let mut ctx = Ctx::default();
+    let tar_gz = compress_gzip(&test_tar(&[("a.txt", b"hello")]));
+    let entries = engine
+        .read_tar_entries(&tar_gz, "unlimited.tar.gz", &mut ctx)
+        .unwrap();
+    assert_eq!(entries.get("a.txt").map(Vec::as_slice), Some(&b"hello"[..]));
 }
