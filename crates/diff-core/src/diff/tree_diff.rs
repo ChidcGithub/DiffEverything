@@ -205,6 +205,19 @@ pub fn compare_trees_graph(
     };
     let (moves, stable) = moves;
 
+    let mut left_anchor_index = BTreeMap::new();
+    let mut right_anchor_index = BTreeMap::new();
+    for (index, event) in left_events.iter().enumerate() {
+        if matches!(event.kind, GraphEventKind::Enter | GraphEventKind::Token) {
+            left_anchor_index.insert(event.path.as_str(), index);
+        }
+    }
+    for (index, event) in right_events.iter().enumerate() {
+        if matches!(event.kind, GraphEventKind::Enter | GraphEventKind::Token) {
+            right_anchor_index.insert(event.path.as_str(), index);
+        }
+    }
+
     // Exact moved subtrees become non-local zero-cost edges in the alignment
     // graph. This lets the shortest path jump over a moved block instead of
     // paying delete+insert costs and relying on post-hoc suppression.
@@ -213,12 +226,14 @@ pub fn compare_trees_graph(
         if !moved.exact {
             continue;
         }
-        let left_start = left_events
-            .iter()
-            .position(|event| event.kind == GraphEventKind::Enter && event.path == moved.left_path);
-        let right_start = right_events.iter().position(|event| {
-            event.kind == GraphEventKind::Enter && event.path == moved.right_path
-        });
+        let left_start = left_anchor_index
+            .get(moved.left_path.as_str())
+            .copied()
+            .filter(|index| left_events[*index].kind == GraphEventKind::Enter);
+        let right_start = right_anchor_index
+            .get(moved.right_path.as_str())
+            .copied()
+            .filter(|index| right_events[*index].kind == GraphEventKind::Enter);
         if let (Some(left_start), Some(right_start)) = (left_start, right_start)
             && let (Some(left_end), Some(right_end)) =
                 (left_exits[left_start], right_exits[right_start])
@@ -231,14 +246,8 @@ pub fn compare_trees_graph(
     }
 
     for (left_path, right_path) in &stable {
-        let left_index = left_events.iter().position(|event| {
-            event.path == *left_path
-                && matches!(event.kind, GraphEventKind::Enter | GraphEventKind::Token)
-        });
-        let right_index = right_events.iter().position(|event| {
-            event.path == *right_path
-                && matches!(event.kind, GraphEventKind::Enter | GraphEventKind::Token)
-        });
+        let left_index = left_anchor_index.get(left_path.as_str()).copied();
+        let right_index = right_anchor_index.get(right_path.as_str()).copied();
         let (Some(left_index), Some(right_index)) = (left_index, right_index) else {
             continue;
         };
@@ -380,15 +389,28 @@ pub fn compare_trees_graph(
         if exact_move {
             continue;
         }
-        let stable_side = left_index.is_some_and(|left_index| {
-            stable
-                .iter()
-                .any(|(path, _)| path_under(&left_events[left_index].path, path))
-        }) || right_index.is_some_and(|right_index| {
-            stable
-                .iter()
-                .any(|(_, path)| path_under(&right_events[right_index].path, path))
-        });
+        let stable_side = match (left_index, right_index) {
+            (Some(left_index), Some(right_index)) => {
+                let left_path = &left_events[left_index].path;
+                let right_path = &right_events[right_index].path;
+                stable.iter().any(|(stable_left, stable_right)| {
+                    path_under(left_path, stable_left) && path_under(right_path, stable_right)
+                })
+            }
+            (Some(left_index), None) => {
+                let left_path = &left_events[left_index].path;
+                stable
+                    .iter()
+                    .any(|(stable_left, _)| path_under(left_path, stable_left))
+            }
+            (None, Some(right_index)) => {
+                let right_path = &right_events[right_index].path;
+                stable
+                    .iter()
+                    .any(|(_, stable_right)| path_under(right_path, stable_right))
+            }
+            (None, None) => false,
+        };
         if stable_side {
             continue;
         }
@@ -512,35 +534,35 @@ pub fn compare_trees_graph(
         if !seen.insert(key) {
             continue;
         }
-        if result.chunks.len() >= max_chunks {
-            result.truncated = true;
-            break;
-        }
         match tag {
             TreeTag::Added => result.added_nodes += node_count,
             TreeTag::Removed => result.removed_nodes += node_count,
             TreeTag::Modified => result.modified_nodes += node_count,
             TreeTag::Moved => result.moved_nodes += node_count,
         }
-        result.chunks.push(TreeChunkResult {
-            tag,
-            path,
-            text,
-            depth,
-        });
+        if result.chunks.len() < max_chunks {
+            result.chunks.push(TreeChunkResult {
+                tag,
+                path,
+                text,
+                depth,
+            });
+        } else {
+            result.truncated = true;
+        }
     }
     for moved in moves {
-        if result.chunks.len() >= max_chunks {
-            result.truncated = true;
-            break;
-        }
         result.moved_nodes += moved.node_count;
-        result.chunks.push(TreeChunkResult {
-            tag: TreeTag::Moved,
-            path: moved.left_path,
-            text: moved.text,
-            depth: moved.depth,
-        });
+        if result.chunks.len() < max_chunks {
+            result.chunks.push(TreeChunkResult {
+                tag: TreeTag::Moved,
+                path: moved.left_path,
+                text: moved.text,
+                depth: moved.depth,
+            });
+        } else {
+            result.truncated = true;
+        }
     }
     result
 }
@@ -775,38 +797,85 @@ fn collect_graph_moves_at(
             left_path: left_child_path,
             right_path: right_child_path,
             text: truncate(&node_text(left_child), 200),
-            depth,
+            depth: depth + 1,
             node_count: left_child.node_count(),
             exact: true,
         });
+    }
+
+    let left_meaningful: Vec<Vec<String>> =
+        left.children.iter().map(meaningful_leaf_tokens).collect();
+    let right_meaningful: Vec<Vec<String>> =
+        right.children.iter().map(meaningful_leaf_tokens).collect();
+    let mut paired_right = vec![None; left.children.len()];
+    if left.children.len().saturating_mul(right.children.len()) > 20_000 {
+        for left_index in 0..left.children.len() {
+            if left_used[left_index] || left_moved[left_index] {
+                continue;
+            }
+            let left_child = &left.children[left_index];
+            let Some(right_index) = (0..right.children.len()).find(|right_index| {
+                !right_used[*right_index] && right.children[*right_index].kind == left_child.kind
+            }) else {
+                continue;
+            };
+            right_used[right_index] = true;
+            paired_right[left_index] = Some(right_index);
+        }
+    } else {
+        let mut candidates = Vec::new();
+        for left_index in 0..left.children.len() {
+            if left_used[left_index] || left_moved[left_index] {
+                continue;
+            }
+            let left_child = &left.children[left_index];
+            for right_index in 0..right.children.len() {
+                if right_used[right_index] || right.children[right_index].kind != left_child.kind {
+                    continue;
+                }
+                let similarity =
+                    token_similarity(&left_meaningful[left_index], &right_meaningful[right_index]);
+                candidates.push((similarity, left_index, right_index));
+            }
+        }
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then(left.1.cmp(&right.1))
+                .then(left.2.cmp(&right.2))
+        });
+        for (_, left_index, right_index) in candidates {
+            if paired_right[left_index].is_some() || right_used[right_index] {
+                continue;
+            }
+            paired_right[left_index] = Some(right_index);
+            right_used[right_index] = true;
+        }
     }
 
     for left_index in 0..left.children.len() {
         if left_used[left_index] || left_moved[left_index] {
             continue;
         }
-        let left_child = &left.children[left_index];
-        let Some(right_index) = (0..right.children.len()).find(|right_index| {
-            !right_used[*right_index] && right.children[*right_index].kind == left_child.kind
-        }) else {
+        let Some(right_index) = paired_right[left_index] else {
             continue;
         };
-        right_used[right_index] = true;
+        let left_child = &left.children[left_index];
         let right_child = &right.children[right_index];
         let left_child_path = format!("{left_path}/{}[{}]", left_child.kind, left_index);
         let right_child_path = format!("{right_path}/{}[{}]", right_child.kind, right_index);
         let already_moved = moves
             .iter()
             .any(|m| path_under(&left_child_path, &m.left_path));
-        if !already_moved
-            && left_child_path != right_child_path
-            && node_similarity(left_child, right_child) >= 50
-        {
+        let similarity =
+            token_similarity(&left_meaningful[left_index], &right_meaningful[right_index]);
+        if !already_moved && left_child_path != right_child_path && similarity >= 50 {
             moves.push(GraphMove {
                 left_path: left_child_path.clone(),
                 right_path: right_child_path.clone(),
                 text: truncate(&node_text(left_child), 200),
-                depth,
+                depth: depth + 1,
                 node_count: left_child.node_count(),
                 exact: false,
             });
@@ -846,11 +915,9 @@ fn node_text(node: &SyntaxNode) -> String {
     text.trim().to_string()
 }
 
-fn node_similarity(left: &SyntaxNode, right: &SyntaxNode) -> usize {
-    let left_tokens = leaf_tokens(left);
-    let right_tokens = leaf_tokens(right);
+fn token_similarity(left_tokens: &[String], right_tokens: &[String]) -> usize {
     let max_len = left_tokens.len().max(right_tokens.len()).max(1);
-    multiset_intersection(&left_tokens, &right_tokens) * 100 / max_len
+    multiset_intersection(left_tokens, right_tokens) * 100 / max_len
 }
 
 fn append_node_text(node: &SyntaxNode, out: &mut String) {
@@ -1034,15 +1101,19 @@ fn align_children(
         return align_children_myers(left, right);
     }
 
+    let left_tokens: Vec<Vec<String>> = left.iter().map(meaningful_leaf_tokens).collect();
     let right_tokens: Vec<Vec<String>> = right.iter().map(meaningful_leaf_tokens).collect();
+    let left_signatures: Vec<String> = left.iter().map(signature).collect();
+    let right_signatures: Vec<String> = right.iter().map(signature).collect();
     let mut scores = vec![vec![-10_000i32; right.len()]; left.len()];
     for (left_index, left_node) in left.iter().enumerate() {
-        let left_tokens = meaningful_leaf_tokens(left_node);
         for (right_index, right_node) in right.iter().enumerate() {
             scores[left_index][right_index] = node_match_score_with_tokens(
                 left_node,
                 right_node,
-                &left_tokens,
+                &left_signatures[left_index],
+                &right_signatures[right_index],
+                &left_tokens[left_index],
                 &right_tokens[right_index],
             );
         }
@@ -1220,17 +1291,22 @@ fn hungarian_assignment(cost: &[Vec<i64>]) -> Vec<usize> {
 fn node_match_score_with_tokens(
     left: &SyntaxNode,
     right: &SyntaxNode,
+    left_signature: &str,
+    right_signature: &str,
     left_tokens: &[String],
     right_tokens: &[String],
 ) -> i32 {
     if left.kind != right.kind {
         return -10_000;
     }
-    if signature(left) == signature(right) {
-        return 12;
-    }
     if left.is_leaf() && right.is_leaf() {
-        return 5;
+        // Leaf signatures intentionally ignore text so parents can align
+        // same-kind leaves, but exact text matches must still win over
+        // arbitrary same-kind pairings.
+        return if left.text == right.text { 12 } else { 5 };
+    }
+    if left_signature == right_signature {
+        return 12;
     }
     let max_len = left_tokens.len().max(right_tokens.len());
     if max_len == 0 {

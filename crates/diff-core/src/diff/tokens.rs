@@ -90,41 +90,48 @@ pub fn tokenize(
         .parse(source, None)
         .ok_or_else(|| "tree-sitter returned no tree".to_string())?;
 
-    let mut tokens = Vec::new();
-    collect_tokens(tree.root_node(), source.as_bytes(), options, &mut tokens);
-    if tokens.len() > options.max_tokens {
-        return Err(format!(
-            "token limit exceeded ({} > {})",
-            tokens.len(),
-            options.max_tokens
-        ));
-    }
-    Ok(tokens)
+    collect_tokens(tree.root_node(), source.as_bytes(), options)
 }
 
 fn collect_tokens(
-    node: tree_sitter::Node<'_>,
+    root: tree_sitter::Node<'_>,
     source: &[u8],
     options: TokenizeOptions,
-    out: &mut Vec<Token>,
-) {
-    if options.ignore_comments && node.kind().contains("comment") {
-        return;
-    }
-    if node.child_count() == 0 {
-        let kind = node.kind();
-        let text = node.utf8_text(source).unwrap_or("").trim();
-        if !text.is_empty() {
-            out.push(Token {
-                text: text.to_string(),
-                kind: kind.to_string(),
-            });
+) -> std::result::Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        let ignored = options.ignore_comments && node.kind().contains("comment");
+        if !ignored {
+            if node.child_count() == 0 {
+                let kind = node.kind();
+                let text = node.utf8_text(source).unwrap_or("").trim();
+                if !text.is_empty() {
+                    if tokens.len() >= options.max_tokens {
+                        return Err(format!(
+                            "token limit exceeded ({} > {})",
+                            tokens.len() + 1,
+                            options.max_tokens
+                        ));
+                    }
+                    tokens.push(Token {
+                        text: text.to_string(),
+                        kind: kind.to_string(),
+                    });
+                }
+            } else if cursor.goto_first_child() {
+                continue;
+            }
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_tokens(child, source, options, out);
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return Ok(tokens);
+            }
+        }
     }
 }
 

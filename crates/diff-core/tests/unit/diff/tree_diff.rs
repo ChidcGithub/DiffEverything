@@ -445,3 +445,103 @@ fn comments_can_be_ignored() {
     let diff = compare_trees("rust", &left, &right, 100);
     assert!(diff.chunks.is_empty());
 }
+
+#[test]
+fn aligns_inserted_leaf_by_content_instead_of_position() {
+    let left = rust("fn main() { call(a, b); }");
+    let right = rust("fn main() { call(a, x, b); }");
+    let diff = compare_trees("rust", &left, &right, 100);
+    assert_eq!(diff.modified_nodes, 0, "{:?}", diff.chunks);
+    assert_eq!(diff.removed_nodes, 0, "{:?}", diff.chunks);
+    assert!(diff.added_nodes > 0, "{:?}", diff.chunks);
+    assert!(
+        diff.chunks.iter().all(|chunk| chunk.tag == TreeTag::Added),
+        "{:?}",
+        diff.chunks
+    );
+}
+
+#[test]
+fn graph_mode_reports_moved_node_at_its_own_depth() {
+    let left = rust("fn main() { foo(); bar(); baz(); }");
+    let right = rust("fn main() { baz(); foo(); bar(); }");
+    let diff = compare_trees_graph("rust", &left, &right, 100);
+    let moved = diff
+        .chunks
+        .iter()
+        .find(|chunk| chunk.tag == TreeTag::Moved && chunk.text.contains("baz"))
+        .unwrap_or_else(|| panic!("missing moved chunk: {:?}", diff.chunks));
+    assert_eq!(moved.depth, 3, "{:?}", diff.chunks);
+}
+
+#[test]
+fn graph_mode_does_not_move_unrelated_same_kind_calls() {
+    let left = rust("fn main() { foo(); bar(); }");
+    let right = rust("fn main() { bar(); baz(); }");
+    let diff = compare_trees_graph("rust", &left, &right, 100);
+    assert_eq!(diff.moved_nodes, 0, "{diff:?}");
+    assert!(
+        diff.added_nodes + diff.removed_nodes + diff.modified_nodes > 0,
+        "{diff:?}"
+    );
+    assert!(!diff.chunks.is_empty(), "{diff:?}");
+    assert!(
+        diff.chunks.iter().all(|chunk| chunk.tag != TreeTag::Moved),
+        "{diff:?}"
+    );
+}
+
+#[test]
+fn graph_mode_pairs_reordered_modified_statements_by_content() {
+    let left = rust("fn main() { alpha + beta; gamma * delta; }");
+    let right = rust("fn main() { gamma * delta2; alpha - beta; }");
+    let diff = compare_trees_graph("rust", &left, &right, 100);
+    let moved: Vec<_> = diff
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.tag == TreeTag::Moved)
+        .collect();
+    assert_eq!(moved.len(), 2, "{:?}", diff.chunks);
+    assert!(
+        moved.iter().any(|chunk| chunk.text.contains("alpha")),
+        "{:?}",
+        diff.chunks
+    );
+    assert!(
+        moved.iter().any(|chunk| chunk.text.contains("gamma")),
+        "{:?}",
+        diff.chunks
+    );
+    assert!(diff.moved_nodes > 0, "{:?}", diff.chunks);
+}
+
+#[test]
+fn graph_mode_counts_omitted_chunks_when_truncated() {
+    let left = rust("fn main() { let alpha = 1; let beta = 2; }");
+    let right = rust("fn main() { let alpha = 9; let beta = 8; }");
+    let full = compare_trees_graph("rust", &left, &right, 100);
+    assert!(!full.truncated);
+    assert!(full.modified_nodes >= 2, "{:?}", full);
+    let capped = compare_trees_graph("rust", &left, &right, 1);
+    assert!(capped.truncated);
+    assert_eq!(capped.chunks.len(), 1);
+    assert_eq!(capped.added_nodes, full.added_nodes);
+    assert_eq!(capped.removed_nodes, full.removed_nodes);
+    assert_eq!(capped.modified_nodes, full.modified_nodes);
+    assert_eq!(capped.moved_nodes, full.moved_nodes);
+}
+
+#[test]
+fn graph_mode_counts_moves_when_chunk_cap_is_zero() {
+    let left = rust("fn main() { foo(); bar(); baz(); }");
+    let right = rust("fn main() { baz(); foo(); bar(); }");
+    let full = compare_trees_graph("rust", &left, &right, 100);
+    assert!(full.moved_nodes > 0, "{:?}", full);
+    let capped = compare_trees_graph("rust", &left, &right, 0);
+    assert!(capped.truncated);
+    assert!(capped.chunks.is_empty());
+    assert_eq!(capped.added_nodes, full.added_nodes);
+    assert_eq!(capped.removed_nodes, full.removed_nodes);
+    assert_eq!(capped.modified_nodes, full.modified_nodes);
+    assert_eq!(capped.moved_nodes, full.moved_nodes);
+}

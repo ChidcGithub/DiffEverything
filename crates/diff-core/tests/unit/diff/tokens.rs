@@ -75,3 +75,57 @@ fn ignores_comments_when_requested() {
     .unwrap();
     assert!(!tokens.iter().any(|token| token.kind.contains("comment")));
 }
+
+#[test]
+fn enforces_token_limit_at_the_boundary_while_collecting() {
+    let source = "fn main() { let value = 1; let other = 2; }";
+    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let all = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    assert!(all.len() > 4);
+    let exact = tokenize(
+        source,
+        &language,
+        TokenizeOptions {
+            ignore_comments: false,
+            max_tokens: all.len(),
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.len(), all.len());
+    let limit = all.len() - 1;
+    let error = tokenize(
+        source,
+        &language,
+        TokenizeOptions {
+            ignore_comments: false,
+            max_tokens: limit,
+        },
+    )
+    .err()
+    .expect("token limit should be exceeded");
+    assert_eq!(
+        error,
+        format!("token limit exceeded ({} > {limit})", all.len())
+    );
+    let zero = tokenize(
+        "fn main() {}",
+        &language,
+        TokenizeOptions {
+            ignore_comments: false,
+            max_tokens: 0,
+        },
+    )
+    .err()
+    .expect("zero token limit should reject tokens");
+    assert_eq!(zero, "token limit exceeded (1 > 0)");
+    let empty = tokenize(
+        "",
+        &language,
+        TokenizeOptions {
+            ignore_comments: false,
+            max_tokens: 0,
+        },
+    )
+    .unwrap();
+    assert!(empty.is_empty());
+}
