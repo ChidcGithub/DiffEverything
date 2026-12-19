@@ -46,7 +46,12 @@ pub fn compare_tables_with_options(
     let input_row_limit = max_rows.saturating_mul(64).max(10_000);
     let left_table = parse_table(left, format, input_row_limit)?;
     let right_table = parse_table(right, format, input_row_limit)?;
-    let ignored: BTreeSet<&str> = options.ignore_columns.iter().map(String::as_str).collect();
+    let ignored: BTreeSet<&str> = options
+        .ignore_columns
+        .iter()
+        .map(|column| column.trim())
+        .filter(|column| !column.is_empty())
+        .collect();
 
     let left_headers: BTreeSet<&String> = left_table.headers.iter().collect();
     let right_headers: BTreeSet<&String> = right_table.headers.iter().collect();
@@ -253,7 +258,9 @@ fn detect_column_moves(
     if common_left == common_right {
         return Vec::new();
     }
-    let kept_names = lcs_names(&common_left, &common_right);
+    let Some(kept_names) = lcs_names(&common_left, &common_right) else {
+        return Vec::new();
+    };
     let kept: BTreeSet<&str> = kept_names.iter().map(String::as_str).collect();
     let left_positions: BTreeMap<&str, usize> = left_headers
         .iter()
@@ -278,12 +285,12 @@ fn detect_column_moves(
         .collect()
 }
 
-fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
+fn lcs_names(left: &[String], right: &[String]) -> Option<Vec<String>> {
     // Column counts are attacker-controlled and have no explicit limit.
     // Skip move detection rather than allocating a quadratic table for a
     // pathological header row.
     if left.len().saturating_mul(right.len()) > 4_000_000 {
-        return Vec::new();
+        return None;
     }
     let mut table = vec![vec![0usize; right.len() + 1]; left.len() + 1];
     for left_index in (0..left.len()).rev() {
@@ -308,7 +315,7 @@ fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
             right_index += 1;
         }
     }
-    kept
+    Some(kept)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,15 +329,22 @@ fn compare_unaligned_rows(
     rows: &mut Vec<TableRowChange>,
     truncated: &mut bool,
 ) {
+    // Signatures describe only the compared cells (common non-ignored columns
+    // and unnamed trailing fields) in a canonical column order, with
+    // length-prefixed fields so cell contents cannot forge a boundary.
+    let extra_start = left_table
+        .column_index
+        .len()
+        .max(right_table.column_index.len());
     let left_signatures: Vec<String> = left_table
         .rows
         .iter()
-        .map(|row| row_signature(row))
+        .map(|row| row_signature(row, common_columns, &left_table.column_index, extra_start))
         .collect();
     let right_signatures: Vec<String> = right_table
         .rows
         .iter()
-        .map(|row| row_signature(row))
+        .map(|row| row_signature(row, common_columns, &right_table.column_index, extra_start))
         .collect();
     if left_signatures.len().saturating_mul(right_signatures.len()) > 4_000_000 {
         compare_rows_positionally(
@@ -385,12 +399,55 @@ fn compare_unaligned_rows(
             moved.insert(candidate);
         }
     }
-    let unmatched_left: Vec<usize> = (0..left_signatures.len())
+    let mut unmatched_left: Vec<usize> = (0..left_signatures.len())
         .filter(|index| left_match[*index].is_none())
         .collect();
-    let unmatched_right: Vec<usize> = (0..right_signatures.len())
+    let mut unmatched_right: Vec<usize> = (0..right_signatures.len())
         .filter(|index| right_match[*index].is_none())
         .collect();
+    // Exact LCS/move alignment leaves truly inserted, removed or modified rows.
+    // Pair the most similar leftover rows first so inserting one row no longer
+    // shifts every following modified row into a misleading comparison.
+    const MAX_SIMILARITY_PAIRS: usize = 250_000;
+    const MAX_SIMILARITY_WORK: usize = 4_000_000;
+    let pair_count = unmatched_left.len().saturating_mul(unmatched_right.len());
+    let compared_columns = common_columns.len().max(1);
+    if pair_count > 0
+        && pair_count <= MAX_SIMILARITY_PAIRS
+        && pair_count.saturating_mul(compared_columns) <= MAX_SIMILARITY_WORK
+    {
+        let mut candidates = Vec::new();
+        for &left_row in &unmatched_left {
+            for &right_row in &unmatched_right {
+                let score = row_similarity(
+                    &left_table.rows[left_row],
+                    &right_table.rows[right_row],
+                    common_columns,
+                    &left_table.column_index,
+                    &right_table.column_index,
+                    tolerance,
+                );
+                if score > 0 {
+                    candidates.push((score, left_row, right_row));
+                }
+            }
+        }
+        candidates.sort_unstable_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        for (_, left_row, right_row) in candidates {
+            if left_match[left_row].is_none() && right_match[right_row].is_none() {
+                left_match[left_row] = Some(right_row);
+                right_match[right_row] = Some(left_row);
+            }
+        }
+        unmatched_left.retain(|index| left_match[*index].is_none());
+        unmatched_right.retain(|index| right_match[*index].is_none());
+    }
     for (left_row, right_row) in unmatched_left.iter().zip(unmatched_right.iter()) {
         left_match[*left_row] = Some(*right_row);
         right_match[*right_row] = Some(*left_row);
@@ -531,8 +588,75 @@ fn compare_rows_positionally(
     }
 }
 
-fn row_signature(row: &[String]) -> String {
-    row.join("\u{1f}")
+fn row_signature(
+    row: &[String],
+    columns: &[String],
+    index: &BTreeMap<String, usize>,
+    extra_start: usize,
+) -> String {
+    let mut signature = String::new();
+    for column in columns {
+        let value = index
+            .get(column)
+            .and_then(|position| row.get(*position))
+            .map(String::as_str)
+            .unwrap_or("");
+        push_signature_field(&mut signature, value);
+    }
+    // Trailing empty extra fields compare equal to missing fields; normalize
+    // them away so both shapes share a signature.
+    let start = extra_start.min(row.len());
+    let extra_end = row[start..]
+        .iter()
+        .rposition(|value| !value.is_empty())
+        .map(|offset| start + offset + 1)
+        .unwrap_or(start);
+    for value in &row[start..extra_end] {
+        push_signature_field(&mut signature, value);
+    }
+    signature
+}
+
+fn push_signature_field(signature: &mut String, value: &str) {
+    signature.push_str(&value.len().to_string());
+    signature.push(':');
+    signature.push_str(value);
+}
+
+fn row_similarity(
+    left_row: &[String],
+    right_row: &[String],
+    columns: &[String],
+    left_index: &BTreeMap<String, usize>,
+    right_index: &BTreeMap<String, usize>,
+    tolerance: f64,
+) -> usize {
+    let mut equal = 0;
+    for column in columns {
+        let left_value = left_index
+            .get(column)
+            .and_then(|index| left_row.get(*index))
+            .map(String::as_str)
+            .unwrap_or("");
+        let right_value = right_index
+            .get(column)
+            .and_then(|index| right_row.get(*index))
+            .map(String::as_str)
+            .unwrap_or("");
+        if values_equal(left_value, right_value, tolerance) {
+            equal += 1;
+        }
+    }
+    let extra_start = left_index.len().max(right_index.len());
+    let extra_end = left_row.len().max(right_row.len());
+    for index in extra_start..extra_end {
+        let left_value = left_row.get(index).map(String::as_str).unwrap_or("");
+        let right_value = right_row.get(index).map(String::as_str).unwrap_or("");
+        if values_equal(left_value, right_value, tolerance) {
+            equal += 1;
+        }
+    }
+    equal
 }
 
 fn push_row(
@@ -550,8 +674,9 @@ fn push_row(
 
 fn row_key(row: &[String], index: usize, fallback: usize) -> String {
     row.get(index)
+        .map(|value| value.trim())
         .filter(|value| !value.is_empty())
-        .cloned()
+        .map(str::to_string)
         .unwrap_or_else(|| format!("row {}", fallback + 1))
 }
 
@@ -566,24 +691,22 @@ fn changed_cells(
     let mut cells = Vec::new();
     // CSV rows may contain more fields than the header. Those fields have no
     // column name but they are still data: dropping them made `1,2,3` compare
-    // equal to `1,2` (and even to `1,2,4`). Compare equal-width headers
-    // positionally beyond the named columns and label the extra cells.
-    let left_width = left_index.len();
-    let right_width = right_index.len();
-    if left_width == right_width {
-        let extra = left_row.len().max(right_row.len());
-        for index in left_width..extra {
-            let left_value = left_row.get(index).cloned().unwrap_or_default();
-            let right_value = right_row.get(index).cloned().unwrap_or_default();
-            if !values_equal(&left_value, &right_value, tolerance) {
-                cells.push(CellChange {
-                    column: format!("column {}", index + 1),
-                    left: Some(left_value),
-                    right: Some(right_value),
-                    left_formula: None,
-                    right_formula: None,
-                });
-            }
+    // equal to `1,2` (and even to `1,2,4`). Fields beyond both header widths
+    // are positionally comparable even when the headers themselves differ in
+    // width because of an added or removed column.
+    let extra_start = left_index.len().max(right_index.len());
+    let extra = left_row.len().max(right_row.len());
+    for index in extra_start..extra {
+        let left_value = left_row.get(index).cloned().unwrap_or_default();
+        let right_value = right_row.get(index).cloned().unwrap_or_default();
+        if !values_equal(&left_value, &right_value, tolerance) {
+            cells.push(CellChange {
+                column: format!("column {}", index + 1),
+                left: Some(left_value),
+                right: Some(right_value),
+                left_formula: None,
+                right_formula: None,
+            });
         }
     }
     for column in columns {
@@ -614,11 +737,11 @@ fn values_equal(left: &str, right: &str, tolerance: f64) -> bool {
     if left == right {
         return true;
     }
-    if tolerance <= 0.0 {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
         return false;
     }
     match (left.trim().parse::<f64>(), right.trim().parse::<f64>()) {
-        (Ok(left), Ok(right)) => (left - right).abs() <= tolerance,
+        (Ok(left), Ok(right)) => left == right || (left - right).abs() <= tolerance,
         _ => false,
     }
 }
@@ -743,17 +866,47 @@ fn unique_headers(headers: Vec<String>) -> Vec<String> {
 }
 
 fn detect_delimiter(bytes: &[u8], format: &str) -> u8 {
-    if format == "tsv" {
+    if format.eq_ignore_ascii_case("tsv") {
         return b'\t';
     }
-    let first_line = bytes
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
+    const CANDIDATES: [u8; 4] = *b",\t;|";
+    let mut counts = [0usize; CANDIDATES.len()];
+    let mut field_start = true;
+    let mut in_quotes = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_quotes {
+            if byte == b'"' {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 2;
+                    continue;
+                }
+                in_quotes = false;
+            }
+            index += 1;
+            continue;
+        }
+        if field_start && byte == b'"' {
+            in_quotes = true;
+            field_start = false;
+            index += 1;
+            continue;
+        }
+        if byte == b'\n' || byte == b'\r' {
+            break;
+        }
+        if let Some(position) = CANDIDATES.iter().position(|candidate| *candidate == byte) {
+            counts[position] += 1;
+            field_start = true;
+        } else {
+            field_start = false;
+        }
+        index += 1;
+    }
     let mut best = b',';
     let mut best_count = 0;
-    for candidate in *b",\t;|" {
-        let count = first_line.iter().filter(|byte| **byte == candidate).count();
+    for (candidate, count) in CANDIDATES.into_iter().zip(counts) {
         if count > best_count {
             best_count = count;
             best = candidate;
