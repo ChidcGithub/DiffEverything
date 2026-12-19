@@ -4,9 +4,14 @@ use base64::Engine;
 #[cfg(feature = "pdf-report")]
 use printpdf::{Mm, Op, PdfDocument, PdfPage, PdfSaveOptions, Pt, RawImage, XObjectTransform};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Upper bound for `pdftoppm -r` so a typo or untrusted option cannot ask
+/// poppler to allocate a multi-gigabyte bitmap per page.
+const MAX_PDF_RENDER_DPI: u32 = 600;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PdfVisualOptions {
@@ -100,6 +105,20 @@ impl PdfVisualReport {
     }
 }
 
+pub(crate) fn validate_render_limits(dpi: u32, max_pages: usize) -> Result<()> {
+    if dpi == 0 || dpi > MAX_PDF_RENDER_DPI {
+        return Err(DiffError::Invalid(format!(
+            "PDF render DPI must be between 1 and {MAX_PDF_RENDER_DPI} (got {dpi})"
+        )));
+    }
+    if max_pages == 0 {
+        return Err(DiffError::Invalid(
+            "PDF max pages must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_visual_output_dir(output_dir: &Path) -> Result<PathBuf> {
     if output_dir.exists() {
         if !output_dir.is_dir() {
@@ -109,16 +128,15 @@ fn prepare_visual_output_dir(output_dir: &Path) -> Result<PathBuf> {
             )));
         }
         if fs::read_dir(output_dir)?.next().is_some() {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default();
-            for attempt in 0..100u32 {
-                let candidate =
-                    output_dir.join(format!("run-{stamp}-{}-{attempt}", std::process::id()));
-                if !candidate.exists() {
-                    fs::create_dir_all(&candidate)?;
-                    return Ok(candidate);
+            // Pick the lowest free `run-N` child atomically. This stays
+            // deterministic for a given directory state, while `create_dir`
+            // prevents two concurrent runs from selecting the same child.
+            for index in 1u64..=1_000_000 {
+                let candidate = output_dir.join(format!("run-{index}"));
+                match fs::create_dir(&candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
                 }
             }
             return Err(DiffError::Invalid(format!(
@@ -138,7 +156,8 @@ pub fn visual_pdf_diff(
     output_dir: &Path,
     options: &PdfVisualOptions,
 ) -> Result<PdfVisualReport> {
-    if !options.pdftoppm.exists() {
+    validate_render_limits(options.dpi, options.max_pages)?;
+    if !options.pdftoppm.is_file() {
         return Err(DiffError::Invalid(format!(
             "pdftoppm not found at {}",
             options.pdftoppm.display()
@@ -151,7 +170,7 @@ pub fn visual_pdf_diff(
             "could not determine PDF page count".to_string(),
         ));
     }
-    let max_pages = options.max_pages.min(left_pages.max(right_pages)).max(1);
+    let max_pages = options.max_pages.min(left_pages.max(right_pages));
 
     // Never delete a user-supplied directory: it may contain the input PDFs
     // or unrelated work. If it already has content, write this run into a
@@ -259,8 +278,13 @@ pub fn render_pdf_pages(
     dpi: u32,
     max_pages: usize,
 ) -> Result<Vec<PathBuf>> {
+    validate_render_limits(dpi, max_pages)?;
     fs::create_dir_all(output_dir)?;
+    remove_stale_rendered_pages(output_dir)?;
     let prefix = output_dir.join("page");
+    // `--no-limits` represents the page cap as usize::MAX, which overflows
+    // pdftoppm's integer `-l` option. Clamp to the largest supported page.
+    let last_page = max_pages.min(i32::MAX as usize);
     let output = Command::new(pdftoppm)
         .arg("-png")
         .arg("-r")
@@ -268,7 +292,7 @@ pub fn render_pdf_pages(
         .arg("-f")
         .arg("1")
         .arg("-l")
-        .arg(max_pages.to_string())
+        .arg(last_page.to_string())
         .arg(pdf)
         .arg(&prefix)
         .output()
@@ -277,7 +301,7 @@ pub fn render_pdf_pages(
         return Err(DiffError::Invalid(format!(
             "pdftoppm failed for {}: {}",
             pdf.display(),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
 
@@ -285,14 +309,40 @@ pub fn render_pdf_pages(
     for entry in fs::read_dir(output_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("png") {
-            pages.push(path);
+        if let Some(number) = rendered_page_number(&path) {
+            pages.push((number, path));
         }
     }
-    pages.sort_by_key(|path| page_number(path).unwrap_or(u32::MAX));
-    Ok(pages)
+    pages.sort_by_key(|(number, _)| *number);
+    Ok(pages.into_iter().map(|(_, path)| path).collect())
 }
 
+/// Remove page images left by an earlier run in the same directory so a
+/// retry cannot mix old pages with newly rendered ones.
+fn remove_stale_rendered_pages(output_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(output_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if rendered_page_number(&path).is_some() && path.is_file() {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn rendered_page_number(path: &Path) -> Option<u32> {
+    if path.extension().and_then(|extension| extension.to_str()) != Some("png") {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let suffix = stem.strip_prefix("page-")?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
+#[cfg(test)]
 fn page_number(path: &Path) -> Option<u32> {
     path.file_stem()?
         .to_string_lossy()
@@ -348,7 +398,7 @@ fn write_vector_report(left_pdf: &Path, pages: &[PdfPageDiff], report_path: &Pat
         DiffError::Invalid(format!("cannot load PDF for vector report: {error}"))
     })?;
     let page_ids: Vec<lopdf::ObjectId> = document.get_pages().values().copied().collect();
-    let page_sizes = pdf_page_sizes(&document, &page_ids);
+    let page_geometries = pdf_page_geometries(&document, &page_ids);
 
     for (index, page) in pages.iter().enumerate() {
         let Some(page_id) = page_ids.get(index).copied() else {
@@ -357,14 +407,22 @@ fn write_vector_report(left_pdf: &Path, pages: &[PdfPageDiff], report_path: &Pat
         let left_pixels = image::open(&page.left_image)?.to_rgba8();
         let right_pixels = image::open(&page.right_image)?.to_rgba8();
         let rectangles = crate::diff::image::diff_rectangles(&left_pixels, &right_pixels, 12);
-        let (page_width, page_height) = page_sizes.get(index).copied().unwrap_or((595.0, 842.0));
-        let content = vector_rectangles(
+        if rectangles.is_empty() {
+            continue;
+        }
+        let geometry = page_geometries
+            .get(index)
+            .copied()
+            .unwrap_or(PdfPageGeometry::FALLBACK);
+        let content = vector_rectangles_for_page(
             &rectangles,
             left_pixels.width(),
             left_pixels.height(),
-            page_width,
-            page_height,
+            &geometry,
         );
+        if !content.contains(" re S") {
+            continue;
+        }
         document
             .add_page_contents(page_id, content.into_bytes())
             .map_err(|error| DiffError::Invalid(format!("cannot add PDF overlay: {error}")))?;
@@ -376,39 +434,154 @@ fn write_vector_report(left_pdf: &Path, pages: &[PdfPageDiff], report_path: &Pat
     Ok(())
 }
 
-fn pdf_page_sizes(document: &lopdf::Document, page_ids: &[lopdf::ObjectId]) -> Vec<(f32, f32)> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PdfPageGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    /// Clockwise page rotation in degrees: 0, 90, 180 or 270.
+    rotation: u16,
+}
+
+impl PdfPageGeometry {
+    const FALLBACK: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 595.0,
+        height: 842.0,
+        rotation: 0,
+    };
+
+    fn is_valid(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+fn pdf_page_geometries(
+    document: &lopdf::Document,
+    page_ids: &[lopdf::ObjectId],
+) -> Vec<PdfPageGeometry> {
     page_ids
         .iter()
-        .map(|page_id| {
-            document
-                .get_object(*page_id)
-                .ok()
-                .and_then(|object| object.as_dict().ok())
-                .and_then(|dictionary| dictionary.get(b"MediaBox").ok())
-                .and_then(|object| object.as_array().ok())
-                .and_then(|values| {
-                    if values.len() != 4 {
-                        return None;
-                    }
-                    let numbers: Vec<f32> = values
-                        .iter()
-                        .map(|value| {
-                            value
-                                .as_float()
-                                .or_else(|_| value.as_i64().map(|value| value as f32))
-                                .ok()
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    Some((
-                        (numbers[2] - numbers[0]).abs(),
-                        (numbers[3] - numbers[1]).abs(),
-                    ))
-                })
-                .unwrap_or((595.0, 842.0))
-        })
+        .map(|page_id| pdf_page_geometry(document, *page_id))
         .collect()
 }
 
+#[cfg(test)]
+fn pdf_page_sizes(document: &lopdf::Document, page_ids: &[lopdf::ObjectId]) -> Vec<(f32, f32)> {
+    pdf_page_geometries(document, page_ids)
+        .into_iter()
+        .map(|geometry| (geometry.width, geometry.height))
+        .collect()
+}
+
+fn inherited_page_value<'a>(
+    document: &'a lopdf::Document,
+    page_id: lopdf::ObjectId,
+    key: &[u8],
+) -> Option<&'a lopdf::Object> {
+    let mut current = Some(page_id);
+    let mut seen = BTreeSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let Ok(dictionary) = document.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(value) = dictionary.get(key)
+            && !matches!(value, lopdf::Object::Null)
+        {
+            return Some(value);
+        }
+        current = dictionary
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+fn resolve_page_box(
+    document: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+    key: &[u8],
+) -> Option<[f32; 4]> {
+    let value = inherited_page_value(document, page_id, key)?;
+    let (_, object) = document.dereference(value).ok()?;
+    let array = object.as_array().ok()?;
+    if array.len() != 4 {
+        return None;
+    }
+    let mut numbers = [0.0f32; 4];
+    for (slot, item) in numbers.iter_mut().zip(array.iter()) {
+        let (_, resolved) = document.dereference(item).ok()?;
+        let number = resolved.as_float().ok()?;
+        if !number.is_finite() {
+            return None;
+        }
+        *slot = number;
+    }
+    Some(numbers)
+}
+
+fn resolve_page_rotation(document: &lopdf::Document, page_id: lopdf::ObjectId) -> u16 {
+    let Some(value) = inherited_page_value(document, page_id, b"Rotate") else {
+        return 0;
+    };
+    let Some((_, object)) = document.dereference(value).ok() else {
+        return 0;
+    };
+    let rotation = object
+        .as_float()
+        .ok()
+        .map(|value| value.round() as i64)
+        .unwrap_or(0);
+    match rotation.rem_euclid(360) {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+fn pdf_page_geometry(document: &lopdf::Document, page_id: lopdf::ObjectId) -> PdfPageGeometry {
+    // poppler `pdftoppm` renders the media box by default, so the overlay
+    // geometry must follow the inherited MediaBox (falling back to CropBox
+    // for malformed PDFs that omit it).
+    let page_box = resolve_page_box(document, page_id, b"MediaBox")
+        .or_else(|| resolve_page_box(document, page_id, b"CropBox"));
+    let rotation = resolve_page_rotation(document, page_id);
+    let Some([x1, y1, x2, y2]) = page_box else {
+        return PdfPageGeometry {
+            rotation,
+            ..PdfPageGeometry::FALLBACK
+        };
+    };
+    let geometry = PdfPageGeometry {
+        x: x1.min(x2),
+        y: y1.min(y2),
+        width: (x2 - x1).abs(),
+        height: (y2 - y1).abs(),
+        rotation,
+    };
+    if geometry.is_valid() {
+        geometry
+    } else {
+        PdfPageGeometry {
+            rotation,
+            ..PdfPageGeometry::FALLBACK
+        }
+    }
+}
+
+/// Backwards-compatible helper without origin/rotation metadata.
+#[cfg(test)]
 fn vector_rectangles(
     rectangles: &[crate::model::BoundingBox],
     image_width: u32,
@@ -416,19 +589,89 @@ fn vector_rectangles(
     page_width: f32,
     page_height: f32,
 ) -> String {
+    vector_rectangles_for_page(
+        rectangles,
+        image_width,
+        image_height,
+        &PdfPageGeometry {
+            x: 0.0,
+            y: 0.0,
+            width: page_width,
+            height: page_height,
+            rotation: 0,
+        },
+    )
+}
+
+fn vector_rectangles_for_page(
+    rectangles: &[crate::model::BoundingBox],
+    image_width: u32,
+    image_height: u32,
+    geometry: &PdfPageGeometry,
+) -> String {
     use std::fmt::Write;
     let mut content = String::from("q\n1 0 0 RG\n1.5 w\n");
-    let scale_x = page_width / image_width.max(1) as f32;
-    let scale_y = page_height / image_height.max(1) as f32;
+    if image_width == 0 || image_height == 0 || !geometry.is_valid() {
+        content.push_str("Q\n");
+        return content;
+    }
+    let image_width = f64::from(image_width);
+    let image_height = f64::from(image_height);
+    let page_x = f64::from(geometry.x);
+    let page_y = f64::from(geometry.y);
+    let page_width = f64::from(geometry.width);
+    let page_height = f64::from(geometry.height);
+
     for rectangle in rectangles {
-        let x = rectangle.x as f32 * scale_x;
-        let y = page_height - (rectangle.y + rectangle.height) as f32 * scale_y;
-        let width = rectangle.width as f32 * scale_x;
-        let height = rectangle.height as f32 * scale_y;
-        let _ = writeln!(content, "{x} {y} {width} {height} re S");
+        let x0 = f64::from(rectangle.x).clamp(0.0, image_width);
+        let y0 = f64::from(rectangle.y).clamp(0.0, image_height);
+        let x1 = (f64::from(rectangle.x) + f64::from(rectangle.width)).clamp(0.0, image_width);
+        let y1 = (f64::from(rectangle.y) + f64::from(rectangle.height)).clamp(0.0, image_height);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        // Normalized displayed-image coordinates: x from the left, v from the
+        // bottom. Unrotate them into the PDF page's user-space box.
+        let dx0 = x0 / image_width;
+        let dx1 = x1 / image_width;
+        let dv0 = 1.0 - y1 / image_height;
+        let dv1 = 1.0 - y0 / image_height;
+        let (u0, u1, v0, v1) = match geometry.rotation {
+            90 => (1.0 - dv1, 1.0 - dv0, dx0, dx1),
+            180 => (1.0 - dx1, 1.0 - dx0, 1.0 - dv1, 1.0 - dv0),
+            270 => (dv0, dv1, 1.0 - dx1, 1.0 - dx0),
+            _ => (dx0, dx1, dv0, dv1),
+        };
+        let x = page_x + u0 * page_width;
+        let y = page_y + v0 * page_height;
+        let width = (u1 - u0) * page_width;
+        let height = (v1 - v0) * page_height;
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        let _ = writeln!(
+            content,
+            "{} {} {} {} re S",
+            pdf_number(x),
+            pdf_number(y),
+            pdf_number(width),
+            pdf_number(height)
+        );
     }
     content.push_str("Q\n");
     content
+}
+
+fn pdf_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if rounded == 0.0 {
+        return "0".to_string();
+    }
+    let text = format!("{rounded:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 #[cfg(feature = "pdf-report")]
