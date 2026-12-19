@@ -3,10 +3,28 @@ use std::collections::BTreeMap;
 
 const RES_XML_TYPE: u16 = 0x0003;
 const RES_STRING_POOL_TYPE: u16 = 0x0001;
+const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180;
 const RES_XML_START_NAMESPACE_TYPE: u16 = 0x0100;
+const RES_XML_END_NAMESPACE_TYPE: u16 = 0x0101;
 const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
 const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103;
 const NO_INDEX: u32 = u32::MAX;
+const MAX_XML_DEPTH: usize = 256;
+const XML_NODE_HEADER_SIZE: usize = 16;
+const MIN_ATTRIBUTE_SIZE: usize = 20;
+
+struct NamespaceDecl {
+    prefix_index: u32,
+    uri_index: u32,
+    prefix: String,
+    uri: String,
+}
+
+struct OpenElement {
+    element: Map<String, Value>,
+    name: String,
+    namespace: String,
+}
 
 /// Parse Android binary XML (`AndroidManifest.xml`) into a semantic tree.
 ///
@@ -14,40 +32,103 @@ const NO_INDEX: u32 = u32::MAX;
 /// formatted as strings so two manifests can be compared without depending on
 /// the binary string-pool layout.
 pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
-    if bytes.len() < 8 || u16::from_le_bytes([bytes[0], bytes[1]]) != RES_XML_TYPE {
+    if bytes.len() < 8 {
         return Err("invalid Android binary XML header".to_string());
     }
+    let file_type = u16_at(bytes, 0)?;
+    let file_header_size = u16_at(bytes, 2)? as usize;
+    let file_size = u32_at(bytes, 4)? as usize;
+    if file_type != RES_XML_TYPE || file_header_size < 8 || file_header_size > file_size {
+        return Err("invalid Android binary XML header".to_string());
+    }
+    if file_size > bytes.len() {
+        return Err("truncated Android binary XML chunk".to_string());
+    }
+    let data = &bytes[..file_size];
     let mut strings: Vec<String> = Vec::new();
-    let mut prefix_by_uri: BTreeMap<u32, String> = BTreeMap::new();
+    let mut resource_ids: Vec<u32> = Vec::new();
+    let mut active_namespaces: Vec<NamespaceDecl> = Vec::new();
     let mut namespaces: BTreeMap<String, String> = BTreeMap::new();
-    let mut stack: Vec<Map<String, Value>> = Vec::new();
+    let mut stack: Vec<OpenElement> = Vec::new();
     let mut roots: Vec<Value> = Vec::new();
 
-    let mut position = 8usize;
-    while position + 8 <= bytes.len() {
-        let chunk_type = u16_at(bytes, position)?;
-        let header_size = u16_at(bytes, position + 2)? as usize;
-        let size = u32_at(bytes, position + 4)? as usize;
-        if size < 8 || position + size > bytes.len() {
+    let mut position = file_header_size;
+    while position < data.len() {
+        if data.len() - position < 8 {
             return Err("truncated Android binary XML chunk".to_string());
         }
-        let chunk = &bytes[position..position + size];
+        let chunk_type = u16_at(data, position)?;
+        let chunk_header_size = u16_at(data, position + 2)? as usize;
+        let size = u32_at(data, position + 4)? as usize;
+        if chunk_header_size < 8 || size < chunk_header_size {
+            return Err("invalid Android binary XML chunk header".to_string());
+        }
+        let end = position
+            .checked_add(size)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "truncated Android binary XML chunk".to_string())?;
+        let chunk = &data[position..end];
         match chunk_type {
             RES_STRING_POOL_TYPE => {
                 strings = parse_string_pool(chunk)?;
+                resource_ids.clear();
+            }
+            RES_XML_RESOURCE_MAP_TYPE => {
+                let body = chunk
+                    .get(chunk_header_size..)
+                    .ok_or_else(|| "invalid Android resource map".to_string())?;
+                if body.len() % 4 != 0 {
+                    return Err("invalid Android resource map".to_string());
+                }
+                let mut ids = Vec::with_capacity(body.len() / 4);
+                for entry in body.as_chunks::<4>().0 {
+                    ids.push(u32::from_le_bytes(*entry));
+                }
+                resource_ids = ids;
             }
             RES_XML_START_NAMESPACE_TYPE => {
+                if chunk_header_size < XML_NODE_HEADER_SIZE || chunk.len() < 24 {
+                    return Err("invalid Android namespace header".to_string());
+                }
                 let prefix_index = u32_at(chunk, 16)?;
                 let uri_index = u32_at(chunk, 20)?;
                 let prefix = string_at(&strings, prefix_index);
                 let uri = string_at(&strings, uri_index);
                 if !prefix.is_empty() && !uri.is_empty() {
-                    namespaces.insert(prefix, uri);
-                    prefix_by_uri.insert(uri_index, string_at(&strings, prefix_index));
+                    namespaces.insert(prefix.clone(), uri.clone());
+                }
+                active_namespaces.push(NamespaceDecl {
+                    prefix_index,
+                    uri_index,
+                    prefix,
+                    uri,
+                });
+            }
+            RES_XML_END_NAMESPACE_TYPE => {
+                if chunk_header_size < XML_NODE_HEADER_SIZE || chunk.len() < 24 {
+                    return Err("invalid Android namespace header".to_string());
+                }
+                let prefix_index = u32_at(chunk, 16)?;
+                let uri_index = u32_at(chunk, 20)?;
+                let matching = active_namespaces
+                    .iter()
+                    .rposition(|namespace| {
+                        namespace.prefix_index == prefix_index && namespace.uri_index == uri_index
+                    })
+                    .or_else(|| {
+                        active_namespaces
+                            .iter()
+                            .rposition(|namespace| namespace.uri_index == uri_index)
+                    });
+                match matching {
+                    Some(index) => {
+                        active_namespaces.remove(index);
+                    }
+                    None => return Err("unbalanced Android XML namespace".to_string()),
                 }
             }
             RES_XML_START_ELEMENT_TYPE => {
-                if header_size < 16 {
+                if chunk_header_size < XML_NODE_HEADER_SIZE || chunk.len() < 36 {
                     return Err("invalid Android element header".to_string());
                 }
                 let ns_index = u32_at(chunk, 16)?;
@@ -59,63 +140,109 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
                 if name.is_empty() {
                     return Err("Android element without a name".to_string());
                 }
-                let mut attributes = Map::new();
-                let attributes_start = 16 + attribute_start;
-                for index in 0..attribute_count {
-                    let offset = attributes_start + index * attribute_size.max(20);
-                    if offset + 20 > chunk.len() {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err("Android XML nesting exceeds 256 levels".to_string());
+                }
+                let attributes_start = XML_NODE_HEADER_SIZE
+                    .checked_add(attribute_start)
+                    .ok_or_else(|| "invalid Android element attribute offset".to_string())?;
+                if attribute_count > 0 {
+                    if attribute_size < MIN_ATTRIBUTE_SIZE {
+                        return Err("invalid Android attribute size".to_string());
+                    }
+                    let attribute_bytes = attribute_count
+                        .checked_mul(attribute_size)
+                        .ok_or_else(|| "Android attribute table overflow".to_string())?;
+                    let attributes_end = attributes_start
+                        .checked_add(attribute_bytes)
+                        .ok_or_else(|| "Android attribute table overflow".to_string())?;
+                    if attributes_end > chunk.len() {
                         return Err("truncated Android attribute".to_string());
                     }
+                }
+                let mut attributes = Map::new();
+                for index in 0..attribute_count {
+                    let offset = index
+                        .checked_mul(attribute_size)
+                        .and_then(|relative| attributes_start.checked_add(relative))
+                        .ok_or_else(|| "Android attribute table overflow".to_string())?;
                     let attribute_ns = u32_at(chunk, offset)?;
-                    let attribute_name = string_at(&strings, u32_at(chunk, offset + 4)?);
+                    let attribute_name_index = u32_at(chunk, offset + 4)?;
                     let raw_value = u32_at(chunk, offset + 8)?;
                     let value_size = u16_at(chunk, offset + 12)? as usize;
                     if value_size < 8 {
-                        continue;
+                        return Err("invalid Android attribute value size".to_string());
                     }
                     let data_type = chunk[offset + 15];
                     let data = u32_at(chunk, offset + 16)?;
-                    let value = if raw_value != NO_INDEX {
-                        string_at(&strings, raw_value)
-                    } else {
+                    let value = if raw_value == NO_INDEX {
                         typed_value(&strings, data_type, data)
+                    } else {
+                        strings
+                            .get(raw_value as usize)
+                            .cloned()
+                            .unwrap_or_else(|| typed_value(&strings, data_type, data))
                     };
-                    let key = match prefix_by_uri.get(&attribute_ns) {
-                        Some(prefix) if !prefix.is_empty() => {
-                            format!("{prefix}:{attribute_name}")
-                        }
-                        _ => attribute_name,
-                    };
+                    let key = attribute_key(
+                        &strings,
+                        &resource_ids,
+                        &active_namespaces,
+                        attribute_ns,
+                        attribute_name_index,
+                    )?;
                     attributes.insert(key, Value::String(value));
                 }
+                let namespace = if ns_index == NO_INDEX {
+                    String::new()
+                } else {
+                    string_at(&strings, ns_index)
+                };
                 let mut element = Map::new();
-                element.insert("name".to_string(), Value::String(name));
+                element.insert("name".to_string(), Value::String(name.clone()));
                 if ns_index != NO_INDEX {
-                    element.insert(
-                        "namespace".to_string(),
-                        Value::String(string_at(&strings, ns_index)),
-                    );
+                    element.insert("namespace".to_string(), Value::String(namespace.clone()));
                 }
                 element.insert("attributes".to_string(), Value::Object(attributes));
                 element.insert("children".to_string(), Value::Array(Vec::new()));
-                stack.push(element);
+                stack.push(OpenElement {
+                    element,
+                    name,
+                    namespace,
+                });
             }
             RES_XML_END_ELEMENT_TYPE => {
-                let Some(element) = stack.pop() else {
+                if chunk_header_size < XML_NODE_HEADER_SIZE || chunk.len() < 24 {
+                    return Err("invalid Android element header".to_string());
+                }
+                let ns_index = u32_at(chunk, 16)?;
+                let name_index = u32_at(chunk, 20)?;
+                let Some(open) = stack.pop() else {
                     return Err("unbalanced Android XML element".to_string());
                 };
+                let end_name = string_at(&strings, name_index);
+                let end_namespace = if ns_index == NO_INDEX {
+                    String::new()
+                } else {
+                    string_at(&strings, ns_index)
+                };
+                if end_name != open.name || end_namespace != open.namespace {
+                    return Err("mismatched Android XML end element".to_string());
+                }
                 if let Some(parent) = stack.last_mut() {
-                    if let Some(children) = parent.get_mut("children").and_then(Value::as_array_mut)
+                    if let Some(children) = parent
+                        .element
+                        .get_mut("children")
+                        .and_then(Value::as_array_mut)
                     {
-                        children.push(Value::Object(element));
+                        children.push(Value::Object(open.element));
                     }
                 } else {
-                    roots.push(Value::Object(element));
+                    roots.push(Value::Object(open.element));
                 }
             }
             _ => {}
         }
-        position += size;
+        position = end;
     }
 
     if !stack.is_empty() {
@@ -133,17 +260,77 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
     }))
 }
 
+fn attribute_key(
+    strings: &[String],
+    resource_ids: &[u32],
+    active_namespaces: &[NamespaceDecl],
+    namespace_index: u32,
+    name_index: u32,
+) -> Result<String, String> {
+    let mut name = string_at(strings, name_index);
+    if name.is_empty() {
+        if let Some(id) = resource_ids.get(name_index as usize) {
+            name = format!("@0x{id:08x}");
+        } else {
+            return Err("Android attribute without a name".to_string());
+        }
+    }
+    if namespace_index == NO_INDEX {
+        return Ok(name);
+    }
+    let uri = string_at(strings, namespace_index);
+    if uri.is_empty() {
+        return Ok(name);
+    }
+    let prefix = active_namespaces
+        .iter()
+        .rev()
+        .find(|namespace| {
+            !namespace.prefix.is_empty()
+                && (namespace.uri_index == namespace_index || namespace.uri == uri)
+        })
+        .map(|namespace| namespace.prefix.as_str());
+    if let Some(prefix) = prefix {
+        return Ok(format!("{prefix}:{name}"));
+    }
+    Ok(format!("{{{uri}}}{name}"))
+}
+
 fn parse_string_pool(chunk: &[u8]) -> Result<Vec<String>, String> {
+    if chunk.len() < 28 {
+        return Err("invalid Android string pool header".to_string());
+    }
+    let header_size = u16_at(chunk, 2)? as usize;
+    if header_size < 28 || header_size > chunk.len() {
+        return Err("invalid Android string pool header".to_string());
+    }
     let string_count = u32_at(chunk, 8)? as usize;
+    if string_count == 0 {
+        return Ok(Vec::new());
+    }
     let flags = u32_at(chunk, 16)?;
     let strings_start = u32_at(chunk, 20)? as usize;
-    let offset_start = u16_at(chunk, 2)? as usize;
+    if strings_start < header_size || strings_start > chunk.len() {
+        return Err("invalid Android string pool data offset".to_string());
+    }
+    let offsets_size = string_count
+        .checked_mul(4)
+        .ok_or_else(|| "Android string pool table overflow".to_string())?;
+    let offsets_end = header_size
+        .checked_add(offsets_size)
+        .ok_or_else(|| "Android string pool table overflow".to_string())?;
+    if offsets_end > strings_start {
+        return Err("Android string pool table out of range".to_string());
+    }
     let utf8 = flags & 0x100 != 0;
     let mut strings = Vec::with_capacity(string_count);
     for index in 0..string_count {
-        let offset = u32_at(chunk, offset_start + index * 4)? as usize;
+        let offset = u32_at(chunk, header_size + index * 4)? as usize;
+        let start = strings_start
+            .checked_add(offset)
+            .ok_or_else(|| "Android string offset out of range".to_string())?;
         let data = chunk
-            .get(strings_start + offset..)
+            .get(start..)
             .ok_or_else(|| "Android string offset out of range".to_string())?;
         strings.push(if utf8 {
             decode_utf8_string(data)?
@@ -156,7 +343,10 @@ fn parse_string_pool(chunk: &[u8]) -> Result<Vec<String>, String> {
 
 fn decode_utf8_string(data: &[u8]) -> Result<String, String> {
     let (_, first) = decode_length(data, 1)?;
-    let (length, second) = decode_length(&data[first..], 1)?;
+    let remaining = data
+        .get(first..)
+        .ok_or_else(|| "truncated Android UTF-8 string".to_string())?;
+    let (length, second) = decode_length(remaining, 1)?;
     let start = first + second;
     let end = start
         .checked_add(length)
@@ -166,11 +356,15 @@ fn decode_utf8_string(data: &[u8]) -> Result<String, String> {
 }
 
 fn decode_utf16_string(data: &[u8]) -> Result<String, String> {
-    let (length, skip) = decode_length(data, 2)?;
-    let start = skip;
-    let bytes = length
+    let (length, start) = decode_length(data, 2)?;
+    let byte_length = length
         .checked_mul(2)
-        .and_then(|bytes| data.get(start..start + bytes))
+        .ok_or_else(|| "truncated Android UTF-16 string".to_string())?;
+    let end = start
+        .checked_add(byte_length)
+        .ok_or_else(|| "truncated Android UTF-16 string".to_string())?;
+    let bytes = data
+        .get(start..end)
         .ok_or_else(|| "truncated Android UTF-16 string".to_string())?;
     let mut units = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks(2) {
@@ -221,12 +415,56 @@ fn typed_value(strings: &[String], data_type: u8, data: u32) -> String {
         0x02 => format!("?0x{data:08x}"),
         0x03 => string_at(strings, data),
         0x04 => f32::from_bits(data).to_string(),
-        0x05 | 0x06 => format!("0x{data:08x}"),
-        0x10 => data.to_string(),
+        0x05 => format_complex_value(data, true),
+        0x06 => format_complex_value(data, false),
+        0x07 => format!("@dynamic/0x{data:08x}"),
+        0x08 => format!("?dynamic/0x{data:08x}"),
+        0x10 => (data as i32).to_string(),
         0x11 => format!("0x{data:x}"),
         0x12 => (data != 0).to_string(),
         0x1c..=0x1f => format!("#{data:08x}"),
         _ => format!("0x{data:08x}"),
+    }
+}
+
+fn format_complex_value(data: u32, is_dimension: bool) -> String {
+    const RADIX_MULTS: [f32; 4] = [
+        1.0 / 256.0,
+        1.0 / 32_768.0,
+        1.0 / 8_388_608.0,
+        1.0 / 2_147_483_648.0,
+    ];
+    const DIMENSION_UNITS: [&str; 8] = ["px", "dip", "sp", "pt", "in", "mm", "", ""];
+    const FRACTION_UNITS: [&str; 8] = ["%", "%p", "", "", "", "", "", ""];
+
+    let mantissa = (data & 0xffff_ff00) as i32;
+    let radix = ((data >> 4) & 0x3) as usize;
+    let unit = (data & 0xf) as usize;
+    let mut value = mantissa as f32 * RADIX_MULTS[radix];
+    let units = if is_dimension {
+        &DIMENSION_UNITS
+    } else {
+        value *= 100.0;
+        &FRACTION_UNITS
+    };
+    match units.get(unit) {
+        Some(suffix) if !suffix.is_empty() => format!("{}{suffix}", format_decimal(value)),
+        _ => {
+            let label = if is_dimension {
+                "dimension"
+            } else {
+                "fraction"
+            };
+            format!("{label}(0x{data:08x})")
+        }
+    }
+}
+
+fn format_decimal(value: f32) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        value.to_string()
     }
 }
 
@@ -235,15 +473,21 @@ fn string_at(strings: &[String], index: u32) -> String {
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, String> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| "truncated Android XML".to_string())?;
     let slice = bytes
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or_else(|| "truncated Android XML".to_string())?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| "truncated Android XML".to_string())?;
     let slice = bytes
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| "truncated Android XML".to_string())?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
