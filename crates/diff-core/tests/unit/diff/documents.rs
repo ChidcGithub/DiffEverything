@@ -969,3 +969,369 @@ fn extracts_pptx_slide_and_notes_text() {
     assert!(text.contains("Speaker notes"));
     assert!(text.contains("# Notes 1"));
 }
+
+#[test]
+fn detects_hidden_slides_from_slide_root_show_attribute() {
+    let slide = |show: &str| {
+        let show = if show.is_empty() {
+            String::new()
+        } else {
+            format!(" show=\"{show}\"")
+        };
+        format!(
+            r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"{show}>
+  <p:cSld><p:spTree><p:sp>
+    <p:nvSpPr><p:cNvPr id="1" name="Title 1"/></p:nvSpPr>
+    <p:txBody><a:p><a:r><a:t>Same slide</a:t></a:r></a:p></p:txBody>
+  </p:sp></p:spTree></p:cSld>
+</p:sld>"#
+        )
+    };
+    let left = build_zip(&[("ppt/slides/slide1.xml", slide("").as_str())]);
+    let right = build_zip(&[("ppt/slides/slide1.xml", slide("0").as_str())]);
+    let diff = compare_pptx_documents(&left, &right, 100, 100).unwrap();
+    assert_eq!(diff.slides.len(), 1, "{:?}", diff.slides);
+    let visibility = diff.slides[0]
+        .visibility
+        .as_ref()
+        .expect("visibility change");
+    assert_eq!(visibility.path, "slide[1]/hidden");
+    assert_eq!(visibility.left.as_deref(), Some("false"));
+    assert_eq!(visibility.right.as_deref(), Some("true"));
+}
+
+#[test]
+fn applies_group_shape_transforms_to_child_geometry() {
+    let slide = |group_x: &str| {
+        format!(
+            r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:grpSp>
+    <p:nvGrpSpPr><p:cNvPr id="1" name="Group 1"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+    <p:grpSpPr><a:xfrm>
+      <a:off x="{group_x}" y="2000"/>
+      <a:ext cx="1000" cy="1000"/>
+      <a:chOff x="0" y="0"/>
+      <a:chExt cx="2000" cy="2000"/>
+    </a:xfrm></p:grpSpPr>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Child 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="300" cy="400"/></a:xfrm></p:spPr>
+      <p:txBody><a:p><a:r><a:t>Child text</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:grpSp></p:spTree></p:cSld>
+</p:sld>"#
+        )
+    };
+    let left = build_zip(&[("ppt/slides/slide1.xml", slide("1000").as_str())]);
+    let right = build_zip(&[("ppt/slides/slide1.xml", slide("3000").as_str())]);
+    let diff = compare_pptx_documents(&left, &right, 100, 100).unwrap();
+    assert_eq!(diff.slides.len(), 1, "{:?}", diff.slides);
+    let shape = diff.slides[0]
+        .shapes
+        .iter()
+        .find(|shape| shape.name == "Child 1")
+        .expect("child shape change");
+    let geometry = shape.geometry.as_ref().expect("geometry change");
+    assert_eq!(
+        geometry.left.as_deref(),
+        Some("pos(1050,2100) size(150,200)")
+    );
+    assert_eq!(
+        geometry.right.as_deref(),
+        Some("pos(3050,2100) size(150,200)")
+    );
+}
+
+#[test]
+fn shape_geometry_ignores_extension_list_ext_elements() {
+    let slide = r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">
+  <p:cSld><p:spTree><p:sp>
+    <p:nvSpPr><p:cNvPr id="1" name="Title 1"/></p:nvSpPr>
+    <p:spPr>
+      <a:xfrm rot="5400000"><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm>
+      <a:extLst>
+        <a:ext uri="{AAA}"><a14:example/></a:ext>
+        <a:ext uri="{BBB}"/>
+      </a:extLst>
+    </p:spPr>
+    <p:txBody><a:p><a:r><a:t>Same text</a:t></a:r></a:p></p:txBody>
+  </p:sp></p:spTree></p:cSld>
+</p:sld>"#;
+    let shapes = parse_slide_shapes(slide).unwrap();
+    assert_eq!(shapes.len(), 1, "{shapes:?}");
+    assert_eq!(
+        shapes[0].geometry.as_deref(),
+        Some("pos(0,0) size(100,100) rot(5400000)")
+    );
+}
+
+#[test]
+fn pptx_self_closing_run_properties_and_underline_values_are_compared() {
+    let slide = |title_size: &str, underline: &str| {
+        format!(
+            r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="1" name="Title 1"/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:rPr sz="{title_size}" b="1"/><a:t>Same</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Body 1"/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:rPr u="{underline}"/><a:t>Body</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Plain 1"/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:rPr sz="1000"><a:latin typeface="Arial"/></a:rPr><a:t>Plain</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:sld>"#
+        )
+    };
+    let left = build_zip(&[("ppt/slides/slide1.xml", slide("1800", "none").as_str())]);
+    let right = build_zip(&[("ppt/slides/slide1.xml", slide("2400", "sng").as_str())]);
+    let diff = compare_pptx_documents(&left, &right, 100, 100).unwrap();
+    assert_eq!(diff.slides.len(), 1, "{:?}", diff.slides);
+    let changes = &diff.slides[0].shapes;
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let title = changes
+        .iter()
+        .find(|shape| shape.name == "Title 1")
+        .expect("title change");
+    let title_font = title.font.as_ref().expect("title font change");
+    assert!(
+        title_font
+            .left
+            .as_deref()
+            .unwrap_or("")
+            .contains("sz:18.00pt"),
+        "{title_font:?}"
+    );
+    assert!(
+        title_font
+            .right
+            .as_deref()
+            .unwrap_or("")
+            .contains("sz:24.00pt"),
+        "{title_font:?}"
+    );
+    let body = changes
+        .iter()
+        .find(|shape| shape.name == "Body 1")
+        .expect("body change");
+    let body_font = body.font.as_ref().expect("body font change");
+    assert_eq!(body_font.left.as_deref(), Some("no-u"));
+    assert_eq!(body_font.right.as_deref(), Some("u"));
+}
+
+#[test]
+fn pptx_notes_skip_boilerplate_placeholders() {
+    let notes = |number: &str| {
+        format!(
+            r#"<?xml version="1.0"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+         xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder 1"/><p:cNvSpPr/>
+        <p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Speaker notes</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="3" name="Slide Number 2"/><p:cNvSpPr/>
+        <p:nvPr><p:ph type="sldNum" idx="5"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:fld id="{{1}}" type="slidenum"><a:t>{number}</a:t></a:fld></a:p></p:txBody>
+    </p:sp>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="4" name="Footer 3"/><p:cNvSpPr/>
+        <p:nvPr><p:ph type="ftr" idx="6"/></p:nvPr></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Footer noise</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree></p:cSld>
+</p:notes>"#
+        )
+    };
+    let slide = r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp>
+    <p:nvSpPr><p:cNvPr id="1" name="Title 1"/></p:nvSpPr>
+    <p:txBody><a:p><a:r><a:t>Same slide</a:t></a:r></a:p></p:txBody>
+  </p:sp></p:spTree></p:cSld>
+</p:sld>"#;
+    let slide_rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+</Relationships>"#;
+    let build = |number: &str| {
+        let notes_xml = notes(number);
+        build_zip(&[
+            ("ppt/slides/slide1.xml", slide),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+            ("ppt/notesSlides/notesSlide1.xml", notes_xml.as_str()),
+        ])
+    };
+    let left = build("1");
+    let right = build("2");
+    let diff = compare_pptx_documents(&left, &right, 100, 100).unwrap();
+    assert!(diff.slides.is_empty(), "{:?}", diff.slides);
+    let text = extract_pptx_text(&right).unwrap();
+    assert!(text.contains("Speaker notes"), "{text}");
+    assert!(!text.contains("Footer noise"), "{text}");
+    assert!(!text.contains("# Notes 1\n1"), "{text}");
+}
+
+#[test]
+fn pptx_relationships_resolve_from_the_slide_part_directory() {
+    let deck = |image: &str, layout: &str, note: &str| {
+        let presentation = r#"<?xml version="1.0"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#;
+        let presentation_rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="decks/slide1.xml"/>
+</Relationships>"#;
+        let slide = r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld><p:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="1" name="Title 1"/></p:nvSpPr>
+      <p:txBody><a:p><a:r><a:t>Slide</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:pic>
+      <p:nvPicPr><p:cNvPr id="2" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+      <p:blipFill><a:blip r:embed="rId2"/></p:blipFill>
+    </p:pic>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+        let slide_rels = format!(
+            r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/{layout}"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+</Relationships>"#
+        );
+        let notes_xml = format!(
+            r#"<?xml version="1.0"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+         xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp>
+    <p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder 1"/><p:cNvSpPr/>
+      <p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+    <p:txBody><a:p><a:r><a:t>{note}</a:t></a:r></a:p></p:txBody>
+  </p:sp></p:spTree></p:cSld>
+</p:notes>"#
+        );
+        let layout_xml = r#"<?xml version="1.0"?><p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#;
+        build_zip(&[
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", presentation_rels),
+            ("ppt/decks/slide1.xml", slide),
+            ("ppt/decks/_rels/slide1.xml.rels", slide_rels.as_str()),
+            ("ppt/slideLayouts/slideLayout1.xml", layout_xml),
+            ("ppt/slideLayouts/slideLayout2.xml", layout_xml),
+            ("ppt/media/image1.png", image),
+            ("ppt/notesSlides/notesSlide1.xml", notes_xml.as_str()),
+        ])
+    };
+    let left = deck("image-old", "slideLayout1.xml", "Notes A");
+    let right = deck("image-new", "slideLayout2.xml", "Notes B");
+    let diff = compare_pptx_documents(&left, &right, 100, 100).unwrap();
+    assert_eq!(diff.slides.len(), 1, "{:?}", diff.slides);
+    let slide = &diff.slides[0];
+    let layout = slide.layout.as_ref().expect("layout change");
+    assert_eq!(
+        layout.left.as_deref(),
+        Some("ppt/slideLayouts/slideLayout1.xml")
+    );
+    assert_eq!(
+        layout.right.as_deref(),
+        Some("ppt/slideLayouts/slideLayout2.xml")
+    );
+    assert!(slide.notes.is_some(), "{:?}", slide.notes);
+    let picture = slide
+        .shapes
+        .iter()
+        .find(|shape| shape.name == "Picture 1")
+        .expect("picture change");
+    let media = picture.media.as_ref().expect("media change");
+    assert_eq!(media.path, "ppt/media/image1.png");
+    assert!(media.left_sha256.is_some(), "{media:?}");
+    assert!(media.right_sha256.is_some(), "{media:?}");
+    assert_ne!(media.left_sha256, media.right_sha256);
+}
+
+#[test]
+fn pptx_table_self_closing_line_break_stays_in_cell() {
+    let slide = r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:graphicFrame>
+    <p:nvGraphicFramePr><p:cNvPr id="1" name="Table 1"/></p:nvGraphicFramePr>
+    <p:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></p:xfrm>
+    <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+      <a:tbl><a:tr>
+        <a:tc><a:txBody><a:p>
+          <a:r><a:t>Line1</a:t></a:r><a:br/><a:r><a:t>Line2</a:t></a:r>
+        </a:p></a:txBody></a:tc>
+        <a:tc><a:txBody><a:p><a:r><a:t>Right</a:t></a:r></a:p></a:txBody></a:tc>
+      </a:tr></a:tbl>
+    </a:graphicData></a:graphic>
+  </p:graphicFrame></p:spTree></p:cSld>
+</p:sld>"#;
+    let shapes = parse_slide_shapes(slide).unwrap();
+    assert_eq!(shapes.len(), 1, "{shapes:?}");
+    assert_eq!(shapes[0].kind, "table");
+    assert!(shapes[0].text.is_empty(), "{:?}", shapes[0].text);
+    let rows = shapes[0].table.as_ref().expect("table rows");
+    assert_eq!(
+        rows,
+        &vec![vec!["Line1\nLine2".to_string(), "Right".to_string()]]
+    );
+}
+
+#[test]
+fn oversized_pptx_media_marks_the_presentation_incomplete() {
+    let slide = r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld><p:spTree><p:pic>
+    <p:nvPicPr><p:cNvPr id="2" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+    <p:blipFill><a:blip r:embed="rId1"/></p:blipFill>
+  </p:pic></p:spTree></p:cSld>
+</p:sld>"#;
+    let slide_rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/big.bin"/>
+</Relationships>"#;
+    let media = "x".repeat(4096);
+    let deck = build_zip(&[
+        ("ppt/slides/slide1.xml", slide),
+        ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+        ("ppt/media/big.bin", media.as_str()),
+    ]);
+    let diff = compare_pptx_documents_with_budget(
+        &deck,
+        &deck,
+        100,
+        100,
+        Arc::new(ResourceBudget::new(1024 * 1024)),
+        1024,
+    )
+    .unwrap();
+    assert!(diff.input_truncated, "{diff:?}");
+}

@@ -179,8 +179,8 @@ fn extract_pptx_text_package(package: &Package<'_>) -> std::result::Result<Strin
         out.push_str(&format!("# Slide {}\n{text}\n\n", index + 1));
         if let Some(notes_name) = slide_notes_part(package, name)? {
             let notes_xml = package.read_text(&notes_name)?;
-            let notes = extract_slide_text(&notes_xml)?;
-            if !notes.trim().is_empty() {
+            let notes = extract_notes_text(&notes_xml)?;
+            if !notes.is_empty() {
                 out.push_str(&format!("# Notes {}\n{notes}\n\n", index + 1));
             }
         }
@@ -195,38 +195,50 @@ fn extract_pptx_text_package(package: &Package<'_>) -> std::result::Result<Strin
 /// `ppt/presentation.xml` and its relationships. Falls back to numeric file
 /// names when the package does not expose a usable slide list.
 fn slide_part_order(package: &Package<'_>) -> std::result::Result<Vec<(String, bool)>, String> {
-    if package.contains("ppt/presentation.xml")
-        && let Ok(xml) = package.read_text("ppt/presentation.xml")
-        && let Ok(ids) = presentation_slide_ids(&xml)
-        && !ids.is_empty()
-        && package.contains("ppt/_rels/presentation.xml.rels")
-        && let Ok(rels_xml) = package.read_text("ppt/_rels/presentation.xml.rels")
-    {
-        let rels = relationships(&rels_xml)?;
-        let targets: std::collections::BTreeMap<String, String> = rels
-            .into_iter()
-            .filter(|(_, kind, _)| kind.ends_with("/slide"))
-            .map(|(id, _, target)| (id, resolve_part_path("ppt", &target)))
-            .collect();
-        let mut ordered = Vec::new();
-        for (id, hidden) in ids {
-            if let Some(target) = targets.get(&id)
-                && package.contains(target)
-            {
-                ordered.push((target.clone(), hidden));
-            }
-        }
-        if !ordered.is_empty() {
-            // Keep slides whose relationship was not resolvable instead of
-            // silently dropping them.
-            let mut numbered = numbered_parts(&package.names, "ppt/slides/slide", ".xml");
-            numbered.sort_by_key(|(number, _)| *number);
-            for (_, name) in numbered {
-                if !ordered.iter().any(|(existing, _)| existing == &name) {
-                    ordered.push((name, false));
+    if package.contains("ppt/presentation.xml") {
+        let presentation_xml = match package.read_text("ppt/presentation.xml") {
+            Ok(xml) => Some(xml),
+            Err(error) if is_budget_error(&error) => return Err(error),
+            Err(_) => None,
+        };
+        if let Some(xml) = presentation_xml
+            && let Ok(ids) = presentation_slide_ids(&xml)
+            && !ids.is_empty()
+            && package.contains("ppt/_rels/presentation.xml.rels")
+        {
+            let rels_xml = match package.read_text("ppt/_rels/presentation.xml.rels") {
+                Ok(rels_xml) => Some(rels_xml),
+                Err(error) if is_budget_error(&error) => return Err(error),
+                Err(_) => None,
+            };
+            if let Some(rels_xml) = rels_xml {
+                let rels = relationships(&rels_xml)?;
+                let targets: std::collections::BTreeMap<String, String> = rels
+                    .into_iter()
+                    .filter(|(_, kind, _)| kind.ends_with("/slide"))
+                    .map(|(id, _, target)| (id, resolve_part_path("ppt", &target)))
+                    .collect();
+                let mut ordered = Vec::new();
+                for (id, hidden) in ids {
+                    if let Some(target) = targets.get(&id)
+                        && package.contains(target)
+                    {
+                        ordered.push((target.clone(), hidden));
+                    }
+                }
+                if !ordered.is_empty() {
+                    // Keep slides whose relationship was not resolvable instead of
+                    // silently dropping them.
+                    let mut numbered = numbered_parts(&package.names, "ppt/slides/slide", ".xml");
+                    numbered.sort_by_key(|(number, _)| *number);
+                    for (_, name) in numbered {
+                        if !ordered.iter().any(|(existing, _)| existing == &name) {
+                            ordered.push((name, false));
+                        }
+                    }
+                    return Ok(ordered);
                 }
             }
-            return Ok(ordered);
         }
     }
 
@@ -324,39 +336,81 @@ fn relationships(xml: &str) -> std::result::Result<Vec<(String, String, String)>
     Ok(rels)
 }
 
-fn slide_notes_part(
+#[derive(Debug, Default)]
+struct SlideRelations {
+    targets: BTreeMap<String, String>,
+    notes: Option<String>,
+    layout: Option<String>,
+}
+
+fn part_directory(part: &str) -> &str {
+    part.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
+}
+
+fn part_rels_name(part: &str) -> String {
+    let file = part.rsplit('/').next().unwrap_or(part);
+    match part.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+/// Resolves a slide's relationship targets, notes part and layout part from
+/// the slide's own location in the package rather than assuming `ppt/slides`.
+fn slide_relations(
     package: &Package<'_>,
     slide: &str,
-) -> std::result::Result<Option<String>, String> {
-    let file = slide.rsplit('/').next().unwrap_or(slide);
-    let rels_name = format!("ppt/slides/_rels/{file}.rels");
-    if package.contains(&rels_name)
-        && let Ok(rels_xml) = package.read_text(&rels_name)
-    {
-        let rels = relationships(&rels_xml)?;
-        if let Some((_, _, target)) = rels
-            .into_iter()
-            .find(|(_, kind, _)| kind.ends_with("/notesSlide"))
-        {
-            let target = resolve_part_path("ppt/slides", &target);
-            if package.contains(&target) {
-                return Ok(Some(target));
+) -> std::result::Result<SlideRelations, String> {
+    let rels_name = part_rels_name(slide);
+    let rels_xml = match package.read_text(&rels_name) {
+        Ok(xml) => Some(xml),
+        Err(error) if is_budget_error(&error) => return Err(error),
+        Err(_) => None,
+    };
+    let base = part_directory(slide);
+    let mut relations = SlideRelations::default();
+    if let Some(xml) = rels_xml {
+        for (id, kind, target) in relationships(&xml)? {
+            if kind.ends_with("/notesSlide") && relations.notes.is_none() {
+                let resolved = resolve_part_path(base, &target);
+                if package.contains(&resolved) {
+                    relations.notes = Some(resolved);
+                }
+            } else if kind.ends_with("/slideLayout") && relations.layout.is_none() {
+                let resolved = resolve_part_path(base, &target);
+                if package.contains(&resolved) {
+                    relations.layout = Some(resolved);
+                }
             }
+            relations.targets.insert(id, target);
         }
     }
 
     // Minimal decks and hand-built fixtures often omit relationships; keep
     // the old numeric mapping as a fallback.
-    let number = slide
-        .strip_prefix("ppt/slides/slide")
-        .and_then(|rest| rest.strip_suffix(".xml"));
-    if let Some(number) = number {
-        let fallback = format!("ppt/notesSlides/notesSlide{number}.xml");
-        if package.contains(&fallback) {
-            return Ok(Some(fallback));
+    if relations.notes.is_none() {
+        let number = slide
+            .strip_prefix("ppt/slides/slide")
+            .and_then(|rest| rest.strip_suffix(".xml"));
+        if let Some(number) = number {
+            let fallback = format!("ppt/notesSlides/notesSlide{number}.xml");
+            if package.contains(&fallback) {
+                relations.notes = Some(fallback);
+            }
         }
     }
-    Ok(None)
+    Ok(relations)
+}
+
+fn slide_notes_part(
+    package: &Package<'_>,
+    slide: &str,
+) -> std::result::Result<Option<String>, String> {
+    Ok(slide_relations(package, slide)?.notes)
+}
+
+fn is_budget_error(error: &str) -> bool {
+    error.contains("expanded-bytes budget exhausted")
 }
 
 fn resolve_part_path(base: &str, target: &str) -> String {
@@ -2767,7 +2821,10 @@ fn apply_paragraph_property(local_name: &str, event: &BytesStart<'_>, tags: &mut
 fn apply_ppt_run_attributes(event: &BytesStart<'_>, tags: &mut BTreeSet<String>) {
     for key in ["b", "i", "u", "strike"] {
         if let Some(value) = attribute_value(event, key) {
-            if matches!(value.as_str(), "0" | "false" | "off") {
+            let disabled = matches!(value.as_str(), "0" | "false" | "off")
+                || (key == "u" && value == "none")
+                || (key == "strike" && value == "noStrike");
+            if disabled {
                 tags.insert(format!("no-{key}"));
             } else {
                 tags.insert(key.to_string());
@@ -3492,36 +3549,65 @@ fn parse_pptx_slides(
 ) -> std::result::Result<(Vec<ParsedSlide>, bool, bool), String> {
     let order = slide_part_order(package)?;
     let truncated = order.len() > max_slides;
-    let mut media_incomplete = false;
+    let mut input_incomplete = false;
+    let mut media_cache: BTreeMap<String, (String, u64)> = BTreeMap::new();
     let mut slides = Vec::new();
     for (index, (part, hidden)) in order.iter().take(max_slides).enumerate() {
         let xml = package.read_text(part)?;
+        let xml_hidden = slide_hidden_from_xml(&xml)?;
         let mut shapes = parse_slide_shapes(&xml)?;
-        let rels = slide_relationships(package, part)?;
-        let base = part
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("ppt/slides");
+        let SlideRelations {
+            targets,
+            notes: notes_part,
+            layout,
+        } = slide_relations(package, part)?;
+        let base = part_directory(part);
         for shape in &mut shapes {
-            if let Some(media) = &shape.media
-                && let Some(target) = rels.get(media)
-            {
-                let target = resolve_part_path(base, target);
-                match package.read(&target) {
-                    Ok(data) => {
-                        shape.media_sha256 = Some(hex_digest(&data));
-                        shape.media_size = Some(data.len() as u64);
+            let Some(media_id) = shape.media.clone() else {
+                continue;
+            };
+            let Some(target) = targets.get(&media_id) else {
+                // The shape references media that is not in the slide's
+                // relationships, so its bytes cannot be compared.
+                input_incomplete = true;
+                continue;
+            };
+            let target = resolve_part_path(base, target);
+            if let Some((hash, size)) = media_cache.get(&target) {
+                shape.media_sha256 = Some(hash.clone());
+                shape.media_size = Some(*size);
+            } else {
+                match package.hash_entry(&target) {
+                    Ok(Some((hash, size))) => {
+                        shape.media_sha256 = Some(hash.clone());
+                        shape.media_size = Some(size);
+                        media_cache.insert(target.clone(), (hash, size));
                     }
-                    Err(_) => media_incomplete = true,
+                    Ok(None) => input_incomplete = true,
+                    Err(error) if is_budget_error(&error) => return Err(error),
+                    Err(_) => input_incomplete = true,
                 }
-                shape.media = Some(target);
             }
+            shape.media = Some(target);
         }
-        let notes = slide_notes_part(package, part)?
-            .and_then(|notes_part| package.read_text(&notes_part).ok())
-            .and_then(|xml| extract_slide_text(&xml).ok())
-            .filter(|notes| !notes.trim().is_empty());
-        let layout = slide_layout_part(package, part)?;
+        let notes = match notes_part.as_deref() {
+            Some(notes_part) => match package.read_text(notes_part) {
+                Ok(notes_xml) => match extract_notes_text(&notes_xml) {
+                    Ok(notes) if !notes.is_empty() => Some(notes),
+                    Ok(_) => None,
+                    Err(_) => {
+                        input_incomplete = true;
+                        None
+                    }
+                },
+                Err(error) if is_budget_error(&error) => return Err(error),
+                Err(_) => {
+                    input_incomplete = true;
+                    None
+                }
+            },
+            None => None,
+        };
         let title = shapes
             .iter()
             .find(|shape| shape.kind == "title" && !shape.text.trim().is_empty())
@@ -3534,51 +3620,167 @@ fn parse_pptx_slides(
             });
         slides.push(ParsedSlide {
             index,
-            hidden: *hidden,
+            hidden: *hidden || xml_hidden,
             title,
             shapes,
             notes,
             layout,
         });
     }
-    Ok((slides, truncated, media_incomplete))
+    Ok((slides, truncated, input_incomplete))
 }
 
-fn slide_relationships(
-    package: &Package<'_>,
-    slide: &str,
-) -> std::result::Result<BTreeMap<String, String>, String> {
-    let file = slide.rsplit('/').next().unwrap_or(slide);
-    let rels_name = format!("ppt/slides/_rels/{file}.rels");
-    let xml = match package.read_text(&rels_name) {
-        Ok(xml) => xml,
-        Err(_) => return Ok(BTreeMap::new()),
-    };
-    let mut map = BTreeMap::new();
-    for (id, _, target) in relationships(&xml)? {
-        map.insert(id, target);
+#[derive(Debug, Default, Clone)]
+struct PptGroupFrame {
+    off: Option<(f64, f64)>,
+    ext: Option<(f64, f64)>,
+    ch_off: Option<(f64, f64)>,
+    ch_ext: Option<(f64, f64)>,
+    transform_attrs: String,
+}
+
+fn parse_measure_pair(event: &BytesStart<'_>, x_key: &str, y_key: &str) -> Option<(f64, f64)> {
+    let x = attribute_value(event, x_key)?.parse::<f64>().ok()?;
+    let y = attribute_value(event, y_key)?.parse::<f64>().ok()?;
+    Some((x, y))
+}
+
+fn format_ppt_measure(value: f64) -> String {
+    if value.abs() < 0.0005 {
+        return "0".to_string();
     }
-    Ok(map)
+    let rounded = value.round();
+    if (value - rounded).abs() < 0.0005 {
+        return format!("{rounded:.0}");
+    }
+    let mut text = format!("{value:.2}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
 }
 
-fn slide_layout_part(
-    package: &Package<'_>,
-    slide: &str,
-) -> std::result::Result<Option<String>, String> {
-    let file = slide.rsplit('/').next().unwrap_or(slide);
-    let rels_name = format!("ppt/slides/_rels/{file}.rels");
-    let Ok(xml) = package.read_text(&rels_name) else {
-        return Ok(None);
+/// Compose ancestor group transforms from child coordinate space to slide
+/// coordinates: `(scale_x, scale_y, translate_x, translate_y)`.
+fn group_transform(groups: &[PptGroupFrame]) -> (f64, f64, f64, f64) {
+    let (mut sx, mut sy, mut tx, mut ty) = (1.0, 1.0, 0.0, 0.0);
+    for group in groups {
+        let (gsx, gsy) = match (group.ext, group.ch_ext) {
+            (Some((ext_cx, ext_cy)), Some((ch_cx, ch_cy))) => (
+                if ch_cx != 0.0 { ext_cx / ch_cx } else { 1.0 },
+                if ch_cy != 0.0 { ext_cy / ch_cy } else { 1.0 },
+            ),
+            _ => (1.0, 1.0),
+        };
+        let (off_x, off_y) = group.off.unwrap_or((0.0, 0.0));
+        let (ch_off_x, ch_off_y) = group.ch_off.unwrap_or((0.0, 0.0));
+        let gtx = off_x - ch_off_x * gsx;
+        let gty = off_y - ch_off_y * gsy;
+        tx += sx * gtx;
+        ty += sy * gty;
+        sx *= gsx;
+        sy *= gsy;
+    }
+    (sx, sy, tx, ty)
+}
+
+fn ppt_off_position(event: &BytesStart<'_>, groups: &[PptGroupFrame]) -> Option<String> {
+    let x = attribute_value(event, "x").unwrap_or_else(|| "?".to_string());
+    let y = attribute_value(event, "y").unwrap_or_else(|| "?".to_string());
+    if groups.is_empty() {
+        return Some(format!("pos({x},{y})"));
+    }
+    let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else {
+        return Some(format!("pos({x},{y})"));
     };
-    for (_, kind, target) in relationships(&xml)? {
-        if kind.ends_with("/slideLayout") {
-            let target = resolve_part_path("ppt/slides", &target);
-            if package.contains(&target) {
-                return Ok(Some(target));
-            }
+    let (sx, sy, tx, ty) = group_transform(groups);
+    Some(format!(
+        "pos({},{})",
+        format_ppt_measure(sx * x + tx),
+        format_ppt_measure(sy * y + ty)
+    ))
+}
+
+fn ppt_ext_size(event: &BytesStart<'_>, groups: &[PptGroupFrame]) -> Option<String> {
+    let width = attribute_value(event, "cx").unwrap_or_else(|| "?".to_string());
+    let height = attribute_value(event, "cy").unwrap_or_else(|| "?".to_string());
+    if groups.is_empty() {
+        return Some(format!("size({width},{height})"));
+    }
+    let (Ok(width), Ok(height)) = (width.parse::<f64>(), height.parse::<f64>()) else {
+        return Some(format!("size({width},{height})"));
+    };
+    let (sx, sy, _, _) = group_transform(groups);
+    Some(format!(
+        "size({},{})",
+        format_ppt_measure(sx * width),
+        format_ppt_measure(sy * height)
+    ))
+}
+
+fn ppt_transform_attributes(event: &BytesStart<'_>) -> String {
+    let mut parts = Vec::new();
+    if let Some(rotation) = attribute_value(event, "rot")
+        && !rotation.parse::<f64>().is_ok_and(|value| value == 0.0)
+    {
+        parts.push(format!("rot({rotation})"));
+    }
+    for key in ["flipH", "flipV"] {
+        if attribute_value(event, key).is_some_and(|value| matches!(value.as_str(), "1" | "true")) {
+            parts.push(key.to_string());
         }
     }
-    Ok(None)
+    parts.join(" ")
+}
+
+fn apply_ppt_geometry_metadata(
+    shape: &mut ParsedShape,
+    shape_attrs: &str,
+    groups: &[PptGroupFrame],
+) {
+    let mut suffix = shape_attrs.to_string();
+    let group_attrs: Vec<&str> = groups
+        .iter()
+        .map(|group| group.transform_attrs.as_str())
+        .filter(|attrs| !attrs.is_empty())
+        .collect();
+    if !group_attrs.is_empty() {
+        if !suffix.is_empty() {
+            suffix.push(' ');
+        }
+        suffix.push_str("group(");
+        suffix.push_str(&group_attrs.join(";"));
+        suffix.push(')');
+    }
+    if suffix.is_empty() {
+        return;
+    }
+    match &mut shape.geometry {
+        Some(geometry) if !geometry.is_empty() => {
+            geometry.push(' ');
+            geometry.push_str(&suffix);
+        }
+        _ => shape.geometry = Some(suffix),
+    }
+}
+
+fn merge_ppt_font_tags(shape: &mut ParsedShape, font_tags: &mut BTreeSet<String>) {
+    if font_tags.is_empty() {
+        return;
+    }
+    let mut tags: BTreeSet<String> = shape
+        .font_metrics
+        .take()
+        .unwrap_or_default()
+        .split(',')
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect();
+    tags.extend(std::mem::take(font_tags));
+    shape.font_metrics = Some(tags.into_iter().collect::<Vec<_>>().join(","));
 }
 
 fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String> {
@@ -3586,6 +3788,10 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
     reader.config_mut().trim_text(false);
     let mut shapes = Vec::new();
     let mut current: Option<ParsedShape> = None;
+    let mut groups: Vec<PptGroupFrame> = Vec::new();
+    let mut xfrm_depth = 0usize;
+    let mut ext_lst_depth = 0usize;
+    let mut shape_xfrm_attrs = String::new();
     let mut in_text = false;
     let mut in_table = false;
     let mut in_cell = false;
@@ -3598,6 +3804,7 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => match event.local_name().as_ref() {
+                "grpSp" => groups.push(PptGroupFrame::default()),
                 "sp" | "pic" | "graphicFrame" if current.is_none() => {
                     current = Some(ParsedShape {
                         kind: if event.local_name().as_ref() == "pic" {
@@ -3607,7 +3814,20 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                         },
                         ..ParsedShape::default()
                     });
+                    shape_xfrm_attrs.clear();
+                    font_tags.clear();
                 }
+                "xfrm" => {
+                    xfrm_depth += 1;
+                    if ext_lst_depth == 0 {
+                        if current.is_some() {
+                            shape_xfrm_attrs = ppt_transform_attributes(&event);
+                        } else if let Some(group) = groups.last_mut() {
+                            group.transform_attrs = ppt_transform_attributes(&event);
+                        }
+                    }
+                }
+                "extLst" => ext_lst_depth += 1,
                 "cNvPr" => {
                     if let Some(shape) = &mut current
                         && let Some(name) = attribute_value(&event, "name")
@@ -3626,21 +3846,41 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                         };
                     }
                 }
-                "off" => {
+                "off" if xfrm_depth > 0 && ext_lst_depth == 0 => {
                     if let Some(shape) = &mut current {
-                        let x = attribute_value(&event, "x").unwrap_or_else(|| "?".to_string());
-                        let y = attribute_value(&event, "y").unwrap_or_else(|| "?".to_string());
-                        shape.geometry = Some(format!("pos({x},{y})"));
+                        if let Some(position) = ppt_off_position(&event, &groups) {
+                            shape.geometry = Some(position);
+                        }
+                    } else if let Some(group) = groups.last_mut() {
+                        group.off = parse_measure_pair(&event, "x", "y");
                     }
                 }
-                "ext" => {
+                "ext" if xfrm_depth > 0 && ext_lst_depth == 0 => {
                     if let Some(shape) = &mut current {
-                        let width =
-                            attribute_value(&event, "cx").unwrap_or_else(|| "?".to_string());
-                        let height =
-                            attribute_value(&event, "cy").unwrap_or_else(|| "?".to_string());
-                        let prefix = shape.geometry.take().unwrap_or_default();
-                        shape.geometry = Some(format!("{prefix} size({width},{height})"));
+                        if let Some(size) = ppt_ext_size(&event, &groups) {
+                            let prefix = shape.geometry.take().unwrap_or_default();
+                            shape.geometry = Some(if prefix.is_empty() {
+                                size
+                            } else {
+                                format!("{prefix} {size}")
+                            });
+                        }
+                    } else if let Some(group) = groups.last_mut() {
+                        group.ext = parse_measure_pair(&event, "cx", "cy");
+                    }
+                }
+                "chOff" if xfrm_depth > 0 && ext_lst_depth == 0 => {
+                    if current.is_none()
+                        && let Some(group) = groups.last_mut()
+                    {
+                        group.ch_off = parse_measure_pair(&event, "x", "y");
+                    }
+                }
+                "chExt" if xfrm_depth > 0 && ext_lst_depth == 0 => {
+                    if current.is_none()
+                        && let Some(group) = groups.last_mut()
+                    {
+                        group.ch_ext = parse_measure_pair(&event, "cx", "cy");
                     }
                 }
                 "rPr" | "defRPr" => {
@@ -3655,6 +3895,11 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                 "srgbClr" if in_run_props => {
                     if let Some(value) = attribute_value(&event, "val") {
                         font_tags.insert(format!("color:{value}"));
+                    }
+                }
+                "schemeClr" if in_run_props => {
+                    if let Some(value) = attribute_value(&event, "val") {
+                        font_tags.insert(format!("color:scheme:{value}"));
                     }
                 }
                 "tbl" if current.is_some() => {
@@ -3692,11 +3937,70 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                         }
                     }
                 }
+                "tab" if current.is_some() => {
+                    if let Some(shape) = &mut current {
+                        if in_table && in_cell {
+                            cell.push('\t');
+                        } else {
+                            shape.text.push('\t');
+                        }
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(event)) => match event.local_name().as_ref() {
+                "xfrm" => {
+                    if ext_lst_depth == 0 {
+                        if current.is_some() {
+                            shape_xfrm_attrs = ppt_transform_attributes(&event);
+                        } else if let Some(group) = groups.last_mut() {
+                            group.transform_attrs = ppt_transform_attributes(&event);
+                        }
+                    }
+                }
+                "off" if xfrm_depth > 0 && ext_lst_depth == 0 => {
+                    if let Some(shape) = &mut current {
+                        if let Some(position) = ppt_off_position(&event, &groups) {
+                            shape.geometry = Some(position);
+                        }
+                    } else if let Some(group) = groups.last_mut() {
+                        group.off = parse_measure_pair(&event, "x", "y");
+                    }
+                }
+                "ext" if xfrm_depth > 0 && ext_lst_depth == 0 => {
+                    if let Some(shape) = &mut current {
+                        if let Some(size) = ppt_ext_size(&event, &groups) {
+                            let prefix = shape.geometry.take().unwrap_or_default();
+                            shape.geometry = Some(if prefix.is_empty() {
+                                size
+                            } else {
+                                format!("{prefix} {size}")
+                            });
+                        }
+                    } else if let Some(group) = groups.last_mut() {
+                        group.ext = parse_measure_pair(&event, "cx", "cy");
+                    }
+                }
+                "chOff" if xfrm_depth > 0 && ext_lst_depth == 0 => {
+                    if current.is_none()
+                        && let Some(group) = groups.last_mut()
+                    {
+                        group.ch_off = parse_measure_pair(&event, "x", "y");
+                    }
+                }
+                "chExt" if xfrm_depth > 0 && ext_lst_depth == 0 => {
+                    if current.is_none()
+                        && let Some(group) = groups.last_mut()
+                    {
+                        group.ch_ext = parse_measure_pair(&event, "cx", "cy");
+                    }
+                }
                 "rPr" | "defRPr" => {
                     apply_ppt_run_attributes(&event, &mut font_tags);
+                    if let Some(shape) = &mut current {
+                        merge_ppt_font_tags(shape, &mut font_tags);
+                    }
+                    font_tags.clear();
                 }
                 "latin" if in_run_props => {
                     if let Some(typeface) = attribute_value(&event, "typeface") {
@@ -3706,6 +4010,11 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                 "srgbClr" if in_run_props => {
                     if let Some(value) = attribute_value(&event, "val") {
                         font_tags.insert(format!("color:{value}"));
+                    }
+                }
+                "schemeClr" if in_run_props => {
+                    if let Some(value) = attribute_value(&event, "val") {
+                        font_tags.insert(format!("color:scheme:{value}"));
                     }
                 }
                 "cNvPr" => {
@@ -3726,26 +4035,38 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                         };
                     }
                 }
-                "off" => {
-                    if let Some(shape) = &mut current {
-                        let x = attribute_value(&event, "x").unwrap_or_else(|| "?".to_string());
-                        let y = attribute_value(&event, "y").unwrap_or_else(|| "?".to_string());
-                        shape.geometry = Some(format!("pos({x},{y})"));
+                "blip" => {
+                    if let Some(shape) = &mut current
+                        && let Some(embed) = attribute_value(&event, "embed")
+                    {
+                        shape.media = Some(embed);
+                        shape.kind = "picture".to_string();
                     }
                 }
-                "ext" => {
-                    if let Some(shape) = &mut current {
-                        let width =
-                            attribute_value(&event, "cx").unwrap_or_else(|| "?".to_string());
-                        let height =
-                            attribute_value(&event, "cy").unwrap_or_else(|| "?".to_string());
-                        let prefix = shape.geometry.take().unwrap_or_default();
-                        shape.geometry = Some(format!("{prefix} size({width},{height})"));
+                "chart" => {
+                    if let Some(shape) = &mut current
+                        && let Some(id) = attribute_value(&event, "id")
+                    {
+                        shape.media = Some(id);
+                        shape.kind = "chart".to_string();
                     }
                 }
                 "br" => {
                     if let Some(shape) = &mut current {
-                        shape.text.push('\n');
+                        if in_table && in_cell {
+                            cell.push('\n');
+                        } else {
+                            shape.text.push('\n');
+                        }
+                    }
+                }
+                "tab" => {
+                    if let Some(shape) = &mut current {
+                        if in_table && in_cell {
+                            cell.push('\t');
+                        } else {
+                            shape.text.push('\t');
+                        }
                     }
                 }
                 _ => {}
@@ -3770,23 +4091,17 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                 }
             }
             Ok(Event::End(event)) => match event.local_name().as_ref() {
+                "xfrm" => xfrm_depth = xfrm_depth.saturating_sub(1),
+                "extLst" => ext_lst_depth = ext_lst_depth.saturating_sub(1),
+                "grpSp" => {
+                    groups.pop();
+                }
                 "rPr" | "defRPr" => {
                     in_run_props = false;
-                    if let Some(shape) = &mut current
-                        && !font_tags.is_empty()
-                    {
-                        let mut tags: BTreeSet<String> = shape
-                            .font_metrics
-                            .take()
-                            .unwrap_or_default()
-                            .split(',')
-                            .filter(|tag| !tag.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        tags.extend(font_tags.iter().cloned());
-                        shape.font_metrics = Some(tags.into_iter().collect::<Vec<_>>().join(","));
-                        font_tags.clear();
+                    if let Some(shape) = &mut current {
+                        merge_ppt_font_tags(shape, &mut font_tags);
                     }
+                    font_tags.clear();
                 }
                 "t" => in_text = false,
                 "tc" if in_table => {
@@ -3819,6 +4134,8 @@ fn parse_slide_shapes(xml: &str) -> std::result::Result<Vec<ParsedShape>, String
                 "sp" | "pic" | "graphicFrame" => {
                     if let Some(mut shape) = current.take() {
                         shape.text = shape.text.trim().to_string();
+                        apply_ppt_geometry_metadata(&mut shape, &shape_xfrm_attrs, &groups);
+                        shape_xfrm_attrs.clear();
                         if shape.name.is_empty() {
                             shape.name = format!("shape {}", shapes.len() + 1);
                         }
@@ -4201,6 +4518,48 @@ fn extract_word_xml(xml: &str) -> std::result::Result<String, String> {
     }
 
     Ok(normalize_text(out))
+}
+
+/// A slide is hidden when its root `<p:sld>` carries `show="0"`. Some
+/// hand-built decks put the flag on `p:sldId` in `presentation.xml` instead;
+/// both are recognized by the caller.
+fn slide_hidden_from_xml(xml: &str) -> std::result::Result<bool, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                if event.local_name().as_ref() != "sld" {
+                    return Ok(false);
+                }
+                return Ok(attribute_value(&event, "show")
+                    .is_some_and(|value| matches!(value.as_str(), "0" | "false" | "off")));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(false)
+}
+
+/// Speaker notes exclude boilerplate placeholders (slide number, date,
+/// header and footer) so cached field values do not show up as note changes.
+fn extract_notes_text(xml: &str) -> std::result::Result<String, String> {
+    let shapes = parse_slide_shapes(xml)?;
+    let text = shapes
+        .iter()
+        .filter(|shape| {
+            !matches!(
+                shape.kind.as_str(),
+                "sldNum" | "dt" | "ftr" | "hdr" | "sldImg"
+            )
+        })
+        .map(|shape| shape.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(text.trim().to_string())
 }
 
 fn extract_slide_text(xml: &str) -> std::result::Result<String, String> {
