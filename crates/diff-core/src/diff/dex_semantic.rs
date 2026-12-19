@@ -1,6 +1,6 @@
 use crate::diff::mapping::{MappedName, ProguardMapping, looks_obfuscated_member};
 use droidsaw_dex::DexFile;
-use droidsaw_dex::annotation::{EncodedAnnotation, EncodedValue};
+use droidsaw_dex::annotation::{AnnotationItem, EncodedAnnotation, EncodedValue};
 use droidsaw_dex::decode::{PoolIndex, parse_class_data, parse_code_item};
 use droidsaw_dex::ids::{ClassDefItem, FieldIdx, MethodIdx, ProtoIdx, TypeIdx};
 use droidsaw_dex::opcodes::Opcode;
@@ -35,6 +35,8 @@ pub struct MethodSemantics {
     pub access_flags: u32,
     pub signature: String,
     pub raw_reference: String,
+    pub annotations: Vec<String>,
+    pub parameter_annotations: Vec<Vec<String>>,
     pub body: Option<MethodBody>,
 }
 
@@ -49,6 +51,7 @@ pub struct FieldSemantics {
     /// Initial value of a static field, with constants resolved through the
     /// DEX pools so pool reordering does not look like a value change.
     pub static_value: Option<String>,
+    pub annotations: Vec<String>,
 }
 
 /// Stable identity for an anonymous/local class. The compiler-generated
@@ -75,7 +78,9 @@ pub struct ClassSemantics {
     pub structure_key: String,
     pub fields: BTreeMap<String, FieldSemantics>,
     pub methods: BTreeMap<String, MethodSemantics>,
+    pub annotations: Vec<String>,
     pub enclosing: Option<EnclosingIdentity>,
+    pub malformed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -122,11 +127,74 @@ impl DexSemanticModel {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            let mut malformed = false;
             let class_data = if class_def.class_data_off == 0 {
                 None
             } else {
-                parse_class_data(bytes, class_def.class_data_off).ok()
+                match parse_class_data(bytes, class_def.class_data_off) {
+                    Ok(data) => Some(data),
+                    Err(_) => {
+                        malformed = true;
+                        None
+                    }
+                }
             };
+            if class_def.annotations_off != 0
+                && !dex.annotations.contains_key(&class_def.annotations_off)
+            {
+                malformed = true;
+            }
+            if class_def.static_values_off != 0
+                && !dex
+                    .encoded_arrays
+                    .contains_key(&class_def.static_values_off)
+            {
+                malformed = true;
+            }
+
+            let directory = dex.annotations.get(&class_def.annotations_off);
+            let class_annotations = directory
+                .map(|directory| {
+                    annotation_set_summaries(dex, directory.class_annotations_off, mapping)
+                })
+                .unwrap_or_default();
+            let mut field_annotations_by_idx: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+            let mut method_annotations_by_idx: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+            let mut parameter_annotations_by_idx: BTreeMap<u32, Vec<Vec<String>>> = BTreeMap::new();
+            if let Some(directory) = directory {
+                for entry in &directory.fields {
+                    field_annotations_by_idx.insert(
+                        entry.field_idx.0,
+                        annotation_set_summaries(dex, entry.annotations_off, mapping),
+                    );
+                }
+                for entry in &directory.methods {
+                    method_annotations_by_idx.insert(
+                        entry.method_idx.0,
+                        annotation_set_summaries(dex, entry.annotations_off, mapping),
+                    );
+                }
+                for entry in &directory.parameters {
+                    let mut sets = if entry.annotations_off == 0 {
+                        Vec::new()
+                    } else if let Some(offsets) =
+                        dex.annotation_set_ref_lists.get(&entry.annotations_off)
+                    {
+                        offsets
+                            .iter()
+                            .map(|offset| annotation_set_summaries(dex, *offset, mapping))
+                            .collect::<Vec<_>>()
+                    } else {
+                        malformed = true;
+                        vec![vec!["<missing-annotation-ref-list>".to_string()]]
+                    };
+                    while sets.last().is_some_and(Vec::is_empty) {
+                        sets.pop();
+                    }
+                    parameter_annotations_by_idx.insert(entry.method_idx.0, sets);
+                }
+            }
+
             let mut fields = BTreeMap::new();
             let mut methods = BTreeMap::new();
             if let Some(class_data) = class_data {
@@ -136,14 +204,30 @@ impl DexSemanticModel {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 for (position, encoded) in class_data.static_fields.iter().enumerate() {
-                    if let Some(field) =
-                        build_field(dex, encoded, static_values.get(position), mapping)
-                    {
+                    if let Some(field) = build_field(
+                        dex,
+                        encoded,
+                        static_values.get(position),
+                        mapping,
+                        field_annotations_by_idx
+                            .get(&encoded.field_idx.0)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ) {
                         fields.insert(field.key.clone(), field);
                     }
                 }
                 for encoded in &class_data.instance_fields {
-                    if let Some(field) = build_field(dex, encoded, None, mapping) {
+                    if let Some(field) = build_field(
+                        dex,
+                        encoded,
+                        None,
+                        mapping,
+                        field_annotations_by_idx
+                            .get(&encoded.field_idx.0)
+                            .cloned()
+                            .unwrap_or_default(),
+                    ) {
                         fields.insert(field.key.clone(), field);
                     }
                 }
@@ -159,6 +243,16 @@ impl DexSemanticModel {
                         encoded.access_flags,
                         encoded.code_off,
                         mapping,
+                        MethodAnnotations {
+                            annotations: method_annotations_by_idx
+                                .get(&encoded.method_idx.0)
+                                .cloned()
+                                .unwrap_or_default(),
+                            parameter_annotations: parameter_annotations_by_idx
+                                .get(&encoded.method_idx.0)
+                                .cloned()
+                                .unwrap_or_default(),
+                        },
                     ) {
                         methods.insert(method.key.clone(), method);
                     }
@@ -175,6 +269,7 @@ impl DexSemanticModel {
                 &interfaces,
                 &fields,
                 &methods,
+                malformed,
             );
             let outer_id = if class_name.mapped {
                 class_name.name.clone()
@@ -213,6 +308,7 @@ impl DexSemanticModel {
                 &interfaces,
                 &fields,
                 &methods,
+                malformed,
             );
             built.push(ClassSemantics {
                 descriptor,
@@ -226,7 +322,9 @@ impl DexSemanticModel {
                 structure_key,
                 fields,
                 methods,
+                annotations: class_annotations,
                 enclosing: None,
+                malformed,
             });
         }
 
@@ -248,6 +346,9 @@ impl DexSemanticModel {
             .collect();
         let enclosing = enclosing_identities(dex, mapping, &outer_identities, &class_info);
 
+        // Sort before assigning collision suffixes so definition order cannot
+        // change keys when two classes resolve to the same name.
+        built.sort_by(|left, right| left.descriptor.cmp(&right.descriptor));
         let mut classes = BTreeMap::new();
         let mut keys_by_descriptor = BTreeMap::new();
         for mut class in built {
@@ -272,11 +373,17 @@ impl DexSemanticModel {
     pub fn structural_matches(&self, other: &Self) -> Vec<(String, String)> {
         let mut right_by_structure: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (key, class) in &other.classes {
+            // A class whose key also exists on the left is already paired by
+            // exact name and must not be offered as a rename candidate.
+            if self.classes.contains_key(key) {
+                continue;
+            }
             right_by_structure
                 .entry(class.structure_key.as_str())
                 .or_default()
                 .push(key);
         }
+        let mut used_right: BTreeSet<&str> = BTreeSet::new();
         let mut pairs = Vec::new();
         for (left_key, left) in &self.classes {
             if other.classes.contains_key(left_key) {
@@ -285,8 +392,14 @@ impl DexSemanticModel {
             let Some(candidates) = right_by_structure.get(left.structure_key.as_str()) else {
                 continue;
             };
-            if candidates.len() == 1 {
-                pairs.push((left_key.clone(), candidates[0].to_string()));
+            let available: Vec<&str> = candidates
+                .iter()
+                .copied()
+                .filter(|key| !used_right.contains(key))
+                .collect();
+            if available.len() == 1 {
+                used_right.insert(available[0]);
+                pairs.push((left_key.clone(), available[0].to_string()));
             }
         }
         pairs
@@ -609,6 +722,8 @@ impl ClassSemantics {
         if self.access_flags != other.access_flags
             || self.superclass != other.superclass
             || self.interfaces != other.interfaces
+            || self.annotations != other.annotations
+            || self.malformed != other.malformed
             || self.fields.len() != other.fields.len()
             || self.methods.len() != other.methods.len()
         {
@@ -621,6 +736,7 @@ impl ClassSemantics {
             if field.field_type != other.field_type
                 || field.access_flags != other.access_flags
                 || field.static_value != other.static_value
+                || field.annotations != other.annotations
             {
                 return false;
             }
@@ -630,6 +746,8 @@ impl ClassSemantics {
                 return false;
             };
             if method.access_flags != other.access_flags
+                || method.annotations != other.annotations
+                || method.parameter_annotations != other.parameter_annotations
                 || method.body.as_ref().map(|body| &body.hash)
                     != other.body.as_ref().map(|body| &body.hash)
             {
@@ -662,6 +780,12 @@ impl ClassSemantics {
                 enclosing.outer, enclosing.method, enclosing.ordinal
             );
         }
+        if self.malformed {
+            let _ = writeln!(out, "//   malformed class metadata or code");
+        }
+        for annotation in &self.annotations {
+            let _ = writeln!(out, "//   annotation {annotation}");
+        }
         for field in self.fields.values() {
             let _ = writeln!(
                 out,
@@ -675,6 +799,9 @@ impl ClassSemantics {
                     .map(|value| format!(" = {value}"))
                     .unwrap_or_default()
             );
+            for annotation in &field.annotations {
+                let _ = writeln!(out, "//     annotation {annotation}");
+            }
         }
         for method in self.methods.values() {
             let _ = writeln!(
@@ -685,6 +812,14 @@ impl ClassSemantics {
                 method.access_flags,
                 if method.synthetic { " synthetic" } else { "" }
             );
+            for annotation in &method.annotations {
+                let _ = writeln!(out, "//     annotation {annotation}");
+            }
+            for (index, annotations) in method.parameter_annotations.iter().enumerate() {
+                for annotation in annotations {
+                    let _ = writeln!(out, "//     param[{index}] annotation {annotation}");
+                }
+            }
             if let Some(body) = &method.body {
                 for line in body.lines.iter().take(500) {
                     let _ = writeln!(out, "    {line}");
@@ -714,6 +849,7 @@ fn build_field(
     encoded: &droidsaw_dex::decode::EncodedField,
     static_value: Option<&EncodedValue>,
     mapping: Option<&ProguardMapping>,
+    annotations: Vec<String>,
 ) -> Option<FieldSemantics> {
     let field = dex.fields.get(encoded.field_idx.0 as usize)?;
     let class_descriptor = dex.get_type_descriptor(field.class_idx).unwrap_or("L?;");
@@ -732,7 +868,14 @@ fn build_field(
         field_type,
         access_flags: encoded.access_flags,
         static_value: static_value.map(|value| encoded_value_summary(dex, value, mapping, 0)),
+        annotations,
     })
+}
+
+#[derive(Default)]
+struct MethodAnnotations {
+    annotations: Vec<String>,
+    parameter_annotations: Vec<Vec<String>>,
 }
 
 fn build_method(
@@ -742,6 +885,7 @@ fn build_method(
     access_flags: u32,
     code_off: u32,
     mapping: Option<&ProguardMapping>,
+    annotations: MethodAnnotations,
 ) -> Option<MethodSemantics> {
     let method = dex.methods.get(method_idx.0 as usize)?;
     let class_descriptor = dex.get_type_descriptor(method.class_idx).ok()?;
@@ -777,9 +921,10 @@ fn build_method(
     let body = if code_off == 0 {
         None
     } else {
-        parse_code_item(bytes, code_off)
-            .ok()
-            .map(|code| normalize_body(&code, dex, mapping))
+        Some(match parse_code_item(bytes, code_off) {
+            Ok(code) => normalize_body(&code, dex, mapping),
+            Err(_) => malformed_body(),
+        })
     };
     let key = if synthetic {
         format!("synthetic:{signature}:{}", mapped.name)
@@ -795,8 +940,24 @@ fn build_method(
         access_flags,
         signature,
         raw_reference,
+        annotations: annotations.annotations,
+        parameter_annotations: annotations.parameter_annotations,
         body,
     })
+}
+
+fn malformed_body() -> MethodBody {
+    let line = "malformed-code-item".to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(line.as_bytes());
+    hasher.update(b"\n");
+    MethodBody {
+        lines: vec![line],
+        calls: BTreeSet::new(),
+        blocks: Vec::new(),
+        hash: hex_digest(&hasher.finalize()),
+        lambdas: Vec::new(),
+    }
 }
 
 fn normalize_body(
@@ -809,6 +970,12 @@ fn normalize_body(
         .iter()
         .enumerate()
         .map(|(index, instruction)| (instruction.addr, index))
+        .collect();
+    let payload_index: BTreeMap<u32, usize> = code
+        .payloads
+        .keys()
+        .enumerate()
+        .map(|(index, address)| (*address, index))
         .collect();
     let mut registers: BTreeMap<u16, String> = BTreeMap::new();
     let mut lines = Vec::new();
@@ -835,10 +1002,17 @@ fn normalize_body(
             parts.push(format!("lit={}", instruction.literal));
         }
         if let Some(target) = instruction.target {
-            let target = address_index
-                .get(&target)
-                .map(|index| format!("i{index}"))
-                .unwrap_or_else(|| format!("a{target}"));
+            let target = if matches!(
+                instruction.op,
+                Opcode::PackedSwitch | Opcode::SparseSwitch | Opcode::FillArrayData
+            ) {
+                payload_index
+                    .get(&target)
+                    .map(|index| format!("p{index}"))
+                    .unwrap_or_else(|| format!("payload@{target}"))
+            } else {
+                target_index(target, &address_index)
+            };
             parts.push(format!("target={target}"));
         }
         if let Some(pool) = instruction.pool_idx {
@@ -850,33 +1024,40 @@ fn normalize_body(
         lines.push(parts.join(" "));
     }
 
-    for (address, payload) in &code.payloads {
-        let index = address_index
-            .get(address)
-            .map(|index| format!("i{index}"))
-            .unwrap_or_else(|| format!("a{address}"));
+    for (ordinal, (_, payload)) in code.payloads.iter().enumerate() {
         lines.push(format!(
-            "payload:{index}={}",
+            "payload:p{ordinal}={}",
             payload_summary(payload, &address_index)
         ));
     }
-    for (index, handler) in code.catch_handlers.iter().enumerate() {
-        lines.push(format!(
-            "handler:{index}={}",
-            handler_summary(dex, handler, mapping, &address_index)
-        ));
-    }
-    for (index, try_item) in code.tries.iter().enumerate() {
+    let handler_summaries: Vec<String> = code
+        .catch_handlers
+        .iter()
+        .map(|handler| handler_summary(dex, handler, mapping, &address_index))
+        .collect();
+    let mut handler_lines: Vec<String> = handler_summaries
+        .iter()
+        .map(|summary| format!("handler={summary}"))
+        .collect();
+    handler_lines.sort();
+    lines.extend(handler_lines);
+    let mut try_lines = Vec::new();
+    for try_item in &code.tries {
         let end = try_item
             .start_addr
             .saturating_add(u32::from(try_item.insn_count));
-        lines.push(format!(
-            "try:{index}=start={} end={} handler={}",
+        let handler = handler_summaries
+            .get(try_item.handler_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("handler#{}", try_item.handler_idx));
+        try_lines.push(format!(
+            "try=start={} end={} handler={handler}",
             target_index(try_item.start_addr, &address_index),
-            target_index(end, &address_index),
-            try_item.handler_idx
+            boundary_index(end, &address_index)
         ));
     }
+    try_lines.sort();
+    lines.extend(try_lines);
 
     let blocks = instruction_blocks(&lines);
     let mut hasher = Sha256::new();
@@ -961,6 +1142,16 @@ fn target_index(address: u32, address_index: &BTreeMap<u32, usize>) -> String {
         .unwrap_or_else(|| format!("a{address}"))
 }
 
+/// End addresses (notably try-region ends) are instruction boundaries rather
+/// than instruction starts, so map them to the number of preceding
+/// instructions. This stays stable when instruction encodings change width.
+fn boundary_index(address: u32, address_index: &BTreeMap<u32, usize>) -> String {
+    if let Some(index) = address_index.get(&address) {
+        return format!("i{index}");
+    }
+    format!("i{}", address_index.range(..address).count())
+}
+
 fn pool_reference(
     dex: &DexFile,
     pool: PoolIndex,
@@ -992,16 +1183,19 @@ fn pool_reference(
                 )
             })
             .unwrap_or_default(),
-        PoolIndex::CallSite(index) => call_site_reference(dex, index, mapping)
-            .map(|(reference, implementation, bootstrap)| {
+        PoolIndex::CallSite(index) => match call_site_reference(dex, index, mapping) {
+            Some((reference, implementation, bootstrap)) => {
                 calls.insert(reference.clone());
-                lambdas.push(LambdaSite {
-                    implementation,
-                    bootstrap,
-                });
+                if let Some(implementation) = implementation {
+                    lambdas.push(LambdaSite {
+                        implementation,
+                        bootstrap,
+                    });
+                }
                 format!("call-site={reference}")
-            })
-            .unwrap_or_default(),
+            }
+            None => "call-site=<malformed>".to_string(),
+        },
     }
 }
 
@@ -1009,29 +1203,38 @@ fn call_site_reference(
     dex: &DexFile,
     index: droidsaw_dex::ids::CallSiteIdx,
     mapping: Option<&ProguardMapping>,
-) -> Option<(String, String, String)> {
+) -> Option<(String, Option<String>, String)> {
     let offset = *dex.call_site_ids.get(index.0 as usize)?;
     let values = dex.encoded_arrays.get(&offset)?;
-    let bootstrap = match values.first()? {
-        droidsaw_dex::annotation::EncodedValue::MethodHandle(handle) => {
-            method_handle_reference(dex, *handle, mapping)?
-        }
-        _ => return None,
+    let first = values.first()?;
+    let bootstrap = match first {
+        EncodedValue::MethodHandle(handle) => method_handle_reference(dex, *handle, mapping)
+            .unwrap_or_else(|| format!("handle#{}", handle.0)),
+        other => encoded_value_summary(dex, other, mapping, 0),
     };
-    let sam = match values.get(1)? {
-        droidsaw_dex::annotation::EncodedValue::String(string) => {
-            dex.get_string(*string).unwrap_or("?")
-        }
-        _ => "?",
+    let sam = match values.get(1) {
+        Some(EncodedValue::String(string)) => dex.get_string(*string).unwrap_or("?").to_string(),
+        Some(other) => encoded_value_summary(dex, other, mapping, 0),
+        None => "?".to_string(),
     };
-    let implementation = values.get(4).and_then(|value| match value {
-        droidsaw_dex::annotation::EncodedValue::MethodHandle(handle) => {
-            method_handle_reference(dex, *handle, mapping)
-        }
+    let args = values
+        .iter()
+        .skip(2)
+        .map(|value| encoded_value_summary(dex, value, mapping, 0))
+        .collect::<Vec<_>>();
+    // LambdaMetafactory call sites carry the implementation handle as the
+    // only MethodHandle bootstrap argument. Different toolchains place it at
+    // different argument slots, so locate it by type instead of a fixed index.
+    let implementation = values.iter().skip(2).find_map(|value| match value {
+        EncodedValue::MethodHandle(handle) => method_handle_reference(dex, *handle, mapping),
         _ => None,
-    })?;
+    });
+    let implementation_label = implementation.as_deref().unwrap_or("none");
     Some((
-        format!("bootstrap={bootstrap} sam={sam} impl={implementation}"),
+        format!(
+            "bootstrap={bootstrap} sam={sam} impl={implementation_label} args=[{}]",
+            args.join(",")
+        ),
         implementation,
         bootstrap,
     ))
@@ -1043,14 +1246,15 @@ fn method_handle_reference(
     mapping: Option<&ProguardMapping>,
 ) -> Option<String> {
     let handle = dex.method_handles.get(handle.0 as usize)?;
-    if !(4..=8).contains(&handle.kind) {
-        return None;
+    match handle.kind {
+        0..=3 => field_reference(dex, FieldIdx(u32::from(handle.field_or_method_id)), mapping),
+        4..=8 => method_reference(
+            dex,
+            MethodIdx(u32::from(handle.field_or_method_id)),
+            mapping,
+        ),
+        _ => None,
     }
-    method_reference(
-        dex,
-        MethodIdx(u32::from(handle.field_or_method_id)),
-        mapping,
-    )
 }
 
 fn method_reference(
@@ -1141,20 +1345,7 @@ fn encoded_value_summary(
                 .join(",")
         ),
         EncodedValue::Annotation(annotation) => {
-            let type_name = map_type(dex, annotation.type_idx, mapping);
-            let elements = annotation
-                .elements
-                .iter()
-                .map(|(name, value)| {
-                    format!(
-                        "{}={}",
-                        dex.get_string(*name).unwrap_or("?"),
-                        encoded_value_summary(dex, value, mapping, depth + 1)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("@{type_name}({elements})")
+            encoded_annotation_summary(dex, annotation, mapping, depth + 1)
         }
         EncodedValue::Null => "null".to_string(),
         EncodedValue::Boolean(value) => value.to_string(),
@@ -1162,6 +1353,73 @@ fn encoded_value_summary(
         EncodedValue::MethodHandle(index) => method_handle_reference(dex, *index, mapping)
             .unwrap_or_else(|| format!("handle#{}", index.0)),
     }
+}
+
+fn encoded_annotation_summary(
+    dex: &DexFile,
+    annotation: &EncodedAnnotation,
+    mapping: Option<&ProguardMapping>,
+    depth: usize,
+) -> String {
+    let type_name = map_type(dex, annotation.type_idx, mapping);
+    let mut elements: Vec<(String, String)> = annotation
+        .elements
+        .iter()
+        .map(|(name, value)| {
+            (
+                dex.get_string(*name).unwrap_or("?").to_string(),
+                encoded_value_summary(dex, value, mapping, depth + 1),
+            )
+        })
+        .collect();
+    elements.sort();
+    let elements = elements
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("@{type_name}({elements})")
+}
+
+fn annotation_summary(
+    dex: &DexFile,
+    item: &AnnotationItem,
+    mapping: Option<&ProguardMapping>,
+) -> String {
+    let visibility = match item.visibility {
+        0 => "build".to_string(),
+        1 => "runtime".to_string(),
+        2 => "system".to_string(),
+        other => format!("visibility{other}"),
+    };
+    format!(
+        "{visibility} {}",
+        encoded_annotation_summary(dex, &item.annotation, mapping, 0)
+    )
+}
+
+fn annotation_set_summaries(
+    dex: &DexFile,
+    set_off: u32,
+    mapping: Option<&ProguardMapping>,
+) -> Vec<String> {
+    if set_off == 0 {
+        return Vec::new();
+    }
+    let Some(entries) = dex.annotation_sets.get(&set_off) else {
+        return vec!["<missing-annotation-set>".to_string()];
+    };
+    let mut summaries = entries
+        .iter()
+        .map(|offset| {
+            dex.annotation_items
+                .get(offset)
+                .map(|item| annotation_summary(dex, item, mapping))
+                .unwrap_or_else(|| "<missing-annotation-item>".to_string())
+        })
+        .collect::<Vec<_>>();
+    summaries.sort();
+    summaries
 }
 
 fn proto_reference(dex: &DexFile, proto: ProtoIdx, mapping: Option<&ProguardMapping>) -> String {
@@ -1230,6 +1488,7 @@ fn structure_key(
     interfaces: &[String],
     fields: &BTreeMap<String, FieldSemantics>,
     methods: &BTreeMap<String, MethodSemantics>,
+    malformed: bool,
 ) -> String {
     let mut field_types: Vec<String> = fields
         .values()
@@ -1249,7 +1508,7 @@ fn structure_key(
     let mut interfaces = interfaces.to_vec();
     interfaces.sort();
     format!(
-        "flags={access_flags:#x};super={superclass:?};interfaces={interfaces:?};fields={field_types:?};methods={method_types:?}"
+        "flags={access_flags:#x};malformed={malformed};super={superclass:?};interfaces={interfaces:?};fields={field_types:?};methods={method_types:?}"
     )
 }
 
