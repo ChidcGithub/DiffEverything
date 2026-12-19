@@ -1,10 +1,18 @@
+use crate::diff::image::visible_channel_delta;
 use crate::error::Result;
 use image::{Rgba, RgbaImage};
 use std::path::Path;
 
+fn pixel_delta(left: Option<&Rgba<u8>>, right: Option<&Rgba<u8>>) -> f64 {
+    match (left, right) {
+        (Some(a), Some(b)) => visible_channel_delta(a, b),
+        _ => 255.0,
+    }
+}
+
 /// Write a visual heatmap: unchanged pixels are light gray, changed pixels
-/// are red (intensity follows the channel delta), and the changed bounding
-/// box is outlined in blue.
+/// are red (intensity follows the visible channel delta after alpha
+/// compositing), and the changed bounding box is outlined in blue.
 pub fn write_heatmap(left_path: &Path, right_path: &Path, output: &Path) -> Result<()> {
     let left = image::open(left_path)?.to_rgba8();
     let right = image::open(right_path)?.to_rgba8();
@@ -25,18 +33,9 @@ pub fn write_heatmap(left_path: &Path, right_path: &Path, output: &Path) -> Resu
             let left_pixel = (x < left_width && y < left_height).then(|| left.get_pixel(x, y));
             let right_pixel = (x < right_width && y < right_height).then(|| right.get_pixel(x, y));
 
-            let delta = match (left_pixel, right_pixel) {
-                (Some(a), Some(b)) => {
-                    a.0.iter()
-                        .zip(b.0.iter())
-                        .map(|(a, b)| (*a).abs_diff(*b))
-                        .max()
-                        .unwrap_or(0)
-                }
-                _ => 255,
-            };
+            let delta = pixel_delta(left_pixel, right_pixel);
 
-            let color = if delta == 0 {
+            let color = if delta <= 0.0 {
                 Rgba([235, 235, 230, 255])
             } else {
                 has_diff = true;
@@ -44,7 +43,8 @@ pub fn write_heatmap(left_path: &Path, right_path: &Path, output: &Path) -> Resu
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
                 max_y = max_y.max(y);
-                let green = 255u8.saturating_sub(delta);
+                let intensity = delta.round().clamp(1.0, 255.0) as u8;
+                let green = 255u8.saturating_sub(intensity);
                 Rgba([255, green, green, 255])
             };
             heatmap.put_pixel(x, y, color);
@@ -67,8 +67,9 @@ pub fn write_heatmap(left_path: &Path, right_path: &Path, output: &Path) -> Resu
     Ok(())
 }
 
-/// Write the left page with changed pixels tinted red, preserving the page
-/// layout. This is used for the `--output-diff`-style PDF report.
+/// Write the left page with visibly changed pixels tinted red, preserving the
+/// page layout. Transparent pixels whose hidden RGB differs are not tinted.
+/// This is used for the `--output-diff`-style PDF report.
 pub fn write_overlay(left_path: &Path, right_path: &Path, output: &Path) -> Result<()> {
     let left = image::open(left_path)?.to_rgba8();
     let right = image::open(right_path)?.to_rgba8();
@@ -85,17 +86,8 @@ pub fn write_overlay(left_path: &Path, right_path: &Path, output: &Path) -> Resu
                 .or(right_pixel)
                 .copied()
                 .unwrap_or(Rgba([255, 255, 255, 255]));
-            let delta = match (left_pixel, right_pixel) {
-                (Some(a), Some(b)) => {
-                    a.0.iter()
-                        .zip(b.0.iter())
-                        .map(|(a, b)| (*a).abs_diff(*b))
-                        .max()
-                        .unwrap_or(0)
-                }
-                _ => 255,
-            };
-            let color = if delta == 0 {
+            let delta = pixel_delta(left_pixel, right_pixel);
+            let color = if delta <= 0.0 {
                 base
             } else {
                 Rgba([
