@@ -6,6 +6,7 @@ const RES_TABLE_TYPE: u16 = 0x0002;
 const RES_TABLE_PACKAGE_TYPE: u16 = 0x0200;
 const RES_TABLE_TYPE_TYPE: u16 = 0x0201;
 const RES_TABLE_ENTRY_FLAG_COMPLEX: u16 = 0x0001;
+const RES_TABLE_ENTRY_FLAG_COMPACT: u16 = 0x0008;
 const RES_TABLE_TYPE_FLAG_SPARSE: u8 = 0x01;
 const RES_TABLE_TYPE_FLAG_OFFSET16: u8 = 0x02;
 
@@ -16,6 +17,9 @@ pub fn parse(bytes: &[u8]) -> Result<Value, String> {
     let table = chunk(bytes, 0)?;
     if table.kind != RES_TABLE_TYPE {
         return Err("arsc: not a resource table".to_string());
+    }
+    if table.header_size < 12 {
+        return Err("arsc: table header is too small".to_string());
     }
     let mut position = table
         .start
@@ -105,8 +109,15 @@ fn u32_in(bytes: &[u8], position: usize, limit: usize, what: &str) -> Result<u32
 }
 
 fn string_pool(bytes: &[u8], pool: Chunk) -> Result<Vec<String>, String> {
+    if pool.kind != RES_STRING_POOL_TYPE {
+        return Err("arsc: chunk is not a string pool".to_string());
+    }
+    if pool.header_size < 28 {
+        return Err("arsc: string pool header is too small".to_string());
+    }
     let base = pool.start;
     let count = u32_in(bytes, base + 8, pool.end, "string pool count")? as usize;
+    let style_count = u32_in(bytes, base + 12, pool.end, "string pool style count")? as usize;
     let flags = u32_in(bytes, base + 16, pool.end, "string pool flags")?;
     let strings_start = u32_in(bytes, base + 20, pool.end, "string pool data offset")? as usize;
     let offsets_position = base
@@ -115,24 +126,35 @@ fn string_pool(bytes: &[u8], pool: Chunk) -> Result<Vec<String>, String> {
     let offsets_length = count
         .checked_mul(4)
         .ok_or_else(|| "arsc: string pool offsets overflow".to_string())?;
+    let style_offsets_length = style_count
+        .checked_mul(4)
+        .ok_or_else(|| "arsc: string pool style offsets overflow".to_string())?;
+    let entries_length = offsets_length
+        .checked_add(style_offsets_length)
+        .ok_or_else(|| "arsc: string pool offsets overflow".to_string())?;
     let offsets_end = offsets_position
         .checked_add(offsets_length)
         .ok_or_else(|| "arsc: string pool offsets overflow".to_string())?;
-    if offsets_end > pool.end {
+    let entries_end = offsets_position
+        .checked_add(entries_length)
+        .ok_or_else(|| "arsc: string pool offsets overflow".to_string())?;
+    if entries_end > pool.end {
         return Err("arsc: string pool offsets truncated".to_string());
     }
     if count == 0 {
         return Ok(Vec::new());
     }
+    let entries_length_with_header = pool
+        .header_size
+        .checked_add(entries_length)
+        .ok_or_else(|| "arsc: string pool offsets overflow".to_string())?;
     let strings_position = base
         .checked_add(strings_start)
         .ok_or_else(|| "arsc: string data offset overflow".to_string())?;
-    if strings_start < pool.header_size.saturating_add(offsets_length)
-        || strings_position > pool.end
-    {
+    if strings_start < entries_length_with_header || strings_position > pool.end {
         return Err("arsc: string pool data offset is outside the pool".to_string());
     }
-    let mut strings = Vec::with_capacity(count);
+    let mut strings = Vec::with_capacity(count.min(4096));
     for index in 0..count {
         let offset = u32_in(
             bytes,
@@ -158,6 +180,12 @@ fn string_at(
     limit: usize,
 ) -> Result<String, String> {
     if flags & 0x100 != 0 {
+        // UTF-8 pool strings carry a UTF-16 code-unit length followed by the
+        // UTF-8 byte length. Both use the same 1-or-2 byte length encoding.
+        let (_utf16_length, used) = utf8_length(bytes, position, limit)?;
+        position = position
+            .checked_add(used)
+            .ok_or_else(|| "arsc: UTF-8 string overflow".to_string())?;
         let (length, used) = utf8_length(bytes, position, limit)?;
         position = position
             .checked_add(used)
@@ -218,7 +246,10 @@ fn utf16_length(bytes: &[u8], position: usize, limit: usize) -> Result<(usize, u
     if first & 0x8000 == 0 {
         return Ok((usize::from(first), 2));
     }
-    let second = u16_in(bytes, position + 2, limit, "UTF-16 string length")?;
+    let second_position = position
+        .checked_add(2)
+        .ok_or_else(|| "arsc: UTF-16 length overflow".to_string())?;
+    let second = u16_in(bytes, second_position, limit, "UTF-16 string length")?;
     Ok((
         ((usize::from(first & 0x7fff)) << 16) | usize::from(second),
         4,
@@ -235,6 +266,9 @@ fn parse_package(
         return Err("arsc: package header is too small".to_string());
     }
     let package_id = u32_at(bytes, package.start, 8)?;
+    if package_id > 0xff {
+        return Err("arsc: package id is out of range".to_string());
+    }
     let package_name = utf16_name(bytes, package.start + 12, 128)?;
     let type_strings_offset = u32_at(bytes, package.start, 268)? as usize;
     let key_strings_offset = u32_at(bytes, package.start, 276)? as usize;
@@ -250,9 +284,15 @@ fn parse_package(
             .start
             .checked_add(type_strings_offset)
             .ok_or_else(|| "arsc: type string pool offset overflow".to_string())?;
+        if position >= package.end {
+            return Err("arsc: type string pool offset is outside the package".to_string());
+        }
         let pool = chunk(bytes, position)?;
-        if pool.start < package.start || pool.end > package.end {
+        if pool.end > package.end {
             return Err("arsc: type string pool exceeds package".to_string());
+        }
+        if pool.kind != RES_STRING_POOL_TYPE {
+            return Err("arsc: type strings chunk is not a string pool".to_string());
         }
         string_pool(bytes, pool)?
     };
@@ -263,9 +303,15 @@ fn parse_package(
             .start
             .checked_add(key_strings_offset)
             .ok_or_else(|| "arsc: key string pool offset overflow".to_string())?;
+        if position >= package.end {
+            return Err("arsc: key string pool offset is outside the package".to_string());
+        }
         let pool = chunk(bytes, position)?;
-        if pool.start < package.start || pool.end > package.end {
+        if pool.end > package.end {
             return Err("arsc: key string pool exceeds package".to_string());
+        }
+        if pool.kind != RES_STRING_POOL_TYPE {
+            return Err("arsc: key strings chunk is not a string pool".to_string());
         }
         string_pool(bytes, pool)?
     };
@@ -343,6 +389,9 @@ fn parse_type(
     let type_id = *bytes
         .get(type_start)
         .ok_or_else(|| "arsc: truncated type id".to_string())?;
+    if type_id == 0 {
+        return Err("arsc: type id is zero".to_string());
+    }
     let flags = *bytes
         .get(type_start + 1)
         .ok_or_else(|| "arsc: truncated type flags".to_string())?;
@@ -374,8 +423,10 @@ fn parse_type(
             .get(type_chunk.start + 20..config_end)
             .ok_or_else(|| "arsc: truncated config".to_string())?,
     );
-    let type_name = type_names
-        .get(usize::from(type_id).saturating_sub(1))
+    let type_name = u32::from(type_id)
+        .checked_sub(1)
+        .and_then(|index| index.checked_sub(type_id_offset))
+        .and_then(|index| type_names.get(index as usize))
         .cloned()
         .unwrap_or_else(|| format!("type_{type_id}"));
     let offsets_position = type_chunk
@@ -460,26 +511,48 @@ fn parse_type(
         if entry_position < entries_start || entry_header_end > type_chunk.end {
             return Err("arsc: entry header exceeds type chunk".to_string());
         }
-        let entry_size = u16_in(bytes, entry_position, type_chunk.end, "entry size")? as usize;
+        let entry_size_or_key = u16_in(bytes, entry_position, type_chunk.end, "entry size")?;
         let entry_flags = u16_in(bytes, entry_position + 2, type_chunk.end, "entry flags")?;
-        let key_index = u32_in(bytes, entry_position + 4, type_chunk.end, "entry key")? as usize;
-        if entry_size < 8 {
-            return Err("arsc: entry size is too small".to_string());
-        }
+        let (key_index, value) = if entry_flags & RES_TABLE_ENTRY_FLAG_COMPACT != 0 {
+            let key_index = usize::from(entry_size_or_key);
+            let data_type = (entry_flags >> 8) as u8;
+            let data = u32_in(
+                bytes,
+                entry_position + 4,
+                type_chunk.end,
+                "compact entry value",
+            )?;
+            (key_index, format_value(data_type, data, value_strings, 8))
+        } else {
+            let entry_size = usize::from(entry_size_or_key);
+            if entry_size < 8 {
+                return Err("arsc: entry size is too small".to_string());
+            }
+            let key_index =
+                u32_in(bytes, entry_position + 4, type_chunk.end, "entry key")? as usize;
+            let value = if entry_flags & RES_TABLE_ENTRY_FLAG_COMPLEX != 0 {
+                complex_value(
+                    bytes,
+                    entry_position,
+                    entry_size,
+                    type_chunk.end,
+                    value_strings,
+                )?
+            } else {
+                let value_position = entry_position
+                    .checked_add(entry_size)
+                    .ok_or_else(|| "arsc: value offset overflow".to_string())?;
+                simple_value(bytes, value_position, type_chunk.end, value_strings)?
+            };
+            (key_index, value)
+        };
         let key_name = key_names
             .get(key_index)
             .cloned()
             .unwrap_or_else(|| format!("key_{key_index}"));
-        let value = if entry_flags & RES_TABLE_ENTRY_FLAG_COMPLEX != 0 {
-            complex_value(bytes, entry_position, type_chunk.end, value_strings)?
-        } else {
-            let value_position = entry_position
-                .checked_add(entry_size)
-                .ok_or_else(|| "arsc: value offset overflow".to_string())?;
-            simple_value(bytes, value_position, type_chunk.end, value_strings)?
-        };
-        let effective_type = u32::from(type_id).saturating_add(type_id_offset);
-        let resource_id = (package_id << 24) | (effective_type << 16) | entry_index as u32;
+        let resource_id = ((package_id & 0xff) << 24)
+            | (u32::from(type_id) << 16)
+            | (entry_index as u32 & 0xffff);
         let path = format!("{package_name}/{type_name}/{key_name}/{config}");
         resources.insert(path, Value::String(format!("0x{resource_id:08x} {value}")));
     }
@@ -489,14 +562,24 @@ fn parse_type(
 fn complex_value(
     bytes: &[u8],
     entry_position: usize,
+    entry_size: usize,
     limit: usize,
     strings: &[String],
 ) -> Result<String, String> {
+    if entry_size < 16 {
+        return Err("arsc: complex entry size is too small".to_string());
+    }
     let header_end = entry_position
         .checked_add(16)
         .ok_or_else(|| "arsc: complex entry overflow".to_string())?;
     if header_end > limit {
         return Err("arsc: complex entry header exceeds type chunk".to_string());
+    }
+    let map_start = entry_position
+        .checked_add(entry_size)
+        .ok_or_else(|| "arsc: complex entry overflow".to_string())?;
+    if map_start > limit {
+        return Err("arsc: complex entry exceeds type chunk".to_string());
     }
     let parent = u32_in(bytes, entry_position + 8, header_end, "complex parent")?;
     let count = u32_in(
@@ -508,7 +591,7 @@ fn complex_value(
     let map_length = count
         .checked_mul(12)
         .ok_or_else(|| "arsc: complex entry map overflow".to_string())?;
-    let map_end = header_end
+    let map_end = map_start
         .checked_add(map_length)
         .ok_or_else(|| "arsc: complex entry map overflow".to_string())?;
     if map_end > limit {
@@ -516,11 +599,17 @@ fn complex_value(
     }
     let mut map = Map::new();
     for index in 0..count {
-        let position = header_end
-            .checked_add(index * 12)
+        let offset = index
+            .checked_mul(12)
             .ok_or_else(|| "arsc: complex entry map overflow".to_string())?;
-        let name = u32_in(bytes, position, map_end, "complex entry name")?;
-        let value = simple_value(bytes, position + 4, map_end, strings)?;
+        let position = map_start
+            .checked_add(offset)
+            .ok_or_else(|| "arsc: complex entry map overflow".to_string())?;
+        let entry_limit = position
+            .checked_add(12)
+            .ok_or_else(|| "arsc: complex entry map overflow".to_string())?;
+        let name = u32_in(bytes, position, entry_limit, "complex entry name")?;
+        let value = simple_value(bytes, position + 4, entry_limit, strings)?;
         map.insert(format!("0x{name:08x}"), Value::String(value));
     }
     Ok(format!(
@@ -549,8 +638,16 @@ fn simple_value(
         .get(position + 3)
         .ok_or_else(|| "arsc: truncated value type".to_string())?;
     let data = u32_in(bytes, position + 4, value_end, "simple value data")?;
-    Ok(match data_type {
-        0x00 => "null".to_string(),
+    Ok(format_value(data_type, data, strings, size))
+}
+
+fn format_value(data_type: u8, data: u32, strings: &[String], size: usize) -> String {
+    match data_type {
+        0x00 => match data {
+            0 => "null".to_string(),
+            1 => "null(empty)".to_string(),
+            _ => format!("null(0x{data:08x})"),
+        },
         0x01 => format!("@0x{data:08x}"),
         0x02 => format!("?0x{data:08x}"),
         0x03 => strings
@@ -567,7 +664,7 @@ fn simple_value(
         0x12 => (data != 0).to_string(),
         0x1c..=0x1f => format!("#{data:08x}"),
         other => format!("type=0x{other:02x},data=0x{data:08x},size={size}"),
-    })
+    }
 }
 
 fn config_key(config: &[u8]) -> String {
@@ -588,8 +685,8 @@ fn config_key(config: &[u8]) -> String {
         }
     }
     if config.len() >= 12 {
-        let language = config_bytes(&config[8..10]);
-        let country = config_bytes(&config[10..12]);
+        let language = unpack_locale_component(&config[8..10], b'a');
+        let country = unpack_locale_component(&config[10..12], b'0');
         if !language.is_empty() {
             parts.push(format!("lang={language}"));
         }
@@ -618,6 +715,9 @@ fn config_key(config: &[u8]) -> String {
         if config[17] != 0 {
             parts.push(format!("navigation={}", config[17]));
         }
+        if config[18] != 0 {
+            parts.push(format!("input_flags={}", config[18]));
+        }
     }
     if config.len() >= 24 {
         let width = u16::from_le_bytes([config[20], config[21]]);
@@ -628,8 +728,12 @@ fn config_key(config: &[u8]) -> String {
     }
     if config.len() >= 28 {
         let sdk = u16::from_le_bytes([config[24], config[25]]);
+        let minor = u16::from_le_bytes([config[26], config[27]]);
         if sdk != 0 {
             parts.push(format!("sdk={sdk}"));
+        }
+        if minor != 0 {
+            parts.push(format!("minor_sdk={minor}"));
         }
     }
     if config.len() >= 30 {
@@ -683,6 +787,22 @@ fn config_key(config: &[u8]) -> String {
     }
 }
 
+fn unpack_locale_component(bytes: &[u8], base: u8) -> String {
+    if bytes.len() >= 2 && bytes[0] & 0x80 != 0 {
+        // Packed three-letter language or region code (see AOSP
+        // unpackLanguageOrRegion): bits are spread across both bytes.
+        let first = bytes[1] & 0x1f;
+        let second = ((bytes[1] & 0xe0) >> 5) + ((bytes[0] & 0x03) << 3);
+        let third = (bytes[0] & 0x7c) >> 2;
+        [first, second, third]
+            .into_iter()
+            .map(|value| char::from(value.saturating_add(base)))
+            .collect()
+    } else {
+        config_bytes(bytes)
+    }
+}
+
 fn config_bytes(bytes: &[u8]) -> String {
     let text: String = bytes
         .iter()
@@ -705,8 +825,11 @@ fn u32_at(bytes: &[u8], base: usize, offset: usize) -> Result<u32, String> {
     let position = base
         .checked_add(offset)
         .ok_or_else(|| "arsc: offset overflow".to_string())?;
+    let end = position
+        .checked_add(4)
+        .ok_or_else(|| "arsc: offset overflow".to_string())?;
     let data = bytes
-        .get(position..position + 4)
+        .get(position..end)
         .ok_or_else(|| "arsc: truncated u32".to_string())?;
     Ok(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
 }
