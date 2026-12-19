@@ -1,11 +1,13 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Number, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Decode a CBOR document into a JSON value.
 ///
-/// Byte strings become `{"$bytes": "<base64>"}` and tags become
-/// `{"$tag": <number>, "value": ...}` so no information is silently lost.
+/// Byte strings become `{"$bytes": "<base64>"}`, tags become
+/// `{"$tag": <number>, "value": ...}` and non-finite floats become
+/// `{"$float": "nan" | "inf" | "-inf"}` so no information is silently lost.
 /// Maximum nesting accepted from an untrusted serialization payload. Every
 /// recursive decoder in this module shares the limit so a small malicious
 /// file cannot exhaust the process stack.
@@ -191,27 +193,28 @@ impl CborReader<'_> {
     }
 
     fn map(&mut self, info: u8, depth: usize) -> Result<Value, String> {
-        let mut map = Map::new();
-        let read_entry = |reader: &mut Self, map: &mut Map<String, Value>| -> Result<(), String> {
-            let key = reader.value(depth)?;
-            let value = reader.value(depth)?;
-            map.insert(cbor_key(&key), value);
-            Ok(())
-        };
+        let mut entries = Vec::new();
+        let read_entry =
+            |reader: &mut Self, entries: &mut Vec<(Value, Value)>| -> Result<(), String> {
+                let key = reader.value(depth)?;
+                let value = reader.value(depth)?;
+                entries.push((key, value));
+                Ok(())
+            };
         match self.argument(info)? {
             Some(len) => {
                 for _ in 0..len {
-                    read_entry(self, &mut map)?;
+                    read_entry(self, &mut entries)?;
                 }
             }
             None => {
                 while self.peek() != Some(0xff) {
-                    read_entry(self, &mut map)?;
+                    read_entry(self, &mut entries)?;
                 }
                 self.pos += 1;
             }
         }
-        Ok(Value::Object(map))
+        Ok(map_to_value(entries))
     }
 
     fn simple(&mut self, info: u8) -> Result<Value, String> {
@@ -222,21 +225,15 @@ impl CborReader<'_> {
             24 => Ok(json!({"$simple": self.byte()?})),
             25 => {
                 let bits = u16::from_be_bytes(self.take(2)?.try_into().unwrap());
-                Ok(Number::from_f64(f16_to_f32(bits) as f64)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null))
+                Ok(float_to_json(f64::from(f16_to_f32(bits))))
             }
             26 => {
                 let value = f32::from_be_bytes(self.take(4)?.try_into().unwrap()) as f64;
-                Ok(Number::from_f64(value)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null))
+                Ok(float_to_json(value))
             }
             27 => {
                 let value = f64::from_be_bytes(self.take(8)?.try_into().unwrap());
-                Ok(Number::from_f64(value)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null))
+                Ok(float_to_json(value))
             }
             _ => Err(format!("CBOR: unsupported simple value {info}")),
         }
@@ -244,16 +241,6 @@ impl CborReader<'_> {
 
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
-    }
-}
-
-fn cbor_key(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Number(number) => number.to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Null => "null".to_string(),
-        other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 
@@ -443,17 +430,17 @@ impl MsgPackReader<'_> {
     }
 
     fn map(&mut self, len: usize, depth: usize) -> Result<Value, String> {
-        let mut map = Map::new();
+        let mut entries = Vec::with_capacity(len.min(1024));
         for _ in 0..len {
             let key = self.value(depth)?;
             let value = self.value(depth)?;
-            map.insert(msgpack_key(&key), value);
+            entries.push((key, value));
         }
-        Ok(Value::Object(map))
+        Ok(map_to_value(entries))
     }
 }
 
-fn msgpack_key(value: &Value) -> String {
+fn map_key(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
@@ -463,16 +450,64 @@ fn msgpack_key(value: &Value) -> String {
     }
 }
 
+/// Convert decoded map entries into a JSON object without losing distinct keys
+/// that happen to share a string rendering (for example integer `1` and string
+/// `"1"`). Text keys keep their spelling; non-text keys keep their legacy
+/// rendering unless that would collide, in which case a deterministic
+/// `$key:<json>` key is used. Entries are emitted in sorted key order so map
+/// comparison does not depend on wire ordering.
+fn map_to_value(entries: Vec<(Value, Value)>) -> Value {
+    let mut text_entries: BTreeMap<String, Value> = BTreeMap::new();
+    let mut other_entries: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    for (key, value) in entries {
+        match key {
+            Value::String(text) => {
+                text_entries.insert(text, value);
+            }
+            other => {
+                let identity = serde_json::to_string(&other).unwrap_or_default();
+                let rendered = map_key(&other);
+                other_entries.insert(identity, (rendered, value));
+            }
+        }
+    }
+    let mut used: BTreeSet<String> = text_entries.keys().cloned().collect();
+    let mut map: BTreeMap<String, Value> = text_entries.into_iter().collect();
+    for (identity, (rendered, value)) in other_entries {
+        let mut key = rendered;
+        if used.contains(&key) {
+            let base = format!("$key:{identity}");
+            key = base.clone();
+            let mut suffix = 2usize;
+            while used.contains(&key) {
+                key = format!("{base}#{suffix}");
+                suffix += 1;
+            }
+        }
+        used.insert(key.clone());
+        map.insert(key, value);
+    }
+    Value::Object(map.into_iter().collect())
+}
+
+fn float_to_json(value: f64) -> Value {
+    if let Some(number) = Number::from_f64(value) {
+        Value::Number(number)
+    } else if value.is_nan() {
+        json!({"$float": "nan"})
+    } else if value.is_sign_negative() {
+        json!({"$float": "-inf"})
+    } else {
+        json!({"$float": "inf"})
+    }
+}
+
 fn float32(value: f32) -> Value {
-    Number::from_f64(f64::from(value))
-        .map(Value::Number)
-        .unwrap_or(Value::Null)
+    float_to_json(f64::from(value))
 }
 
 fn float64(value: f64) -> Value {
-    Number::from_f64(value)
-        .map(Value::Number)
-        .unwrap_or(Value::Null)
+    float_to_json(value)
 }
 
 /// Decode protobuf wire data without a schema.
@@ -494,16 +529,26 @@ struct ProtoReader<'a> {
     pos: usize,
 }
 
+const MAX_PROTOBUF_FIELD_NUMBER: u64 = (1 << 29) - 1;
+
 impl ProtoReader<'_> {
     fn varint(&mut self) -> Result<u64, String> {
         let mut value = 0u64;
-        for shift in (0..70).step_by(7) {
+        for index in 0..10u32 {
             let byte = *self
                 .bytes
                 .get(self.pos)
                 .ok_or_else(|| "protobuf: truncated varint".to_string())?;
             self.pos += 1;
-            value |= u64::from(byte & 0x7f) << shift;
+            if index == 9 {
+                if byte & 0x80 != 0 {
+                    return Err("protobuf: varint too long".to_string());
+                }
+                if byte > 1 {
+                    return Err("protobuf: varint overflow".to_string());
+                }
+            }
+            value |= u64::from(byte & 0x7f) << (index * 7);
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
@@ -539,6 +584,11 @@ impl ProtoReader<'_> {
             let wire = (key & 7) as u8;
             if field == 0 {
                 return Err("protobuf: field number 0".to_string());
+            }
+            if field > MAX_PROTOBUF_FIELD_NUMBER {
+                return Err(format!(
+                    "protobuf: field number {field} exceeds {MAX_PROTOBUF_FIELD_NUMBER}"
+                ));
             }
             if wire == 4 {
                 return match end_group {
