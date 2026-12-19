@@ -129,3 +129,87 @@ fn immediate_values_change_the_function_hash() {
     let second = summarize(&function("0x87654321"));
     assert_ne!(first, second, "{first}\n{second}");
 }
+
+#[test]
+fn counts_trailing_basic_block_without_terminator() {
+    let summary = summarize(
+        "Disassembly of section .text:\n\
+         <foo>:\n\
+         401000: nop\n\
+         401001: add eax, 1\n",
+    );
+    assert!(summary.contains("// fn foo insns=2 blocks=1"), "{summary}");
+}
+
+#[test]
+fn arm_conditional_branches_are_not_calls_and_end_blocks() {
+    let disassembly = "Disassembly of section .text:\n\
+        <foo>:\n\
+        1000: ble 0x1020\n\
+        1004: blne 0x2000\n\
+        1008: ret\n\
+        <bar>:\n\
+        2000: bx lr\n";
+    let summary = summarize(disassembly);
+    assert!(
+        summary.contains("// fn foo insns=3 blocks=2 calls=bar"),
+        "{summary}"
+    );
+    assert!(!summary.contains("ble,"), "{summary}");
+}
+
+#[test]
+fn resolves_pc_relative_arm_calls_and_normalizes_relative_targets() {
+    let disassembly = "Disassembly of section .text:\n\
+        <callsite>:\n\
+        1000: bl $+0x10\n\
+        1004: blr x8\n\
+        1008: ret\n\
+        <callee>:\n\
+        1010: ret\n";
+    let summary = summarize(disassembly);
+    assert!(
+        summary.contains("// fn callsite insns=3 blocks=2 calls=callee,x8"),
+        "{summary}"
+    );
+    assert_eq!(normalize_instruction("b $+0x10"), "b 0xADDR");
+    assert_eq!(normalize_instruction("bl $-0x4"), "bl 0xADDR");
+    assert_eq!(normalize_instruction("ldr x0, $+0x20"), "ldr x0, 0xREL");
+    assert_eq!(normalize_instruction("adr x0, $+0x20"), "adr x0, 0xADDR");
+    assert_eq!(normalize_instruction("ble 0x1234"), "ble 0xADDR");
+    assert_eq!(normalize_instruction("bleq $+0x10"), "bleq 0xADDR");
+}
+
+#[test]
+fn parses_external_objdump_raw_bytes_comments_and_offset_labels() {
+    let disassembly = "Disassembly of section .text:\n\
+        0000000000401000 <demo>:\n\
+        \t401000:\t55                   \tpush   %rbp\n\
+        \t401001:\t48 8d 05 e9 0c 00 00 \tlea    0xce9(%rip),%rax        # 402000 <data>\n\
+        \t401008:\tc3                   \tret\n\
+        0000000000401004 <demo+0x4>:\n\
+        \t401004:\tnop\n";
+    let summary = summarize(disassembly);
+    assert!(summary.contains("// fn demo insns=4 blocks=2"), "{summary}");
+    assert!(!summary.contains("// fn demo+0x4"), "{summary}");
+}
+
+#[test]
+fn normalizes_tabs_uppercase_hex_and_indirect_call_targets() {
+    let disassembly = "Disassembly of section .text:\n\
+        0000000000401000 <caller>:\n\
+        \t401000:\tcall\t0x402000\n\
+        \t401005:\tcall qword ptr [rip + 0x10]\n\
+        \t40100c:\tret\n\
+        <callee>:\n\
+        402000: ret\n";
+    let summary = summarize(disassembly);
+    assert!(
+        summary.contains("calls=callee,qword ptr [rip + 0xREL]"),
+        "{summary}"
+    );
+    assert_eq!(
+        normalize_instruction("mov eax, [0X401000]"),
+        "mov eax, [0xADDR]"
+    );
+}

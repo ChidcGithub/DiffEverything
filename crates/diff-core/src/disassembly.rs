@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use yaxpeax_arch::{Decoder, Reader, U8Reader};
+use yaxpeax_arch::{DecodeError as _, Decoder, Reader, U8Reader};
 use zip::ZipArchive;
 
 const DEFAULT_MAX_LINES: usize = 20_000;
@@ -141,21 +141,101 @@ fn disassemble_external(tool: &Path, path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmMode {
+    Arm,
+    Thumb,
+}
+
+fn emit_unknown(output: &mut String, address: u64, bytes: &[u8]) {
+    match bytes {
+        [low, high] => {
+            let value = u16::from_le_bytes([*low, *high]);
+            let _ = writeln!(output, "{address:x}: .hword 0x{value:04x}");
+        }
+        [a, b, c, d] => {
+            let value = u32::from_le_bytes([*a, *b, *c, *d]);
+            let _ = writeln!(output, "{address:x}: .word 0x{value:08x}");
+        }
+        _ => {
+            for (index, byte) in bytes.iter().enumerate() {
+                let _ = writeln!(
+                    output,
+                    "{:x}: .byte 0x{byte:02x}",
+                    address.saturating_add(index as u64)
+                );
+            }
+        }
+    }
+}
+
 macro_rules! decode_section {
-    ($decoder:expr, $data:expr, $address:expr, $symbols:expr, $output:expr) => {{
+    ($decoder:expr, $data:expr, $address:expr, $symbols:expr, $output:expr, $step:expr) => {{
         let decoder = $decoder;
-        let mut reader = U8Reader::new($data);
-        loop {
-            let offset = <U8Reader as Reader<u64, u8>>::total_offset(&mut reader);
-            let address = $address.saturating_add(offset);
+        let data: &[u8] = $data;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let address = $address.saturating_add(offset as u64);
             if let Some(name) = $symbols.get(&address) {
                 let _ = writeln!($output, "<{name}>:");
             }
+            let mut reader = U8Reader::new(&data[offset..]);
             match decoder.decode(&mut reader) {
                 Ok(instruction) => {
+                    let consumed =
+                        <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
+                    if consumed == 0 {
+                        break;
+                    }
                     let _ = writeln!($output, "{address:x}: {instruction}");
+                    offset += consumed;
                 }
-                Err(_) => break,
+                Err(error) => {
+                    if error.data_exhausted() {
+                        break;
+                    }
+                    let skip = ($step).min(data.len() - offset);
+                    emit_unknown(&mut $output, address, &data[offset..offset + skip]);
+                    offset += skip;
+                }
+            }
+        }
+    }};
+}
+
+macro_rules! decode_arm_section {
+    ($data:expr, $address:expr, $symbols:expr, $modes:expr, $output:expr) => {{
+        let mut decoder = <yaxpeax_arm::armv7::ARMv7 as yaxpeax_arch::Arch>::Decoder::default();
+        let data: &[u8] = $data;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let address = $address.saturating_add(offset as u64);
+            if let Some(mode) = $modes.get(&address) {
+                decoder.set_thumb_mode(*mode == ArmMode::Thumb);
+            }
+            if let Some(name) = $symbols.get(&address) {
+                let _ = writeln!($output, "<{name}>:");
+            }
+            let mut reader = U8Reader::new(&data[offset..]);
+            match decoder.decode(&mut reader) {
+                Ok(instruction) => {
+                    let consumed =
+                        <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
+                    if consumed == 0 {
+                        break;
+                    }
+                    let _ = writeln!($output, "{address:x}: {instruction}");
+                    offset += consumed;
+                }
+                Err(error) => {
+                    if error.data_exhausted() {
+                        break;
+                    }
+                    let step = if decoder.in_thumb_mode() { 2 } else { 4 };
+                    let skip = step.min(data.len() - offset);
+                    emit_unknown(&mut $output, address, &data[offset..offset + skip]);
+                    offset += skip;
+                }
             }
         }
     }};
@@ -165,21 +245,198 @@ macro_rules! decode_section {
 ///
 /// Only executable sections are emitted. Function symbols become labels and
 /// each instruction is prefixed with its virtual address; the normalizer later
-/// removes addresses so layout shifts do not dominate the diff.
+/// removes addresses so layout shifts do not dominate the diff. Fat Mach-O
+/// images emit every supported architecture slice in file order.
 pub fn disassemble_bytes(bytes: &[u8]) -> Result<String, String> {
-    let file = object::File::parse(bytes).map_err(|error| error.to_string())?;
-    let mut symbols: BTreeMap<u64, String> = BTreeMap::new();
-    for symbol in file.symbols() {
-        if symbol.kind() == SymbolKind::Text
-            && let Ok(name) = symbol.name()
-            && !name.is_empty()
-        {
-            symbols
-                .entry(symbol.address())
-                .or_insert_with(|| name.to_string());
+    if let Some(slices) = fat_macho_slices(bytes) {
+        let slices = slices?;
+        return disassemble_fat_slices(&slices);
+    }
+    disassemble_thin(bytes)
+}
+
+fn disassemble_fat_slices(slices: &[(u32, &[u8])]) -> Result<String, String> {
+    let mut output = String::new();
+    let mut errors = Vec::new();
+    let mut produced = 0usize;
+    for (index, (cputype, slice)) in slices.iter().enumerate() {
+        let architecture = macho_arch_name(*cputype);
+        match disassemble_thin(slice) {
+            Ok(text) => {
+                let _ = writeln!(
+                    output,
+                    "Disassembly of Mach-O slice {index} ({architecture}):"
+                );
+                output.push_str(&text);
+                produced += 1;
+            }
+            Err(error) => errors.push(format!("slice {index} ({architecture}): {error}")),
         }
     }
+    if produced == 0 {
+        return Err(if errors.is_empty() {
+            "no Mach-O slices".to_string()
+        } else {
+            errors.join("; ")
+        });
+    }
+    for error in errors {
+        let _ = writeln!(output, "// disassembly unavailable for {error}");
+    }
+    Ok(output)
+}
 
+type FatMachOSlices<'a> = Vec<(u32, &'a [u8])>;
+
+fn fat_macho_slices(bytes: &[u8]) -> Option<Result<FatMachOSlices<'_>, String>> {
+    let (is_64, little_endian) = match bytes.get(0..4)? {
+        [0xca, 0xfe, 0xba, 0xbe] => (false, false),
+        [0xca, 0xfe, 0xba, 0xbf] => (true, false),
+        [0xbe, 0xba, 0xfe, 0xca] => (false, true),
+        [0xbf, 0xba, 0xfe, 0xca] => (true, true),
+        _ => return None,
+    };
+    Some(parse_fat_macho_slices(bytes, is_64, little_endian))
+}
+
+fn parse_fat_macho_slices<'a>(
+    bytes: &'a [u8],
+    is_64: bool,
+    little_endian: bool,
+) -> Result<FatMachOSlices<'a>, String> {
+    if bytes.len() < 8 {
+        return Err("truncated fat Mach-O header".to_string());
+    }
+    let count = read_u32(&bytes[4..8], little_endian) as usize;
+    if count == 0 || count > 64 {
+        return Err(format!("invalid fat Mach-O architecture count: {count}"));
+    }
+    let entry_size = if is_64 { 32 } else { 20 };
+    let table_end = 8usize
+        .checked_add(
+            count
+                .checked_mul(entry_size)
+                .ok_or_else(|| "fat Mach-O table overflow".to_string())?,
+        )
+        .ok_or_else(|| "fat Mach-O table overflow".to_string())?;
+    if table_end > bytes.len() {
+        return Err("truncated fat Mach-O table".to_string());
+    }
+    let mut slices = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = &bytes[8 + index * entry_size..8 + (index + 1) * entry_size];
+        let cputype = read_u32(&entry[0..4], little_endian);
+        let (offset, size) = if is_64 {
+            (
+                read_u64(&entry[8..16], little_endian),
+                read_u64(&entry[16..24], little_endian),
+            )
+        } else {
+            (
+                u64::from(read_u32(&entry[8..12], little_endian)),
+                u64::from(read_u32(&entry[12..16], little_endian)),
+            )
+        };
+        let offset =
+            usize::try_from(offset).map_err(|_| "fat Mach-O offset overflow".to_string())?;
+        let size = usize::try_from(size).map_err(|_| "fat Mach-O size overflow".to_string())?;
+        let slice = offset
+            .checked_add(size)
+            .and_then(|end| bytes.get(offset..end))
+            .ok_or_else(|| format!("fat Mach-O slice {index} is out of range"))?;
+        slices.push((cputype, slice));
+    }
+    Ok(slices)
+}
+
+fn read_u32(bytes: &[u8], little_endian: bool) -> u32 {
+    let value: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
+    if little_endian {
+        u32::from_le_bytes(value)
+    } else {
+        u32::from_be_bytes(value)
+    }
+}
+
+fn read_u64(bytes: &[u8], little_endian: bool) -> u64 {
+    let value: [u8; 8] = bytes.try_into().unwrap_or([0; 8]);
+    if little_endian {
+        u64::from_le_bytes(value)
+    } else {
+        u64::from_be_bytes(value)
+    }
+}
+
+fn macho_arch_name(cputype: u32) -> &'static str {
+    match cputype {
+        7 => "i386",
+        0x0100_0007 => "x86_64",
+        12 => "arm",
+        0x0100_000c => "arm64",
+        18 => "ppc",
+        0x0100_0012 => "ppc64",
+        _ => "unknown",
+    }
+}
+
+fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
+    let file = object::File::parse(bytes).map_err(|error| error.to_string())?;
+    let arm = file.architecture() == object::Architecture::Arm;
+    let mut symbols_by_section: BTreeMap<usize, BTreeMap<u64, String>> = BTreeMap::new();
+    let mut arm_modes: BTreeMap<usize, BTreeMap<u64, ArmMode>> = BTreeMap::new();
+    for symbol in file.symbols() {
+        if symbol.is_undefined() {
+            continue;
+        }
+        let Ok(name) = symbol.name() else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let Some(section_index) = symbol.section_index() else {
+            continue;
+        };
+        if arm && matches!(name, "$a" | "$t") {
+            let address = symbol.address() & !1;
+            let mode = if name == "$t" {
+                ArmMode::Thumb
+            } else {
+                ArmMode::Arm
+            };
+            arm_modes
+                .entry(section_index.0)
+                .or_default()
+                .entry(address)
+                .or_insert(mode);
+            continue;
+        }
+        if symbol.kind() != SymbolKind::Text {
+            continue;
+        }
+        let raw_address = symbol.address();
+        let (address, thumb) = if arm {
+            (raw_address & !1, raw_address & 1 != 0)
+        } else {
+            (raw_address, false)
+        };
+        if arm && thumb {
+            arm_modes
+                .entry(section_index.0)
+                .or_default()
+                .entry(address)
+                .or_insert(ArmMode::Thumb);
+        }
+        symbols_by_section
+            .entry(section_index.0)
+            .or_default()
+            .entry(address)
+            .or_insert_with(|| name.to_string());
+    }
+
+    let architecture = file.architecture();
+    let empty_symbols: BTreeMap<u64, String> = BTreeMap::new();
+    let empty_modes: BTreeMap<u64, ArmMode> = BTreeMap::new();
     let mut output = String::new();
     for section in file.sections() {
         if section.kind() != object::SectionKind::Text {
@@ -194,14 +451,19 @@ pub fn disassemble_bytes(bytes: &[u8]) -> Result<String, String> {
         let name = section.name().unwrap_or("<invalid>");
         let _ = writeln!(output, "Disassembly of section {name}:");
         let address = section.address();
-        match file.architecture() {
+        let section_index = section.index().0;
+        let symbols = symbols_by_section
+            .get(&section_index)
+            .unwrap_or(&empty_symbols);
+        match architecture {
             object::Architecture::X86_64 => {
                 decode_section!(
                     yaxpeax_x86::amd64::InstDecoder::default(),
                     data,
                     address,
                     symbols,
-                    output
+                    output,
+                    1
                 );
             }
             object::Architecture::I386 => {
@@ -210,7 +472,8 @@ pub fn disassemble_bytes(bytes: &[u8]) -> Result<String, String> {
                     data,
                     address,
                     symbols,
-                    output
+                    output,
+                    1
                 );
             }
             object::Architecture::Aarch64 => {
@@ -219,17 +482,13 @@ pub fn disassemble_bytes(bytes: &[u8]) -> Result<String, String> {
                     data,
                     address,
                     symbols,
-                    output
+                    output,
+                    4
                 );
             }
             object::Architecture::Arm => {
-                decode_section!(
-                    <yaxpeax_arm::armv7::ARMv7 as yaxpeax_arch::Arch>::Decoder::default(),
-                    data,
-                    address,
-                    symbols,
-                    output
-                );
+                let modes = arm_modes.get(&section_index).unwrap_or(&empty_modes);
+                decode_arm_section!(data, address, symbols, modes, output);
             }
             other => {
                 return Err(format!("embedded disassembler does not support {other:?}"));

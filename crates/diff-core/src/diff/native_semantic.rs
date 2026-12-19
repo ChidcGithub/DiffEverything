@@ -2,6 +2,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+const ARM_CONDITION_CODES: [&str; 14] = [
+    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le",
+];
+
 /// Build a function-level semantic summary from raw disassembly.
 ///
 /// The embedded/external disassembler emits symbol boundaries as `<name>:`
@@ -9,7 +13,9 @@ use std::fmt::Write as _;
 /// instruction count, basic-block count, outgoing calls and hashes of each
 /// block. Addresses are stripped from block hashes so layout shifts do not
 /// change them; direct calls are resolved to symbol names when the target
-/// matches a function boundary.
+/// matches a function boundary. Embedded ARM/AArch64 branches print
+/// PC-relative offsets (`$+0x...`/`$-0x...`), which are resolved using the
+/// instruction address before symbol lookup.
 pub fn summarize(disassembly: &str) -> String {
     let starts = function_starts(disassembly);
     let mut functions: Vec<FunctionSummary> = Vec::new();
@@ -30,6 +36,12 @@ pub fn summarize(disassembly: &str) -> String {
             continue;
         }
         if let Some(name) = label_name(line) {
+            // External objdump prints `<foo+0x12>:` labels for local targets
+            // inside a function. They resolve calls to offset symbols, but
+            // must not start a new function.
+            if is_offset_label(&name) {
+                continue;
+            }
             if !current.instructions.is_empty() {
                 functions.push(current);
             }
@@ -43,7 +55,7 @@ pub fn summarize(disassembly: &str) -> String {
             current.name = format!("section:{section}");
         }
         current.start.get_or_insert(address);
-        current.push(instruction, &starts);
+        current.push(address, instruction, &starts);
     }
     if !current.instructions.is_empty() {
         functions.push(current);
@@ -54,8 +66,8 @@ pub fn summarize(disassembly: &str) -> String {
     for function in functions.iter_mut().take(5_000) {
         let calls = function.calls.iter().cloned().collect::<Vec<_>>().join(",");
         let insns = function.instructions.len();
-        let blocks = function.blocks.len();
         let hash = function.hash();
+        let blocks = function.blocks.len();
         let _ = writeln!(
             output,
             "// fn {} insns={} blocks={} calls={} hash={}",
@@ -93,17 +105,13 @@ impl FunctionSummary {
         }
     }
 
-    fn push(&mut self, raw_instruction: &str, starts: &BTreeMap<u64, String>) {
+    fn push(&mut self, address: u64, raw_instruction: &str, starts: &BTreeMap<u64, String>) {
         let instruction = normalize_instruction(raw_instruction);
         self.instructions.push(instruction.clone());
         self.current_block.push_str(&instruction);
         self.current_block.push('\n');
         if let Some(target) = call_target(raw_instruction) {
-            let target = target
-                .parse_target()
-                .and_then(|address| starts.get(&address).cloned())
-                .unwrap_or(target.0);
-            self.calls.insert(target);
+            self.calls.insert(target.resolve(address, starts));
         }
         let mnemonic = raw_instruction
             .split_whitespace()
@@ -140,6 +148,13 @@ fn function_starts(disassembly: &str) -> BTreeMap<u64, String> {
     let mut pending: Option<String> = None;
     for raw_line in disassembly.lines() {
         let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("Disassembly of section ") {
+            pending = None;
+            continue;
+        }
         if let Some(name) = label_name(line) {
             pending = Some(name);
             continue;
@@ -171,31 +186,116 @@ fn label_name(line: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+fn is_offset_label(name: &str) -> bool {
+    for separator in ['+', '-'] {
+        if let Some((_, offset)) = name.rsplit_once(separator)
+            && let Some(hex) = offset
+                .strip_prefix("0x")
+                .or_else(|| offset.strip_prefix("0X"))
+            && !hex.is_empty()
+            && hex.chars().all(|character| character.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Split an instruction line after the address prefix. Embedded output does
-/// not print raw bytes; external objdump may print tabs and byte columns.
+/// not print raw bytes; external objdump may print tabs, byte columns and
+/// resolved-address comments.
 fn split_instruction(line: &str) -> Option<(u64, &str)> {
     let (address, rest) = line.split_once(':')?;
-    let address = u64::from_str_radix(address.trim(), 16).ok()?;
-    let rest = rest.trim();
+    let address = address.trim();
+    let address = address
+        .strip_prefix("0x")
+        .or_else(|| address.strip_prefix("0X"))
+        .unwrap_or(address);
+    if address.is_empty()
+        || !address
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let address = u64::from_str_radix(address, 16).ok()?;
+    let mut rest = rest.trim_start();
+    if rest.is_empty() || rest.starts_with('<') {
+        return None;
+    }
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        if !is_raw_byte_token(token) && token != "..." {
+            break;
+        }
+        rest = rest[end..].trim_start();
+    }
+    let rest = strip_objdump_comment(rest);
     if rest.is_empty() || rest.starts_with('<') {
         return None;
     }
     Some((address, rest))
 }
 
-fn call_target(instruction: &str) -> Option<RawTarget> {
-    let (mnemonic, operand) = instruction.split_once(' ')?;
-    let mnemonic = mnemonic.to_ascii_lowercase();
-    if mnemonic != "call" && mnemonic != "callq" && !mnemonic.starts_with("bl") && mnemonic != "blr"
-    {
+fn is_raw_byte_token(token: &str) -> bool {
+    token.len() == 2 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn strip_objdump_comment(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'#'
+            && index > 0
+            && bytes[index - 1].is_ascii_whitespace()
+            && bytes
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_whitespace())
+        {
+            return rest[..index].trim_end();
+        }
+    }
+    rest
+}
+
+enum CallTarget {
+    Direct {
+        token: String,
+        symbolic: Option<String>,
+    },
+    Indirect(String),
+}
+
+impl CallTarget {
+    fn resolve(self, address: u64, starts: &BTreeMap<u64, String>) -> String {
+        match self {
+            Self::Indirect(normalized) => normalized,
+            Self::Direct { token, symbolic } => {
+                if let Some(symbolic) = symbolic {
+                    return symbolic;
+                }
+                if let Some(target) = resolve_target_address(&token, address)
+                    && let Some(name) = starts.get(&target)
+                {
+                    return name.clone();
+                }
+                token
+            }
+        }
+    }
+}
+
+fn call_target(instruction: &str) -> Option<CallTarget> {
+    let split = instruction.find(char::is_whitespace)?;
+    let mnemonic = instruction[..split].to_ascii_lowercase();
+    if !is_call_mnemonic(&mnemonic) {
         return None;
     }
-    let operand = operand.trim();
-    let token = operand
-        .split([' ', ',', '\t'])
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let operand = instruction[split..].trim();
+    if operand.is_empty() {
+        return None;
+    }
+    let token = operand.split_whitespace().next().unwrap_or_default().trim();
     if token.is_empty() {
         return None;
     }
@@ -206,32 +306,120 @@ fn call_target(instruction: &str) -> Option<RawTarget> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
-    Some(RawTarget(symbolic.unwrap_or_else(|| token.to_string())))
+    if symbolic.is_some() {
+        return Some(CallTarget::Direct {
+            token: token.to_string(),
+            symbolic,
+        });
+    }
+    if is_indirect_operand(operand, token) {
+        return Some(CallTarget::Indirect(normalize_operand(operand)));
+    }
+    Some(CallTarget::Direct {
+        token: token.to_string(),
+        symbolic: None,
+    })
 }
 
-struct RawTarget(String);
+fn is_indirect_operand(operand: &str, token: &str) -> bool {
+    token.starts_with('*')
+        || token.starts_with('%')
+        || operand.contains('[')
+        || operand.contains('(')
+        || has_memory_register(token)
+}
 
-impl RawTarget {
-    fn parse_target(&self) -> Option<u64> {
-        let value = self.0.trim();
-        let value = value.strip_prefix("0x").unwrap_or(value);
-        u64::from_str_radix(value, 16).ok()
+fn resolve_target_address(token: &str, instruction_address: u64) -> Option<u64> {
+    let token = token.trim().trim_end_matches(',');
+    if let Some(offset) = parse_relative_offset(token) {
+        return Some(instruction_address.wrapping_add(offset as u64));
     }
+    parse_hex_address(token)
+}
+
+fn parse_relative_offset(token: &str) -> Option<i64> {
+    let (negative, rest) = if let Some(rest) = token.strip_prefix("$+") {
+        (false, rest)
+    } else {
+        (true, token.strip_prefix("$-")?)
+    };
+    let digits = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+        .unwrap_or(rest);
+    if digits.is_empty()
+        || !digits
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let magnitude = i64::try_from(u64::from_str_radix(digits, 16).ok()?).ok()?;
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+fn parse_hex_address(token: &str) -> Option<u64> {
+    let token = token.trim();
+    let digits = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+        .unwrap_or(token);
+    if digits.is_empty()
+        || !digits
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+fn is_arm_condition(suffix: &str) -> bool {
+    ARM_CONDITION_CODES.contains(&suffix)
+}
+
+fn is_call_mnemonic(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic,
+        "call"
+            | "callq"
+            | "calll"
+            | "callw"
+            | "lcall"
+            | "lcallq"
+            | "lcalll"
+            | "bl"
+            | "blx"
+            | "blr"
+            | "blraa"
+            | "blrab"
+            | "blraaz"
+            | "blrabz"
+    ) || mnemonic.strip_prefix("blx").is_some_and(is_arm_condition)
+        || mnemonic.strip_prefix("bl").is_some_and(is_arm_condition)
+}
+
+fn is_conditional_branch(mnemonic: &str) -> bool {
+    if matches!(mnemonic, "b" | "bx" | "bxj" | "br" | "blr") {
+        return true;
+    }
+    mnemonic.strip_prefix('b').is_some_and(is_arm_condition)
+        || mnemonic.strip_prefix("bx").is_some_and(is_arm_condition)
+        || mnemonic.strip_prefix("bxj").is_some_and(is_arm_condition)
+        || mnemonic.starts_with("b.")
+        || mnemonic.starts_with("bc.")
 }
 
 fn is_block_end(mnemonic: &str) -> bool {
     mnemonic.starts_with("ret")
-        || mnemonic == "iret"
-        || mnemonic == "iretd"
-        || mnemonic == "iretq"
-        || mnemonic == "br"
-        || mnemonic == "bx"
-        || mnemonic == "blr"
-        || mnemonic == "rti"
+        || mnemonic.starts_with("iret")
+        || matches!(
+            mnemonic,
+            "eret" | "eretaa" | "eretab" | "rfe" | "rti" | "hlt" | "ud2" | "int3" | "brk"
+        )
+        || is_conditional_branch(mnemonic)
         || mnemonic == "jmp"
-        || mnemonic == "b"
         || mnemonic.starts_with('j')
-        || mnemonic.starts_with("b.")
         || mnemonic.starts_with("cb")
         || mnemonic.starts_with("tb")
 }
@@ -280,16 +468,12 @@ fn branch_target_index(mnemonic: &str) -> Option<usize> {
     if mnemonic == "adr" || mnemonic == "adrp" {
         return Some(1);
     }
-    (mnemonic == "call"
-        || mnemonic == "callq"
+    (is_call_mnemonic(mnemonic)
         || mnemonic == "jmp"
         || mnemonic == "jmpq"
         || mnemonic.starts_with('j')
         || mnemonic.starts_with("loop")
-        || mnemonic == "b"
-        || mnemonic == "bl"
-        || mnemonic == "blx"
-        || mnemonic.starts_with("b."))
+        || is_conditional_branch(mnemonic))
     .then_some(0)
 }
 
@@ -319,7 +503,7 @@ fn normalize_branch_target(operand: &str) -> String {
     }
     let token_end = operand.find(char::is_whitespace).unwrap_or(operand.len());
     let token = &operand[..token_end];
-    if is_address_token(token) {
+    if parse_relative_offset(token).is_some() || is_address_token(token) {
         return format!("0xADDR{}", &operand[token_end..]);
     }
     normalize_operand(operand)
@@ -329,6 +513,9 @@ fn normalize_operand(operand: &str) -> String {
     let operand = operand.trim();
     if operand.is_empty() {
         return String::new();
+    }
+    if parse_relative_offset(operand).is_some() {
+        return "0xREL".to_string();
     }
     if let Some(normalized) = normalize_bracketed(operand) {
         return normalized;
@@ -452,6 +639,7 @@ fn has_memory_register(text: &str) -> bool {
                     | "pc"
                     | "lr"
                     | "fp"
+                    | "sl"
             ) || token.strip_prefix('r').is_some_and(|rest| {
                 let rest = rest
                     .strip_suffix('d')
@@ -473,7 +661,10 @@ fn has_memory_register(text: &str) -> bool {
 
 fn is_address_token(token: &str) -> bool {
     let token = token.trim();
-    if let Some(hex) = token.strip_prefix("0x") {
+    if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
         return !hex.is_empty() && hex.chars().all(|character| character.is_ascii_hexdigit());
     }
     !token.is_empty()
@@ -487,7 +678,7 @@ fn replace_hex_numbers(text: &str, replacement: &str) -> String {
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'0'
-            && bytes.get(index + 1) == Some(&b'x')
+            && matches!(bytes.get(index + 1), Some(b'x' | b'X'))
             && (index == 0
                 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'))
         {
