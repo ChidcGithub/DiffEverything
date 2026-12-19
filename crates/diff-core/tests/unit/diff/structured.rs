@@ -157,3 +157,337 @@ fn parses_xml_and_finds_text_change() {
         change.path.contains("children[1]") && change.left == Some(Value::String("b".into()))
     }));
 }
+
+#[test]
+fn yaml_resolves_merge_keys_anchors_and_non_string_keys() {
+    let yaml = b"\
+base: &base
+  host: localhost
+  port: 8080
+  mode: safe
+extra: &extra
+  mode: fast
+  tls: true
+service:
+  <<: [*base, *extra]
+  port: 9090
+copy: *base
+numeric:
+  1: one
+  true: yes
+  null: none
+tagged: !Thing value
+";
+    let value = parse_structured(FileKind::Yaml, yaml).unwrap();
+    assert_eq!(value["service"]["host"], Value::String("localhost".into()));
+    assert_eq!(value["service"]["port"], Value::from(9090));
+    assert_eq!(value["service"]["mode"], Value::String("safe".into()));
+    assert_eq!(value["service"]["tls"], Value::Bool(true));
+    assert_eq!(value["copy"]["port"], Value::from(8080));
+    assert_eq!(value["numeric"]["1"], Value::String("one".into()));
+    assert_eq!(value["numeric"]["true"], Value::String("yes".into()));
+    assert_eq!(value["numeric"]["null"], Value::String("none".into()));
+    assert_eq!(value["tagged"]["!Thing"], Value::String("value".into()));
+
+    let expanded = b"\
+service:
+  host: localhost
+  port: 9090
+  mode: safe
+  tls: true
+";
+    let expanded_value = parse_structured(FileKind::Yaml, expanded).unwrap();
+    let left = value.get("service").unwrap();
+    let right = expanded_value.get("service").unwrap();
+    assert!(compare_values("yaml", left, right, 100).changes.is_empty());
+}
+
+#[test]
+fn yaml_supports_multiple_documents_and_non_finite_numbers() {
+    let docs = parse_structured(FileKind::Yaml, b"a: 1\n---\na: 2\n").unwrap();
+    assert_eq!(docs, serde_json::json!([{"a": 1}, {"a": 2}]));
+    assert_eq!(parse_structured(FileKind::Yaml, b"").unwrap(), Value::Null);
+
+    let value = parse_structured(FileKind::Yaml, b"pos: .inf\nneg: -.inf\nnan: .nan\n").unwrap();
+    assert_eq!(value["pos"]["$float"], Value::String("inf".into()));
+    assert_eq!(value["neg"]["$float"], Value::String("-inf".into()));
+    assert_eq!(value["nan"]["$float"], Value::String("nan".into()));
+    assert_eq!(
+        parse_structured(FileKind::Yaml, b"big: 18446744073709551615\n").unwrap()["big"],
+        Value::from(u64::MAX)
+    );
+}
+
+#[test]
+fn toml_normalizes_datetimes_and_non_finite_floats() {
+    let left = parse_structured(
+        FileKind::Toml,
+        b"rollover = 1979-05-27T00:32:00+01:00\nwhen = 1979-05-27T08:32:00+01:00\nfraction = 1979-05-27T07:32:00.500Z\nlocal = 1979-05-27T07:32:00\n",
+    )
+    .unwrap();
+    let right = parse_structured(
+        FileKind::Toml,
+        b"rollover = 1979-05-26T23:32:00Z\nwhen = 1979-05-27T07:32:00Z\nfraction = 1979-05-27T07:32:00.5Z\nlocal = 1979-05-27T07:32:00.000\n",
+    )
+    .unwrap();
+    assert_eq!(
+        left["rollover"],
+        Value::String("1979-05-26T23:32:00Z".into())
+    );
+    assert_eq!(left["when"], Value::String("1979-05-27T07:32:00Z".into()));
+    assert_eq!(
+        left["fraction"],
+        Value::String("1979-05-27T07:32:00.5Z".into())
+    );
+    assert_eq!(left["local"], Value::String("1979-05-27T07:32:00".into()));
+    assert!(
+        compare_values("toml", &left, &right, 100)
+            .changes
+            .is_empty()
+    );
+
+    let special = parse_structured(FileKind::Toml, b"a = inf\nb = -inf\nc = nan\n").unwrap();
+    assert_eq!(special["a"]["$float"], Value::String("inf".into()));
+    assert_eq!(special["b"]["$float"], Value::String("-inf".into()));
+    assert_eq!(special["c"]["$float"], Value::String("nan".into()));
+}
+
+#[test]
+fn ini_handles_quotes_comments_and_colon_delimiters() {
+    let ini = b"\
+; full-line comment
+url: https://example.com/a:b
+color = #ff00aa
+note = \"semi;colon # hash\" ; trailing
+single = 'a;b' # trailing
+enabled = True
+root = raw;comment
+[server] ; section comment
+host: localhost
+";
+    let value = parse_structured(FileKind::Ini, ini).unwrap();
+    assert_eq!(
+        value["url"],
+        Value::String("https://example.com/a:b".into())
+    );
+    assert_eq!(value["color"], Value::String("#ff00aa".into()));
+    assert_eq!(value["note"], Value::String("semi;colon # hash".into()));
+    assert_eq!(value["single"], Value::String("a;b".into()));
+    assert_eq!(value["enabled"], Value::Bool(true));
+    assert_eq!(value["root"], Value::String("raw".into()));
+    assert_eq!(value["server"]["host"], Value::String("localhost".into()));
+}
+
+#[test]
+fn xml_resolves_entities_and_keeps_contiguous_text_together() {
+    let value = parse_xml(b"<root>AT&amp;T &#x2603; <![CDATA[<raw>]]> ok</root>").unwrap();
+    assert_eq!(
+        value["text"],
+        Value::String("AT&T \u{2603} <raw> ok".into())
+    );
+    let entity = parse_xml(b"<root>A &lt; B &amp;&amp; C &gt; D</root>").unwrap();
+    assert_eq!(entity["text"], Value::String("A < B && C > D".into()));
+    let plain = parse_xml(b"<root>A &amp; B</root>").unwrap();
+    let escaped = parse_xml(b"<root>A &amp;amp; B</root>").unwrap();
+    assert_ne!(plain["text"], escaped["text"]);
+    assert!(parse_xml(b"<root>&unknown;</root>").is_err());
+    assert!(parse_xml(b"<a><b></a></b>").is_err());
+}
+
+#[test]
+fn html_collapses_text_whitespace_and_preserves_preformatted_text() {
+    let left = parse_html(b"<html><body><p>Hello world</p><pre>a  b</pre></body></html>").unwrap();
+    let right = parse_html(
+        b"<html>\n  <body>\n    <p>Hello\n      world</p>\n    <pre>a  b</pre>\n  </body>\n</html>",
+    )
+    .unwrap();
+    assert!(
+        compare_values("html", &left, &right, 100)
+            .changes
+            .is_empty()
+    );
+
+    let spaced = parse_html(b"<pre>a  b</pre>").unwrap();
+    let single = parse_html(b"<pre>a b</pre>").unwrap();
+    assert!(
+        !compare_values("html", &spaced, &single, 100)
+            .changes
+            .is_empty()
+    );
+}
+
+#[test]
+fn escapes_ambiguous_object_keys_in_paths() {
+    let left = serde_json::json!({
+        "a.b": 1,
+        "normal-key": 1,
+        "space key": 1,
+        "quote\"key": 1,
+        "nested": {"x[0]": 1}
+    });
+    let right = serde_json::json!({
+        "a.b": 2,
+        "normal-key": 1,
+        "space key": 2,
+        "quote\"key": 2,
+        "nested": {"x[0]": 2}
+    });
+    let diff = compare_values("json", &left, &right, 100);
+    let paths: Vec<_> = diff
+        .changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .collect();
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    assert!(paths.contains(&r#"$["a.b"]"#));
+    assert!(paths.contains(&r#"$["space key"]"#));
+    assert!(paths.contains(&r#"$["quote\"key"]"#));
+    assert!(paths.contains(&r#"$.nested["x[0]"]"#));
+    assert!(!paths.iter().any(|path| path.contains("normal-key")));
+}
+
+#[test]
+fn openapi_breaking_rules_cover_parameters_inline_schemas_and_constraints() {
+    let left: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {
+            "/pets/{id}": {
+              "get": {
+                "parameters": [
+                  {"name": "id", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}},
+                  {"name": "verbose", "in": "query", "required": false, "schema": {"type": "boolean"}}
+                ],
+                "responses": {
+                  "200": {
+                    "description": "ok",
+                    "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "extra": {"type": "string"}}}}}
+                  }
+                }
+              }
+            }
+          },
+          "components": {
+            "schemas": {
+              "Pet": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let right: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {
+            "/pets/{id}": {
+              "get": {
+                "parameters": [
+                  {"name": "id", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 5}},
+                  {"name": "optional", "in": "query", "required": false, "schema": {"type": "boolean"}}
+                ],
+                "responses": {
+                  "200": {
+                    "description": "ok",
+                    "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}}}}}
+                  }
+                }
+              }
+            }
+          },
+          "components": {
+            "schemas": {
+              "Pet": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "tag": {"type": "string"}}}
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let diff = compare_openapi(&left, &right, 500);
+    let breaking = |path: &str| {
+        diff.changes
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap_or_else(|| panic!("missing change {path}: {:?}", diff.changes))
+            .breaking
+    };
+    assert!(breaking("$.paths./pets/{id}.get.parameters[0].in"));
+    assert!(breaking(
+        "$.paths./pets/{id}.get.parameters[0].schema.minimum"
+    ));
+    assert!(breaking("$.paths./pets/{id}.get.parameters[1].name"));
+    assert!(breaking(
+        "$.paths./pets/{id}.get.responses.200.content.application/json.schema.properties.extra"
+    ));
+    assert!(!breaking("$.paths./pets/{id}.get.parameters[0].required"));
+    assert!(!breaking("$.components.schemas.Pet.properties.tag"));
+}
+
+#[test]
+fn openapi_breaking_rules_mark_enum_removal_and_constraint_tightening_only() {
+    let left: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+          "components": {
+            "schemas": {
+              "Item": {
+                "type": "string",
+                "enum": ["a", "b"],
+                "maxLength": 10,
+                "additionalProperties": true
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let right: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+          "components": {
+            "schemas": {
+              "Item": {
+                "type": "string",
+                "enum": ["a"],
+                "maxLength": 20,
+                "minLength": 2,
+                "pattern": "^a",
+                "additionalProperties": false
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let diff = compare_openapi(&left, &right, 500);
+    let breaking = |path: &str| {
+        diff.changes
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap_or_else(|| panic!("missing change {path}: {:?}", diff.changes))
+            .breaking
+    };
+    assert!(breaking("$.components.schemas.Item.enum[1]"));
+    assert!(breaking("$.components.schemas.Item.minLength"));
+    assert!(breaking("$.components.schemas.Item.pattern"));
+    assert!(breaking("$.components.schemas.Item.additionalProperties"));
+    assert!(!breaking("$.components.schemas.Item.maxLength"));
+}
+
+#[test]
+fn structured_diff_marks_truncation_only_when_changes_are_omitted() {
+    let left = serde_json::json!({"a": 1, "b": 1, "c": 1});
+    let right = serde_json::json!({"a": 2, "b": 2, "c": 2});
+    let diff = compare_values("json", &left, &right, 2);
+    assert_eq!(diff.changes.len(), 2);
+    assert!(diff.truncated);
+
+    let equal = compare_values("json", &left, &left, 0);
+    assert!(equal.changes.is_empty());
+    assert!(!equal.truncated);
+
+    let zero = compare_values("json", &left, &right, 0);
+    assert!(zero.changes.is_empty());
+    assert!(zero.truncated);
+}

@@ -1,6 +1,7 @@
 use crate::model::{FileKind, StructuredChange, StructuredChangeKind, StructuredDiff};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 use std::collections::BTreeSet;
@@ -81,11 +82,10 @@ fn element_to_value(
             "HTML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
         ));
     }
+    let tag = element.value().name();
+    let preserve_whitespace = matches!(tag, "pre" | "textarea" | "script" | "style");
     let mut map = Map::new();
-    map.insert(
-        "tag".to_string(),
-        Value::String(element.value().name().to_string()),
-    );
+    map.insert("tag".to_string(), Value::String(tag.to_string()));
 
     let mut attributes = Map::new();
     for (key, value) in element.value().attrs() {
@@ -99,7 +99,13 @@ fn element_to_value(
     let mut children = Vec::new();
     for child in element.children() {
         match child.value() {
-            scraper::node::Node::Text(value) => append_normalized_text(&mut text, value),
+            scraper::node::Node::Text(value) => {
+                if preserve_whitespace {
+                    text.push_str(value);
+                } else {
+                    append_normalized_text(&mut text, value);
+                }
+            }
             scraper::node::Node::Element(_) => {
                 if let Some(element) = scraper::ElementRef::wrap(child) {
                     children.push(element_to_value(element, depth + 1)?);
@@ -114,14 +120,26 @@ fn element_to_value(
 }
 
 fn append_normalized_text(text: &mut String, value: &str) {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    let mut normalized = String::new();
+    let mut in_whitespace = false;
+    for ch in value.trim().chars() {
+        if ch.is_whitespace() {
+            if !in_whitespace {
+                normalized.push(' ');
+                in_whitespace = true;
+            }
+        } else {
+            in_whitespace = false;
+            normalized.push(ch);
+        }
+    }
+    if normalized.is_empty() {
         return;
     }
     if !text.is_empty() {
         text.push(' ');
     }
-    text.push_str(trimmed);
+    text.push_str(&normalized);
 }
 
 fn parse_ini(bytes: &[u8]) -> std::result::Result<Value, String> {
@@ -136,24 +154,38 @@ fn parse_ini(bytes: &[u8]) -> std::result::Result<Value, String> {
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let name = line[1..line.len() - 1].trim().to_string();
-            sections.entry(name.clone()).or_default();
-            current_section = Some(name);
-            continue;
+        if let Some(header) = line.strip_prefix('[')
+            && let Some((name, rest)) = header.split_once(']')
+        {
+            let rest = rest.trim();
+            if rest.is_empty() || rest.starts_with(';') || rest.starts_with('#') {
+                let name = name.trim().to_string();
+                sections.entry(name.clone()).or_default();
+                current_section = Some(name);
+                continue;
+            }
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let split = match (line.find('='), line.find(':')) {
+            (Some(equals), Some(colon)) => Some(equals.min(colon)),
+            (Some(equals), None) => Some(equals),
+            (None, Some(colon)) => Some(colon),
+            (None, None) => None,
+        };
+        let Some(split) = split else {
             continue;
         };
-        let key = key.trim().to_string();
-        let value = parse_ini_scalar(value.trim());
+        let key = line[..split].trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = parse_ini_scalar(line[split + 1..].trim());
         if let Some(section) = &current_section {
             sections
                 .entry(section.clone())
                 .or_default()
-                .insert(key, value);
+                .insert(key.to_string(), value);
         } else {
-            root.insert(key, value);
+            root.insert(key.to_string(), value);
         }
     }
 
@@ -164,18 +196,15 @@ fn parse_ini(bytes: &[u8]) -> std::result::Result<Value, String> {
 }
 
 fn parse_ini_scalar(raw: &str) -> Value {
-    let raw = raw
-        .split_once(';')
-        .map(|(value, _)| value.trim())
-        .unwrap_or(raw)
-        .trim();
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        return Value::String(raw[1..raw.len() - 1].to_string());
+    let raw = strip_ini_comment(raw).trim();
+    if let Some(value) = unquote_ini_value(raw) {
+        return Value::String(value);
     }
-    match raw {
+    if raw.is_empty() {
+        return Value::String(String::new());
+    }
+    let lowercase = raw.to_ascii_lowercase();
+    match lowercase.as_str() {
         "true" | "yes" | "on" => Value::Bool(true),
         "false" | "no" | "off" => Value::Bool(false),
         _ => {
@@ -190,6 +219,82 @@ fn parse_ini_scalar(raw: &str) -> Value {
             }
         }
     }
+}
+
+fn strip_ini_comment(raw: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut seen_value = false;
+    for (index, ch) in raw.char_indices() {
+        if let Some(active_quote) = quote {
+            if active_quote == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if active_quote == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                seen_value = true;
+            }
+            ';' => return &raw[..index],
+            '#' if seen_value
+                && raw[..index]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace) =>
+            {
+                return &raw[..index];
+            }
+            _ => {
+                if !ch.is_whitespace() {
+                    seen_value = true;
+                }
+            }
+        }
+    }
+    raw
+}
+
+fn unquote_ini_value(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            return chars.next().is_none().then_some(value);
+        }
+        if quote == '"' && ch == '\\' {
+            match chars.next() {
+                Some('n') => value.push('\n'),
+                Some('r') => value.push('\r'),
+                Some('t') => value.push('\t'),
+                Some('\\') => value.push('\\'),
+                Some('"') => value.push('"'),
+                Some(';') => value.push(';'),
+                Some('#') => value.push('#'),
+                Some(other) => {
+                    value.push('\\');
+                    value.push(other);
+                }
+                None => return None,
+            }
+        } else {
+            value.push(ch);
+        }
+    }
+    None
 }
 
 pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Value, String> {
@@ -237,9 +342,103 @@ pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Val
 }
 
 fn parse_yaml(bytes: &[u8]) -> std::result::Result<Value, String> {
-    let value: serde_yaml::Value =
-        serde_yaml::from_slice(bytes).map_err(|error| error.to_string())?;
-    serde_json::to_value(value).map_err(|error| error.to_string())
+    let mut documents = Vec::new();
+    for document in serde_yaml::Deserializer::from_slice(bytes) {
+        let mut value =
+            serde_yaml::Value::deserialize(document).map_err(|error| error.to_string())?;
+        value.apply_merge().map_err(|error| error.to_string())?;
+        documents.push(yaml_to_json(&value, 0)?);
+    }
+    match documents.len() {
+        0 => Err("YAML: empty document".to_string()),
+        1 => Ok(documents.pop().expect("single document")),
+        _ => Ok(Value::Array(documents)),
+    }
+}
+
+fn yaml_to_json(value: &serde_yaml::Value, depth: usize) -> std::result::Result<Value, String> {
+    if depth > MAX_STRUCTURED_DEPTH {
+        return Err(format!(
+            "YAML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
+        ));
+    }
+    match value {
+        serde_yaml::Value::Null => Ok(Value::Null),
+        serde_yaml::Value::Bool(value) => Ok(Value::Bool(*value)),
+        serde_yaml::Value::Number(value) => yaml_number_to_json(value),
+        serde_yaml::Value::String(value) => Ok(Value::String(value.clone())),
+        serde_yaml::Value::Sequence(values) => Ok(Value::Array(
+            values
+                .iter()
+                .map(|value| yaml_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        )),
+        serde_yaml::Value::Mapping(mapping) => {
+            let mut object = Map::new();
+            for (key, value) in mapping {
+                let key = yaml_key_to_string(key, depth + 1)?;
+                object.insert(key, yaml_to_json(value, depth + 1)?);
+            }
+            Ok(Value::Object(object))
+        }
+        serde_yaml::Value::Tagged(tagged) => {
+            // Match serde_json's serialization of serde_yaml::TaggedValue while
+            // avoiding serde_json's string-only map key restriction elsewhere.
+            let mut object = Map::new();
+            object.insert(
+                tagged.tag.to_string(),
+                yaml_to_json(&tagged.value, depth + 1)?,
+            );
+            Ok(Value::Object(object))
+        }
+    }
+}
+
+fn yaml_number_to_json(number: &serde_yaml::Number) -> std::result::Result<Value, String> {
+    if let Some(value) = number.as_i64() {
+        Ok(Value::Number(value.into()))
+    } else if let Some(value) = number.as_u64() {
+        Ok(Value::Number(value.into()))
+    } else if let Some(value) = number.as_f64() {
+        if value.is_finite() {
+            serde_json::Number::from_f64(value)
+                .map(Value::Number)
+                .ok_or_else(|| "YAML: unsupported floating-point value".to_string())
+        } else {
+            Ok(non_finite_float(value))
+        }
+    } else {
+        Err("YAML: unsupported number".to_string())
+    }
+}
+
+fn yaml_key_to_string(
+    key: &serde_yaml::Value,
+    depth: usize,
+) -> std::result::Result<String, String> {
+    match key {
+        serde_yaml::Value::String(value) => Ok(value.clone()),
+        serde_yaml::Value::Number(value) => Ok(value.to_string()),
+        serde_yaml::Value::Bool(value) => Ok(value.to_string()),
+        serde_yaml::Value::Null => Ok("null".to_string()),
+        other => {
+            let converted = yaml_to_json(other, depth + 1)?;
+            serde_json::to_string(&converted).map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn non_finite_float(value: f64) -> Value {
+    let label = if value.is_nan() {
+        "nan"
+    } else if value.is_sign_negative() {
+        "-inf"
+    } else {
+        "inf"
+    };
+    let mut object = Map::new();
+    object.insert("$float".to_string(), Value::String(label.to_string()));
+    Value::Object(object)
 }
 
 fn parse_plist(bytes: &[u8]) -> std::result::Result<Value, String> {
@@ -287,9 +486,15 @@ fn pickle_to_json(value: &serde_pickle::Value) -> Value {
         Pickle::Bool(value) => Value::Bool(*value),
         Pickle::I64(value) => Value::Number((*value).into()),
         Pickle::Int(value) => Value::String(value.to_string()),
-        Pickle::F64(value) => serde_json::Number::from_f64(*value)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
+        Pickle::F64(value) => {
+            if value.is_finite() {
+                serde_json::Number::from_f64(*value)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            } else {
+                non_finite_float(*value)
+            }
+        }
         Pickle::Bytes(bytes) => {
             let mut hex = String::with_capacity(bytes.len() * 2);
             for byte in bytes {
@@ -384,9 +589,15 @@ fn pickle_hashable_to_json(value: &serde_pickle::HashableValue) -> Value {
         Pickle::Bool(value) => Value::Bool(*value),
         Pickle::I64(value) => Value::Number((*value).into()),
         Pickle::Int(value) => Value::String(value.to_string()),
-        Pickle::F64(value) => serde_json::Number::from_f64(*value)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
+        Pickle::F64(value) => {
+            if value.is_finite() {
+                serde_json::Number::from_f64(*value)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            } else {
+                non_finite_float(*value)
+            }
+        }
         Pickle::Bytes(bytes) => {
             let mut hex = String::with_capacity(bytes.len() * 2);
             for byte in bytes {
@@ -408,15 +619,134 @@ fn pickle_hashable_to_json(value: &serde_pickle::HashableValue) -> Value {
 fn parse_toml(bytes: &[u8]) -> std::result::Result<Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
-    serde_json::to_value(value).map_err(|error| error.to_string())
+    toml_to_json(&value, 0)
+}
+
+fn toml_to_json(value: &toml::Value, depth: usize) -> std::result::Result<Value, String> {
+    if depth > MAX_STRUCTURED_DEPTH {
+        return Err(format!(
+            "TOML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
+        ));
+    }
+    match value {
+        toml::Value::String(value) => Ok(Value::String(value.clone())),
+        toml::Value::Integer(value) => Ok(Value::Number((*value).into())),
+        toml::Value::Float(value) => {
+            if value.is_finite() {
+                serde_json::Number::from_f64(*value)
+                    .map(Value::Number)
+                    .ok_or_else(|| "TOML: unsupported floating-point value".to_string())
+            } else {
+                Ok(non_finite_float(*value))
+            }
+        }
+        toml::Value::Boolean(value) => Ok(Value::Bool(*value)),
+        toml::Value::Datetime(value) => Ok(Value::String(canonical_toml_datetime(value))),
+        toml::Value::Array(values) => Ok(Value::Array(
+            values
+                .iter()
+                .map(|value| toml_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        )),
+        toml::Value::Table(table) => {
+            let mut object = Map::new();
+            for (key, value) in table {
+                object.insert(key.clone(), toml_to_json(value, depth + 1)?);
+            }
+            Ok(Value::Object(object))
+        }
+    }
+}
+
+fn canonical_toml_datetime(datetime: &toml::value::Datetime) -> String {
+    match (datetime.date, datetime.time, datetime.offset) {
+        (Some(date), Some(time), Some(offset)) => {
+            let offset_minutes = match offset {
+                toml::value::Offset::Z => 0,
+                toml::value::Offset::Custom { minutes } => i64::from(minutes),
+            };
+            let total_seconds = i64::from(time.hour) * 3_600
+                + i64::from(time.minute) * 60
+                + i64::from(time.second.unwrap_or(0))
+                - offset_minutes * 60;
+            let day_delta = total_seconds.div_euclid(86_400);
+            let seconds = total_seconds.rem_euclid(86_400);
+            let days = days_from_civil(
+                i64::from(date.year),
+                i64::from(date.month),
+                i64::from(date.day),
+            ) + day_delta;
+            let (year, month, day) = civil_from_days(days);
+            format!(
+                "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{}Z",
+                seconds / 3_600,
+                (seconds % 3_600) / 60,
+                seconds % 60,
+                format_fraction(time.nanosecond.unwrap_or(0))
+            )
+        }
+        (Some(date), Some(time), None) => format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}",
+            date.year,
+            date.month,
+            date.day,
+            time.hour,
+            time.minute,
+            time.second.unwrap_or(0),
+            format_fraction(time.nanosecond.unwrap_or(0))
+        ),
+        (Some(date), None, _) => format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
+        (None, Some(time), _) => format!(
+            "{:02}:{:02}:{:02}{}",
+            time.hour,
+            time.minute,
+            time.second.unwrap_or(0),
+            format_fraction(time.nanosecond.unwrap_or(0))
+        ),
+        (None, None, _) => String::new(),
+    }
+}
+
+fn format_fraction(nanosecond: u32) -> String {
+    if nanosecond == 0 {
+        return String::new();
+    }
+    let digits = format!("{nanosecond:09}");
+    format!(".{}", digits.trim_end_matches('0'))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(false);
+    let config = reader.config_mut();
+    config.trim_text(false);
+    config.check_end_names = true;
 
-    let mut stack: Vec<Value> = Vec::new();
+    let mut stack: Vec<(Value, String)> = Vec::new();
     let mut root: Option<Value> = None;
 
     loop {
@@ -427,25 +757,34 @@ fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
                         "XML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
                     ));
                 }
-                stack.push(element_value(&start)?);
+                flush_pending_text(&mut stack);
+                stack.push((element_value(&start)?, String::new()));
             }
             Ok(Event::Empty(start)) => {
+                flush_pending_text(&mut stack);
                 let node = element_value(&start)?;
                 attach(node, &mut stack, &mut root)?;
             }
             Ok(Event::Text(event)) => {
                 let text = event.xml_content(XmlVersion::Implicit1_0);
-                if let Some(node) = stack.last_mut() {
-                    append_text(node, &text);
+                if let Some((_, pending)) = stack.last_mut() {
+                    pending.push_str(&text);
                 }
             }
             Ok(Event::CData(event)) => {
-                if let Some(node) = stack.last_mut() {
-                    append_text(node, event.as_ref());
+                if let Some((_, pending)) = stack.last_mut() {
+                    pending.push_str(event.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                let resolved = resolve_xml_reference(&event)?;
+                if let Some((_, pending)) = stack.last_mut() {
+                    pending.push_str(&resolved);
                 }
             }
             Ok(Event::End(_)) => {
-                if let Some(node) = stack.pop() {
+                if let Some((mut node, pending)) = stack.pop() {
+                    append_text(&mut node, &pending);
                     attach(node, &mut stack, &mut root)?;
                 }
             }
@@ -459,6 +798,36 @@ fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
         return Err("unclosed XML elements".to_string());
     }
     root.ok_or_else(|| "no XML root element".to_string())
+}
+
+fn flush_pending_text(stack: &mut [(Value, String)]) {
+    let Some((node, pending)) = stack.last_mut() else {
+        return;
+    };
+    if pending.is_empty() {
+        return;
+    }
+    append_text(node, pending);
+    pending.clear();
+}
+
+fn resolve_xml_reference(
+    reference: &quick_xml::events::BytesRef<'_>,
+) -> std::result::Result<String, String> {
+    if let Some(character) = reference
+        .resolve_char_ref()
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(character.to_string());
+    }
+    quick_xml::escape::resolve_predefined_entity(reference.as_ref())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "unrecognized XML entity reference: &{};",
+                reference.as_ref()
+            )
+        })
 }
 
 fn element_value(start: &quick_xml::events::BytesStart<'_>) -> std::result::Result<Value, String> {
@@ -501,10 +870,10 @@ fn append_text(node: &mut Value, text: &str) {
 
 fn attach(
     node: Value,
-    stack: &mut [Value],
+    stack: &mut [(Value, String)],
     root: &mut Option<Value>,
 ) -> std::result::Result<(), String> {
-    if let Some(parent) = stack.last_mut() {
+    if let Some((parent, _)) = stack.last_mut() {
         if let Some(children) = parent
             .as_object_mut()
             .and_then(|object| object.get_mut("children"))
@@ -562,10 +931,16 @@ pub fn compare_openapi(left: &Value, right: &Value, max_changes: usize) -> Struc
 }
 
 fn openapi_breaking(change: &StructuredChange) -> bool {
-    let in_paths = change.path.starts_with("$.paths");
-    let in_schema =
-        change.path.contains(".schemas.") || change.path.starts_with("$.components.schemas");
-    if !in_paths && !in_schema {
+    let in_paths = change.path == "$.paths"
+        || change.path.starts_with("$.paths.")
+        || change.path.starts_with("$.paths[");
+    let in_schema = has_path_segment(&change.path, "schemas")
+        || has_path_segment(&change.path, "schema")
+        || has_path_segment(&change.path, "properties");
+    let in_components = change.path == "$.components"
+        || change.path.starts_with("$.components.")
+        || change.path.starts_with("$.components[");
+    if !in_paths && !in_schema && !in_components {
         return false;
     }
     let operation_path = change.path.rsplit('.').next().is_some_and(|segment| {
@@ -574,63 +949,177 @@ fn openapi_breaking(change: &StructuredChange) -> bool {
             "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace"
         )
     });
-    let required_member = change.path.contains(".required[") || change.path.ends_with(".required");
-    let property = change.path.contains(".properties.") || change.path.ends_with(".properties");
+    let required_member = has_path_segment(&change.path, "required")
+        && (change.path.contains(".required[") || change.path.ends_with(".required"));
+    let property = has_path_segment(&change.path, "properties");
+    let in_parameters = has_path_segment(&change.path, "parameters");
+    let in_responses = has_path_segment(&change.path, "responses");
+    let in_request_body = has_path_segment(&change.path, "requestBody");
+    let in_enum = has_path_segment(&change.path, "enum");
     let type_change = change.path.ends_with(".type")
-        && change.left.as_ref().and_then(Value::as_str).is_some()
-        && change.right.as_ref().and_then(Value::as_str).is_some()
+        && change.left.is_some()
+        && change.right.is_some()
         && change.left != change.right;
 
     match change.kind {
         StructuredChangeKind::Removed => {
             if operation_path
-                || change.path.contains(".responses.")
+                || change.path == "$.paths"
+                || in_responses
                 || required_member
                 || (in_schema && property)
+                || (in_request_body && has_path_segment(&change.path, "content"))
+                || (in_parameters && removed_required_parameter(change.left.as_ref()))
+                || (in_enum && in_schema)
             {
                 return true;
             }
             change.left.as_ref().is_some_and(|value| {
-                value.as_object().is_some_and(|object| {
-                    object.keys().any(|key| {
-                        matches!(
-                            key.as_str(),
-                            "get"
-                                | "put"
-                                | "post"
-                                | "delete"
-                                | "options"
-                                | "head"
-                                | "patch"
-                                | "trace"
-                        )
-                    })
-                })
+                value
+                    .as_object()
+                    .is_some_and(|object| object.keys().any(|key| is_http_method(key)))
             })
         }
         StructuredChangeKind::Added => {
-            if required_member || (in_schema && property) {
+            if required_member {
+                return true;
+            }
+            if (in_schema || in_components) && openapi_added_tightens(change) {
                 return true;
             }
             change.right.as_ref().is_some_and(|value| {
                 let required = value.get("required").and_then(Value::as_bool) == Some(true);
                 let required_parameter = value.as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.get("required").and_then(Value::as_bool) == Some(true))
+                    items.iter().any(|item| {
+                        item.get("required").and_then(Value::as_bool) == Some(true)
+                            || item.get("in").and_then(Value::as_str) == Some("path")
+                    })
                 });
                 (required
-                    && (change.path.contains(".parameters")
+                    && (in_parameters
                         || change.path.ends_with(".required")
                         || change.path.ends_with(".requestBody")))
-                    || (required_parameter && change.path.contains(".parameters"))
+                    || (required_parameter && in_parameters)
             })
         }
         StructuredChangeKind::Changed => {
             type_change
                 || (change.path.ends_with(".required")
                     && change.right.as_ref().and_then(Value::as_bool) == Some(true))
+                || (in_parameters
+                    && (change.path.ends_with(".in") || change.path.ends_with(".name")))
+                || (in_schema && openapi_changed_tightens(change))
+                || (in_enum && in_schema)
         }
+    }
+}
+
+fn is_http_method(value: &str) -> bool {
+    matches!(
+        value,
+        "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace"
+    )
+}
+
+fn has_path_segment(path: &str, segment: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'.' => {
+                let start = index + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'.' && bytes[end] != b'[' {
+                    end += 1;
+                }
+                if &path[start..end] == segment {
+                    return true;
+                }
+                index = end;
+            }
+            b'[' => {
+                index += 1;
+                if index < bytes.len() && bytes[index] == b'"' {
+                    index += 1;
+                    while index < bytes.len() {
+                        match bytes[index] {
+                            b'\\' => index = (index + 2).min(bytes.len()),
+                            b'"' => {
+                                index += 1;
+                                break;
+                            }
+                            _ => index += 1,
+                        }
+                    }
+                    if index < bytes.len() && bytes[index] == b']' {
+                        index += 1;
+                    }
+                } else {
+                    while index < bytes.len() && bytes[index] != b']' {
+                        index += 1;
+                    }
+                    if index < bytes.len() {
+                        index += 1;
+                    }
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+fn removed_required_parameter(value: Option<&Value>) -> bool {
+    let is_required = |value: &Value| {
+        value.get("required").and_then(Value::as_bool) == Some(true)
+            || value.get("in").and_then(Value::as_str) == Some("path")
+    };
+    match value {
+        Some(Value::Array(items)) => items.iter().any(is_required),
+        Some(value) => is_required(value),
+        None => false,
+    }
+}
+
+fn openapi_added_tightens(change: &StructuredChange) -> bool {
+    let Some(right) = change.right.as_ref() else {
+        return false;
+    };
+    let last = change.path.rsplit('.').next().unwrap_or("");
+    match last {
+        "minimum" | "exclusiveMinimum" | "minLength" | "minItems" | "minProperties" | "maximum"
+        | "exclusiveMaximum" | "maxLength" | "maxItems" | "maxProperties" => {
+            right.as_f64().is_some()
+        }
+        "pattern" => right.as_str().is_some(),
+        "additionalProperties" => right.as_bool() == Some(false),
+        "uniqueItems" => right.as_bool() == Some(true),
+        "nullable" => right.as_bool() == Some(false),
+        _ => false,
+    }
+}
+
+fn openapi_changed_tightens(change: &StructuredChange) -> bool {
+    let Some(left) = change.left.as_ref() else {
+        return false;
+    };
+    let Some(right) = change.right.as_ref() else {
+        return false;
+    };
+    let last = change.path.rsplit('.').next().unwrap_or("");
+    match last {
+        "minimum" | "exclusiveMinimum" | "minLength" | "minItems" | "minProperties" => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| right > left),
+        "maximum" | "exclusiveMaximum" | "maxLength" | "maxItems" | "maxProperties" => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| right < left),
+        "additionalProperties" => left.as_bool() == Some(true) && right.as_bool() == Some(false),
+        "uniqueItems" => left.as_bool() == Some(false) && right.as_bool() == Some(true),
+        "nullable" => left.as_bool() == Some(true) && right.as_bool() == Some(false),
+        _ => false,
     }
 }
 
@@ -654,7 +1143,7 @@ fn diff_value(path: &str, left: &Value, right: &Value, sink: &mut ChangeSink<'_>
             let mut keys: BTreeSet<&String> = left_map.keys().collect();
             keys.extend(right_map.keys());
             for key in keys {
-                let child_path = format!("{path}.{key}");
+                let child_path = join_object_path(path, key);
                 match (left_map.get(key), right_map.get(key)) {
                     (Some(left_value), Some(right_value)) => {
                         diff_value(&child_path, left_value, right_value, sink);
@@ -688,6 +1177,19 @@ fn diff_value(path: &str, left: &Value, right: &Value, sink: &mut ChangeSink<'_>
             right: Some(right.clone()),
             breaking: false,
         }),
+    }
+}
+
+fn join_object_path(path: &str, key: &str) -> String {
+    if !key.is_empty()
+        && key.chars().all(|ch| {
+            ch.is_alphanumeric() || matches!(ch, '_' | '-' | '$' | '@' | ':' | '/' | '{' | '}')
+        })
+    {
+        format!("{path}.{key}")
+    } else {
+        let quoted = serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}"));
+        format!("{path}[{quoted}]")
     }
 }
 
