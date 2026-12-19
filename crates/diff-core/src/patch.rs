@@ -376,14 +376,18 @@ fn create_pure_dir_hdiff_inner(
     write_fadler64(&mut patch, &same_stream); // same-file stream
     let checksum_offset = patch.len();
     patch.extend_from_slice(&[0u8; 8]); // diff checksum placeholder
-    let checksum_start = patch.len();
     patch.extend_from_slice(head_wire.as_deref().unwrap_or(&head));
     patch.extend_from_slice(&create_pure_hdiff_with_compression(
         &[],
         &new_stream,
         compression,
     ));
-    let diff_checksum = fadler64(&patch[checksum_start..]);
+    // HDIFF19 hashes the whole patch except the diff-checksum bytes themselves
+    // (header, directory metadata, the three stream checksums, head and diff data).
+    let mut diff_hasher = Fadler64::new();
+    diff_hasher.update(&patch[..checksum_offset]);
+    diff_hasher.update(&patch[checksum_offset + 8..]);
+    let diff_checksum = diff_hasher.finish();
     patch[checksum_offset..checksum_offset + 8].copy_from_slice(&diff_checksum.to_le_bytes());
     Ok(patch)
 }
@@ -612,8 +616,13 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     };
     let checksum_start = checksum_end;
     if let Some(checksums) = checksums {
-        let diff_checksum = fadler64(&patch[checksum_start..]);
-        if diff_checksum != checksums.diff {
+        // HDIFF19 hashes every byte of the patch except the diff-checksum
+        // field itself (including the header and the other three checksums).
+        let diff_checksum_offset = position + checksum_size * 3;
+        let mut hasher = Fadler64::new();
+        hasher.update(&patch[..diff_checksum_offset]);
+        hasher.update(&patch[diff_checksum_offset + 8..]);
+        if hasher.finish() != checksums.diff {
             return Err(DiffError::Invalid(
                 "directory patch diff checksum mismatch".to_string(),
             ));

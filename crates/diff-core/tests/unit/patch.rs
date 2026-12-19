@@ -436,10 +436,12 @@ fn build_test_dir_patch(
     write_fadler64(&mut patch, &[]);
     let checksum_offset = patch.len();
     patch.extend_from_slice(&[0u8; 8]);
-    let checksum_start = patch.len();
     patch.extend_from_slice(&head);
     patch.extend_from_slice(&hdiff);
-    let checksum = fadler64(&patch[checksum_start..]);
+    let mut checksum_hasher = Fadler64::new();
+    checksum_hasher.update(&patch[..checksum_offset]);
+    checksum_hasher.update(&patch[checksum_offset + 8..]);
+    let checksum = checksum_hasher.finish();
     patch[checksum_offset..checksum_offset + 8].copy_from_slice(&checksum.to_le_bytes());
     patch
 }
