@@ -1,6 +1,10 @@
 use crate::model::FileKind;
 use std::path::Path;
 
+/// Enough leading bytes for every header magic checked in `detect_bytes`,
+/// including the ext4 superblock magic at offset 1080.
+const DETECT_HEADER_BYTES: usize = 4096;
+
 /// Detect the broad file kind. Container/document extensions are checked
 /// before magic bytes (e.g. .docx/.xlsx are ZIP files underneath).
 pub fn detect_file(path: &Path) -> FileKind {
@@ -19,16 +23,29 @@ pub fn detect_file(path: &Path) -> FileKind {
         return kind;
     }
 
-    let mut header = [0u8; 512];
+    let mut header = [0u8; DETECT_HEADER_BYTES];
     let read = std::fs::File::open(path)
-        .and_then(|mut file| std::io::Read::read(&mut file, &mut header))
+        .map(|mut file| read_header(&mut file, &mut header))
         .unwrap_or(0);
     let kind = detect_bytes(&name, &header[..read]);
-    if kind != FileKind::Unknown && kind != FileKind::Text {
+    if kind != FileKind::Unknown {
         return kind;
     }
 
     kind_from_name(&name).unwrap_or(kind)
+}
+
+fn read_header(file: &mut std::fs::File, buffer: &mut [u8]) -> usize {
+    let mut total = 0usize;
+    while total < buffer.len() {
+        match std::io::Read::read(file, &mut buffer[total..]) {
+            Ok(0) => break,
+            Ok(read) => total += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    total
 }
 
 /// Detect a file kind from a name and its leading bytes.
@@ -61,6 +78,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     {
         return FileKind::Image;
     }
+    if is_wav(bytes) || is_flac(bytes) || is_ogg(bytes) || is_aiff(bytes) || is_id3(bytes) {
+        return FileKind::Audio;
+    }
     if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00])
     {
         return FileKind::Ico;
@@ -68,7 +88,7 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"dex\n") {
         return FileKind::Dex;
     }
-    if bytes.starts_with(b"DIRC") {
+    if is_git_index(bytes) {
         return FileKind::GitIndex;
     }
     if is_ssh_public_key(bytes) {
@@ -132,13 +152,16 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if is_zip(bytes) {
         return FileKind::Zip;
     }
+    if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        return FileKind::SevenZip;
+    }
     if bytes.starts_with(b"PAR1") {
         return FileKind::Parquet;
     }
     if bytes.starts_with(b"Obj\x01") {
         return FileKind::Avro;
     }
-    if bytes.starts_with(b"ORC") {
+    if is_orc(bytes) {
         return FileKind::Orc;
     }
     if bytes.starts_with(b"hsqs") || bytes.starts_with(b"sqsh") {
@@ -147,7 +170,16 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"{\\rtf") {
         return FileKind::Rtf;
     }
+    if is_avi(bytes) || bytes.starts_with(b"FLV\x01") {
+        return FileKind::Video;
+    }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        if is_image_ftyp(bytes) {
+            return FileKind::Image;
+        }
+        if is_audio_ftyp(bytes) {
+            return FileKind::Audio;
+        }
         return FileKind::Video;
     }
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -159,7 +191,7 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(&[0x1F, 0x8B]) {
         return FileKind::Gzip;
     }
-    if bytes.starts_with(b"BZh") {
+    if is_bzip2(bytes) {
         return FileKind::Bzip2;
     }
     if bytes.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0]) {
@@ -168,7 +200,7 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(&[0x04, 0x22, 0x4D, 0x18]) {
         return FileKind::Lz4;
     }
-    if bytes.starts_with(b"<?xml") {
+    if is_xml(bytes) {
         return FileKind::Xml;
     }
 
@@ -189,14 +221,93 @@ pub fn looks_like_text(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    if bytes.contains(&0) {
-        return false;
-    }
-    if std::str::from_utf8(bytes).is_ok() {
+    // UTF-16 text is common on Windows and legitimately contains NUL bytes.
+    // Accept a declared BOM before the NUL check so ASCII-heavy UTF-16LE/BE
+    // is not rejected as binary.
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return true;
     }
-    // UTF-16 text is common on Windows; accept a BOM.
-    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+    if bytes.contains(&0) {
+        return looks_like_bomless_utf16(bytes);
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return false;
+    }
+    !has_control_bytes(bytes)
+}
+
+fn has_control_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&byte| {
+        (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1b)) || byte == 0x7f
+    })
+}
+
+/// Mirror the decoder's conservative BOM-less UTF-16 heuristic: require an
+/// asymmetric alternating-NUL pattern, valid surrogate pairs and no control
+/// characters other than tab/newline/CR.
+fn looks_like_bomless_utf16(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !bytes.contains(&0) {
+        return false;
+    }
+    let units = bytes.len() / 2;
+    let mut even_nuls = 0usize;
+    let mut odd_nuls = 0usize;
+    for pair in bytes.as_chunks::<2>().0 {
+        if pair[0] == 0 {
+            even_nuls += 1;
+        }
+        if pair[1] == 0 {
+            odd_nuls += 1;
+        }
+    }
+    let (dominant, other) = if odd_nuls > even_nuls {
+        (odd_nuls, even_nuls)
+    } else if even_nuls > odd_nuls {
+        (even_nuls, odd_nuls)
+    } else {
+        return false;
+    };
+    if dominant < units.div_ceil(4) || dominant < other.saturating_mul(4) {
+        return false;
+    }
+    let little_endian = odd_nuls > even_nuls;
+
+    let chunks = bytes.as_chunks::<2>().0;
+    let mut index = 0usize;
+    while index < chunks.len() {
+        let unit = if little_endian {
+            u16::from_le_bytes(chunks[index])
+        } else {
+            u16::from_be_bytes(chunks[index])
+        };
+        index += 1;
+        let scalar = if (0xD800..=0xDBFF).contains(&unit) {
+            if index >= chunks.len() {
+                return false;
+            }
+            let low = if little_endian {
+                u16::from_le_bytes(chunks[index])
+            } else {
+                u16::from_be_bytes(chunks[index])
+            };
+            index += 1;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return false;
+            }
+            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00)
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        } else {
+            u32::from(unit)
+        };
+        let Some(ch) = char::from_u32(scalar) else {
+            return false;
+        };
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_container_extension(kind: FileKind) -> bool {
@@ -272,9 +383,8 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "exe" | "dll" | "so" | "dylib" | "elf" | "macho" | "o" => FileKind::Executable,
         "ttf" | "otf" | "ttc" | "woff" | "woff2" => FileKind::Font,
         "csv" | "tsv" => FileKind::Csv,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "avif" => {
-            FileKind::Image
-        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "avif" | "heic"
+        | "heif" => FileKind::Image,
         "ico" | "cur" => FileKind::Ico,
         "mp3" | "flac" | "ogg" | "oga" | "m4a" | "wav" | "aac" | "opus" | "wma" | "aiff"
         | "ape" => FileKind::Audio,
@@ -336,24 +446,232 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
 }
 
 fn is_ssh_public_key(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    for raw_line in bytes.split(|&byte| byte == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            return false;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        return is_ssh_public_key_line(line);
+    }
+    false
+}
+
+fn is_ssh_public_key_line(line: &str) -> bool {
+    let Some((first, after_first)) = next_ssh_field(line, 0) else {
         return false;
     };
-    let Some(line) = text.lines().next() else {
+    let Some((second, after_second)) = next_ssh_field(line, after_first) else {
         return false;
     };
-    let mut parts = line.split_whitespace();
-    let Some(kind) = parts.next() else {
+    if is_ssh_key_type(first) && is_ssh_key_blob(second) {
+        return true;
+    }
+    if !is_ssh_option_list(first) || !is_ssh_key_type(second) {
+        return false;
+    }
+    let Some((third, _)) = next_ssh_field(line, after_second) else {
         return false;
     };
-    let Some(blob) = parts.next() else {
-        return false;
-    };
-    (kind.starts_with("ssh-") || kind.starts_with("ecdsa-") || kind.starts_with("sk-"))
-        && blob.len() > 20
-        && blob
+    is_ssh_key_blob(third)
+}
+
+/// Split the next whitespace-delimited field, keeping quoted option values
+/// (for example `command="echo hi"`) together.
+fn next_ssh_field(line: &str, mut position: usize) -> Option<(&str, usize)> {
+    while position < line.len() {
+        let ch = line[position..].chars().next()?;
+        if !ch.is_whitespace() {
+            break;
+        }
+        position += ch.len_utf8();
+    }
+    if position >= line.len() {
+        return None;
+    }
+    let start = position;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (offset, ch) in line[start..].char_indices() {
+        let index = start + offset;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            return Some((&line[start..index], index));
+        }
+    }
+    Some((&line[start..], line.len()))
+}
+
+fn is_ssh_key_type(token: &str) -> bool {
+    (token.starts_with("ssh-") || token.starts_with("ecdsa-") || token.starts_with("sk-"))
+        && token.len() > 4
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '@' | '.'))
+}
+
+fn is_ssh_key_blob(token: &str) -> bool {
+    token.len() > 20
+        && token
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
+}
+
+fn is_ssh_option_list(token: &str) -> bool {
+    if token.starts_with('"') {
+        return false;
+    }
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in token.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                segments.push(&token[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || escaped || segments.len() >= 32 {
+        return false;
+    }
+    segments.push(&token[start..]);
+    segments.iter().all(|segment| {
+        let (name, has_value) = match segment.split_once('=') {
+            Some((name, value)) => (name, !value.is_empty()),
+            None => (*segment, false),
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        {
+            return false;
+        }
+        has_value
+            || matches!(
+                name,
+                "cert-authority"
+                    | "restrict"
+                    | "no-agent-forwarding"
+                    | "no-port-forwarding"
+                    | "no-pty"
+                    | "no-touch-required"
+                    | "no-user-rc"
+                    | "no-X11-forwarding"
+                    | "verify-required"
+            )
+    })
+}
+
+fn is_git_index(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || !bytes.starts_with(b"DIRC") {
+        return false;
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    (2..=4).contains(&version)
+}
+
+fn is_bzip2(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes.starts_with(b"BZh") && matches!(bytes[3], b'1'..=b'9')
+}
+
+fn is_orc(bytes: &[u8]) -> bool {
+    // "ORC" alone matches ordinary text such as "ORCHESTRA"; the real header
+    // is followed by a small non-printable version byte.
+    bytes.len() >= 4 && bytes.starts_with(b"ORC") && bytes[3] < 0x20
+}
+
+fn is_xml(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if bytes.starts_with(b"<?xml") {
+        return true;
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return has_xml_utf16_prefix(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return has_xml_utf16_prefix(rest, false);
+    }
+    false
+}
+
+fn has_xml_utf16_prefix(bytes: &[u8], little_endian: bool) -> bool {
+    let prefix = b"<?xml";
+    if bytes.len() < prefix.len() * 2 {
+        return false;
+    }
+    prefix.iter().enumerate().all(|(index, expected)| {
+        let unit = if little_endian {
+            u16::from_le_bytes([bytes[index * 2], bytes[index * 2 + 1]])
+        } else {
+            u16::from_be_bytes([bytes[index * 2], bytes[index * 2 + 1]])
+        };
+        unit == u16::from(*expected)
+    })
+}
+
+const IMAGE_FTYP_BRANDS: [&[u8]; 13] = [
+    b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+    b"mif1", b"msf1", b"heif",
+];
+const AUDIO_FTYP_BRANDS: [&[u8]; 3] = [b"M4A ", b"M4B ", b"M4P "];
+
+fn is_image_ftyp(bytes: &[u8]) -> bool {
+    ftyp_has_brand(bytes, &IMAGE_FTYP_BRANDS)
+}
+
+fn is_audio_ftyp(bytes: &[u8]) -> bool {
+    ftyp_has_brand(bytes, &AUDIO_FTYP_BRANDS)
+}
+
+fn ftyp_has_brand(bytes: &[u8], brands: &[&[u8]]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if ftyp_brand_matches(brands, &bytes[8..12]) {
+        return true;
+    }
+    let declared = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let limit = if declared >= 16 {
+        declared.min(bytes.len())
+    } else {
+        bytes.len()
+    };
+    let limit = limit.min(16 + 64);
+    if limit <= 16 {
+        return false;
+    }
+    bytes[16..limit]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| ftyp_brand_matches(brands, brand))
+}
+
+fn ftyp_brand_matches(brands: &[&[u8]], brand: &[u8]) -> bool {
+    brands.contains(&brand)
 }
 
 fn is_png(bytes: &[u8]) -> bool {
@@ -367,6 +685,31 @@ fn is_gif(bytes: &[u8]) -> bool {
 }
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
+}
+fn is_wav(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE"
+}
+fn is_avi(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"AVI "
+}
+fn is_flac(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"fLaC")
+}
+fn is_ogg(bytes: &[u8]) -> bool {
+    bytes.len() >= 5 && bytes.starts_with(b"OggS") && bytes[4] == 0
+}
+fn is_aiff(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && bytes.starts_with(b"FORM")
+        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+}
+fn is_id3(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && bytes.starts_with(b"ID3")
+        && matches!(bytes[3], 2..=4)
+        && bytes[4] != 0xFF
+        && (bytes[5] & 0x0F) == 0
+        && bytes[6..10].iter().all(|byte| byte & 0x80 == 0)
 }
 fn is_bmp(bytes: &[u8]) -> bool {
     // "BM" alone matches ordinary text such as "BMW ...". A real bitmap has a
@@ -435,7 +778,7 @@ fn is_executable(bytes: &[u8]) -> bool {
             return true;
         }
     }
-    const MACHO_MAGICS: [[u8; 4]; 7] = [
+    const MACHO_MAGICS: [[u8; 4]; 8] = [
         [0xFE, 0xED, 0xFA, 0xCE],
         [0xFE, 0xED, 0xFA, 0xCF],
         [0xCE, 0xFA, 0xED, 0xFE],
@@ -443,6 +786,7 @@ fn is_executable(bytes: &[u8]) -> bool {
         [0xCA, 0xFE, 0xBA, 0xBE],
         [0xBE, 0xBA, 0xFE, 0xCA],
         [0xCA, 0xFE, 0xBA, 0xBF],
+        [0xBF, 0xBA, 0xFE, 0xCA],
     ];
     MACHO_MAGICS.iter().any(|magic| bytes.starts_with(magic))
 }

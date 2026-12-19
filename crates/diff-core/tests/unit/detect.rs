@@ -114,3 +114,215 @@ fn xml_magic_is_detected() {
         FileKind::Xml
     );
 }
+
+#[test]
+fn detect_file_keeps_content_kind_for_unknown_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let unknown_text = dir.path().join("notes.unknownext");
+    std::fs::write(&unknown_text, b"hello world\n").unwrap();
+    assert_eq!(detect_file(&unknown_text), FileKind::Text);
+
+    let extensionless = dir.path().join("README");
+    std::fs::write(&extensionless, "hi\n").unwrap();
+    assert_eq!(detect_file(&extensionless), FileKind::Text);
+
+    let unknown_binary = dir.path().join("blob.unknownext");
+    std::fs::write(&unknown_binary, [0u8, 1, 2, 3]).unwrap();
+    assert_eq!(detect_file(&unknown_binary), FileKind::Binary);
+}
+
+#[test]
+fn detects_ext4_magic_beyond_512_byte_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk-image");
+    let mut bytes = vec![0u8; 1082];
+    bytes[1080] = 0x53;
+    bytes[1081] = 0xEF;
+    std::fs::write(&image, &bytes).unwrap();
+    assert_eq!(detect_file(&image), FileKind::Ext4);
+}
+
+#[test]
+fn detects_utf16_text_with_and_without_bom() {
+    let mut le_bom = vec![0xFF, 0xFE];
+    let mut le_plain = Vec::new();
+    for unit in "hello\nworld\n".encode_utf16() {
+        le_bom.extend_from_slice(&unit.to_le_bytes());
+        le_plain.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert!(looks_like_text(&le_bom));
+    assert_eq!(detect_bytes("notes.unknown", &le_bom), FileKind::Text);
+    assert!(looks_like_text(&le_plain));
+    assert_eq!(detect_bytes("notes.unknown", &le_plain), FileKind::Text);
+
+    let mut be_bom = vec![0xFE, 0xFF];
+    let mut be_plain = Vec::new();
+    for unit in "hello\nworld\n".encode_utf16() {
+        be_bom.extend_from_slice(&unit.to_be_bytes());
+        be_plain.extend_from_slice(&unit.to_be_bytes());
+    }
+    assert!(looks_like_text(&be_bom));
+    assert_eq!(detect_bytes("notes.unknown", &be_bom), FileKind::Text);
+    assert!(looks_like_text(&be_plain));
+    assert_eq!(detect_bytes("notes.unknown", &be_plain), FileKind::Text);
+
+    // Odd lengths, unpaired surrogates and control-heavy UTF-16 are binary.
+    assert!(!looks_like_text(&[b'h', 0, b'i', 0, 0]));
+    let mut unpaired_surrogate = Vec::new();
+    for _ in 0..10 {
+        unpaired_surrogate.extend_from_slice(&[b'a', 0]);
+    }
+    unpaired_surrogate.extend_from_slice(&[0x00, 0xD8]);
+    assert!(!looks_like_text(&unpaired_surrogate));
+    assert!(!looks_like_text(&[0x04, 0x00, 0x05, 0x00]));
+}
+
+#[test]
+fn control_bytes_are_binary_but_whitespace_and_ansi_escapes_are_text() {
+    assert_eq!(detect_bytes("blob", &[1, 2, 3, 4]), FileKind::Binary);
+    assert_eq!(detect_bytes("blob", &[0x7f, b'a', b'b']), FileKind::Binary);
+    assert_eq!(detect_bytes("blob", b"hello\0world"), FileKind::Binary);
+    assert_eq!(detect_bytes("blob", b"a\tb\r\nc\x0c\x0b"), FileKind::Text);
+    assert_eq!(
+        detect_bytes("blob", b"\x1b[31mred\x1b[0m\n"),
+        FileKind::Text
+    );
+}
+
+fn ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
+    let size = 16 + compatible.len() * 4;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(size as u32).to_be_bytes());
+    bytes.extend_from_slice(b"ftyp");
+    bytes.extend_from_slice(major);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    for brand in compatible {
+        bytes.extend_from_slice(*brand);
+    }
+    bytes
+}
+
+#[test]
+fn distinguishes_image_audio_and_video_ftyp_brands() {
+    let avif = ftyp(b"avif", &[b"mif1"]);
+    assert_eq!(detect_bytes("unknown", &avif), FileKind::Image);
+    assert_eq!(detect_bytes("photo.avif", &avif), FileKind::Image);
+    let compat_avif = ftyp(b"mif1", &[b"avif"]);
+    assert_eq!(detect_bytes("unknown", &compat_avif), FileKind::Image);
+    let heic = ftyp(b"heic", &[b"mif1", b"heic"]);
+    assert_eq!(detect_bytes("unknown", &heic), FileKind::Image);
+    assert_eq!(
+        detect_bytes("photo.heic", b"not an ftyp box"),
+        FileKind::Image
+    );
+    let m4a = ftyp(b"M4A ", &[b"isom"]);
+    assert_eq!(detect_bytes("unknown", &m4a), FileKind::Audio);
+    let mp4 = ftyp(b"isom", &[b"isom", b"mp41"]);
+    assert_eq!(detect_bytes("unknown", &mp4), FileKind::Video);
+}
+
+#[test]
+fn detects_extended_magic_and_rejects_text_lookalikes() {
+    assert_eq!(
+        detect_bytes("archive", b"7z\xbc\xaf\x27\x1c\x00\x04"),
+        FileKind::SevenZip
+    );
+    assert_eq!(detect_bytes("archive", b"BZh9rest"), FileKind::Bzip2);
+    assert_eq!(
+        detect_bytes("notes.txt", b"BZh is not a block size\n"),
+        FileKind::Text
+    );
+    assert_eq!(
+        detect_bytes("idx", b"DIRC\x00\x00\x00\x02rest"),
+        FileKind::GitIndex
+    );
+    assert_eq!(
+        detect_bytes("notes.txt", b"DIRECTORY listing\n"),
+        FileKind::Text
+    );
+    assert_eq!(detect_bytes("data", b"ORC\x11rest"), FileKind::Orc);
+    assert_eq!(
+        detect_bytes("notes.txt", b"ORCHESTRA plays\n"),
+        FileKind::Text
+    );
+    assert_eq!(
+        detect_bytes("binary", b"\xbf\xba\xfe\xca\x00\x00\x00\x01"),
+        FileKind::Executable
+    );
+
+    assert_eq!(
+        detect_bytes("unknown", b"RIFF\x24\x7d\x00\x00WAVEfmt "),
+        FileKind::Audio
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"RIFF\x10\x00\x00\x00AVI LIST"),
+        FileKind::Video
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"fLaC\x00\x00\x00\x22"),
+        FileKind::Audio
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"OggS\x00\x02rest"),
+        FileKind::Audio
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"FORM\x00\x00\x00\x04AIFF"),
+        FileKind::Audio
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"ID3\x04\x00\x00\x00\x00\x00\x00"),
+        FileKind::Audio
+    );
+    assert_eq!(
+        detect_bytes("notes.txt", b"ID3 tags are metadata\n"),
+        FileKind::Text
+    );
+}
+
+#[test]
+fn detects_xml_with_utf8_or_utf16_bom() {
+    assert_eq!(
+        detect_bytes("unknown", b"\xef\xbb\xbf<?xml version=\"1.0\"?><root/>"),
+        FileKind::Xml
+    );
+    let mut le = vec![0xFF, 0xFE];
+    let mut be = vec![0xFE, 0xFF];
+    for unit in "<?xml version=\"1.0\"?><root/>".encode_utf16() {
+        le.extend_from_slice(&unit.to_le_bytes());
+        be.extend_from_slice(&unit.to_be_bytes());
+    }
+    assert_eq!(detect_bytes("unknown", &le), FileKind::Xml);
+    assert_eq!(detect_bytes("unknown", &be), FileKind::Xml);
+}
+
+#[test]
+fn detects_open_ssh_keys_with_authorized_keys_options() {
+    const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("ssh-ed25519 {BLOB} user@host\n").as_bytes()
+        ),
+        FileKind::SshPublicKey
+    );
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("\n \nfrom=\"192.0.2.1\",no-port-forwarding ssh-ed25519 {BLOB} user@host\n")
+                .as_bytes()
+        ),
+        FileKind::SshPublicKey
+    );
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("restrict,command=\"echo hi\" ssh-rsa {BLOB} comment\n").as_bytes()
+        ),
+        FileKind::SshPublicKey
+    );
+    assert_eq!(
+        detect_bytes("notes.txt", b"ssh-ed25519 is an OpenSSH key type\n"),
+        FileKind::Text
+    );
+}
