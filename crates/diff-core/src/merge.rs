@@ -1,5 +1,6 @@
 use crate::diff::text::decode_text;
 use crate::error::Result;
+use diffy::{IncompleteHunkStyle, MergeOptions};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -12,10 +13,58 @@ pub fn merge_text(base: &[u8], left: &[u8], right: &[u8]) -> MergeResult {
     let base = decode_text(base).text;
     let left = decode_text(left).text;
     let right = decode_text(right).text;
-    match diffy::merge(&base, &left, &right) {
-        Ok(text) => MergeResult { text, clean: true },
-        Err(text) => MergeResult { text, clean: false },
+    let mut options = MergeOptions::new();
+    // Keep every conflict marker on its own line even when a conflicting
+    // hunk ends in an incomplete (no trailing newline) line.
+    options.set_incomplete_hunk_style(IncompleteHunkStyle::Git);
+    let use_crlf = uses_only_crlf(&[&base, &left, &right]);
+    match options.merge(&base, &left, &right) {
+        Ok(text) => MergeResult {
+            text: maybe_restore_crlf(text, use_crlf),
+            clean: true,
+        },
+        Err(text) => MergeResult {
+            text: maybe_restore_crlf(text, use_crlf),
+            clean: false,
+        },
     }
+}
+
+/// Detect inputs that exclusively use CRLF line endings. `diffy` synthesizes
+/// conflict marker newlines as `\n`, so those need to be converted back to
+/// CRLF to avoid mixing line endings in the merged output.
+fn uses_only_crlf(texts: &[&str]) -> bool {
+    let mut saw_crlf = false;
+    for text in texts {
+        let bytes = text.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            if index > 0 && bytes[index - 1] == b'\r' {
+                saw_crlf = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_crlf
+}
+
+fn maybe_restore_crlf(text: String, use_crlf: bool) -> String {
+    if !use_crlf || !text.contains('\n') {
+        return text;
+    }
+    let mut output = String::with_capacity(text.len() + 64);
+    let mut previous = None;
+    for character in text.chars() {
+        if character == '\n' && previous != Some('\r') {
+            output.push('\r');
+        }
+        output.push(character);
+        previous = Some(character);
+    }
+    output
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {

@@ -1,5 +1,5 @@
 use crate::error::{DiffError, Result};
-use crate::sync::{build_excludes, collect_files, files_equal};
+use crate::sync::{build_excludes, collect_files, files_equal, resolve_path};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
@@ -31,14 +31,18 @@ pub fn merge_folders(
     let ours = canonical_dir(ours, "ours")?;
     let theirs = canonical_dir(theirs, "theirs")?;
     let base = canonical_dir(base, "base")?;
-    let output = prepare_output(output)?;
+    // Validate the destination before creating it so a rejected output path
+    // cannot leave new directories behind inside an input tree.
+    let output_candidate = resolve_path(output)
+        .map_err(|error| DiffError::Invalid(format!("merge output: {error}")))?;
     for (label, source) in [("ours", &ours), ("theirs", &theirs), ("base", &base)] {
-        if output == *source || output.starts_with(source) {
+        if output_candidate == *source || output_candidate.starts_with(source) {
             return Err(DiffError::Invalid(format!(
                 "merge output must not be inside the {label} directory"
             )));
         }
     }
+    let output = prepare_output(output)?;
 
     let excludes = build_excludes(excludes)?;
     let ours_files = collect_files(&ours, &excludes, max_entries)?;
@@ -55,43 +59,57 @@ pub fn merge_folders(
     let mut deleted = 0usize;
     let mut conflicts = Vec::new();
     for key in keys {
-        if output_path_blocked(&output, &key) {
-            conflicts.push(key);
-            continue;
-        }
         let ours_path = ours_files.get(&key);
         let theirs_path = theirs_files.get(&key);
         let base_path = base_files.get(&key);
         let equal_ours_theirs = equal_optional(ours_path, theirs_path)?;
         let equal_ours_base = equal_optional(ours_path, base_path)?;
         let equal_theirs_base = equal_optional(theirs_path, base_path)?;
+        let destination = output.join(&key);
+        let blocked = output_path_blocked(&output, &key);
 
         if equal_ours_theirs {
             if let Some(path) = ours_path {
-                write_copy(path, &output.join(&key))?;
+                if blocked {
+                    conflicts.push(key);
+                    continue;
+                }
+                write_copy(path, &destination)?;
                 written += 1;
             } else if base_path.is_some() {
                 deleted += 1;
             }
         } else if equal_ours_base {
             if let Some(path) = theirs_path {
-                write_copy(path, &output.join(&key))?;
-                written += 1;
-            } else {
-                if base_path.is_some() {
-                    deleted += 1;
+                if blocked {
+                    conflicts.push(key);
+                    continue;
                 }
+                write_copy(path, &destination)?;
+                written += 1;
+            } else if base_path.is_some() {
+                deleted += 1;
             }
         } else if equal_theirs_base {
             if let Some(path) = ours_path {
-                write_copy(path, &output.join(&key))?;
+                if blocked {
+                    conflicts.push(key);
+                    continue;
+                }
+                write_copy(path, &destination)?;
                 written += 1;
             } else if base_path.is_some() {
                 deleted += 1;
             }
         } else {
+            // A blocked path only conflicts when it actually has to be
+            // written. Deletions or no-ops (for example a file replacing a
+            // directory on both sides) are still applied cleanly.
+            if blocked {
+                conflicts.push(key);
+                continue;
+            }
             conflicts.push(key.clone());
-            let destination = output.join(&key);
             match (ours_path, theirs_path) {
                 (Some(ours_path), Some(theirs_path)) => {
                     let ours_data = fs::read(ours_path)?;
@@ -199,17 +217,42 @@ fn is_text(bytes: &[u8]) -> bool {
 }
 
 fn conflict_markers(ours: &[u8], theirs: &[u8]) -> Vec<u8> {
+    let newline: &[u8] = if uses_only_crlf(ours, theirs) {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
     let mut output = Vec::with_capacity(ours.len() + theirs.len() + 64);
-    output.extend_from_slice(b"<<<<<<< ours\n");
+    output.extend_from_slice(b"<<<<<<< ours");
+    output.extend_from_slice(newline);
     output.extend_from_slice(ours);
     if !ours.ends_with(b"\n") {
-        output.push(b'\n');
+        output.extend_from_slice(newline);
     }
-    output.extend_from_slice(b"=======\n");
+    output.extend_from_slice(b"=======");
+    output.extend_from_slice(newline);
     output.extend_from_slice(theirs);
     if !theirs.ends_with(b"\n") {
-        output.push(b'\n');
+        output.extend_from_slice(newline);
     }
-    output.extend_from_slice(b">>>>>>> theirs\n");
+    output.extend_from_slice(b">>>>>>> theirs");
+    output.extend_from_slice(newline);
     output
+}
+
+fn uses_only_crlf(ours: &[u8], theirs: &[u8]) -> bool {
+    let mut saw_crlf = false;
+    for bytes in [ours, theirs] {
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            if index > 0 && bytes[index - 1] == b'\r' {
+                saw_crlf = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_crlf
 }

@@ -2,9 +2,10 @@ use crate::error::{DiffError, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +102,11 @@ pub fn plan_sync(
             "sync requires two directories".to_string(),
         ));
     }
+    if left.starts_with(&right) || right.starts_with(&left) {
+        return Err(DiffError::Invalid(
+            "sync directories must not overlap: one directory is inside the other".to_string(),
+        ));
+    }
 
     let excludes = build_excludes(excludes)?;
     let left_files = collect_files(&left, &excludes, max_entries)?;
@@ -145,6 +151,12 @@ pub fn plan_sync(
         }
     }
 
+    for action in &actions {
+        if let SyncAction::Copy { to, .. } = action {
+            validate_target_path(destination_root, to, "sync destination")?;
+        }
+    }
+
     Ok(SyncPlan {
         left,
         right,
@@ -155,16 +167,71 @@ pub fn plan_sync(
 
 pub fn apply_sync(plan: &SyncPlan, backup_dir: Option<&Path>) -> Result<SyncStats> {
     let mut stats = SyncStats::default();
-    if let Some(backup_dir) = backup_dir {
-        fs::create_dir_all(backup_dir)?;
+    let (source_root, destination_root) = if plan.mode.source_is_left() {
+        (&plan.left, &plan.right)
+    } else {
+        (&plan.right, &plan.left)
+    };
+
+    // Preflight every action before touching the filesystem so a malformed
+    // plan or an unsafe destination/backup path cannot leave a partial sync.
+    for action in &plan.actions {
+        let relative = action.relative();
+        if !safe_relative_path(relative) {
+            return Err(DiffError::Invalid(format!(
+                "sync plan contains unsafe relative path: {relative:?}"
+            )));
+        }
+        match action {
+            SyncAction::Copy { from, to, .. } => {
+                validate_target_path(source_root, from, "sync source")?;
+                validate_target_path(destination_root, to, "sync destination")?;
+            }
+            SyncAction::Delete { path, .. } => {
+                validate_target_path(destination_root, path, "sync destination")?;
+            }
+        }
+    }
+
+    let backup_root = match backup_dir {
+        Some(dir) => {
+            let resolved = resolve_path(dir).map_err(|error| {
+                DiffError::Invalid(format!("backup directory {}: {error}", dir.display()))
+            })?;
+            for (label, root) in [("left", &plan.left), ("right", &plan.right)] {
+                if resolved == *root || resolved.starts_with(root) || root.starts_with(&resolved) {
+                    return Err(DiffError::Invalid(format!(
+                        "backup directory must not overlap the {label} sync directory: {}",
+                        dir.display()
+                    )));
+                }
+            }
+            if let Ok(metadata) = fs::symlink_metadata(&resolved)
+                && !metadata.is_dir()
+            {
+                return Err(DiffError::Invalid(format!(
+                    "backup path is not a directory: {}",
+                    dir.display()
+                )));
+            }
+            for action in &plan.actions {
+                let target = resolved.join(relative_path(action.relative()));
+                validate_target_path(&resolved, &target, "sync backup")?;
+            }
+            Some(resolved)
+        }
+        None => None,
+    };
+    if let Some(backup_root) = &backup_root {
+        fs::create_dir_all(backup_root)?;
     }
 
     for action in &plan.actions {
         match action {
             SyncAction::Delete { path, relative } => {
                 if path.exists() {
-                    if let Some(backup_dir) = backup_dir {
-                        backup_file(path, backup_dir, relative)?;
+                    if let Some(backup_root) = backup_root.as_deref() {
+                        backup_file(path, backup_root, relative)?;
                         stats.backed_up += 1;
                     }
                     fs::remove_file(path)?;
@@ -176,9 +243,9 @@ pub fn apply_sync(plan: &SyncPlan, backup_dir: Option<&Path>) -> Result<SyncStat
                     fs::create_dir_all(parent)?;
                 }
                 if to.exists()
-                    && let Some(backup_dir) = backup_dir
+                    && let Some(backup_root) = backup_root.as_deref()
                 {
-                    backup_file(to, backup_dir, relative)?;
+                    backup_file(to, backup_root, relative)?;
                     stats.backed_up += 1;
                 }
                 fs::copy(from, to)?;
@@ -188,12 +255,7 @@ pub fn apply_sync(plan: &SyncPlan, backup_dir: Option<&Path>) -> Result<SyncStat
     }
 
     if plan.mode.mirror() {
-        let destination = if plan.mode.source_is_left() {
-            &plan.right
-        } else {
-            &plan.left
-        };
-        remove_empty_dirs(destination)?;
+        remove_empty_dirs(destination_root)?;
     }
 
     Ok(stats)
@@ -260,6 +322,140 @@ fn is_excluded(excludes: &GlobSet, key: &str) -> bool {
 
 fn relative_path(key: &str) -> PathBuf {
     PathBuf::from(key.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+/// Resolve an existing path through symlinks, or construct the equivalent
+/// canonical path for a destination that does not exist yet without creating
+/// anything on disk. This lets callers validate containment before writing.
+pub(crate) fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
+    enum Pending {
+        Normal(OsString),
+        Parent,
+    }
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut prefix = PathBuf::new();
+    let mut pending = Vec::new();
+    let mut missing = false;
+    for component in absolute.components() {
+        if missing {
+            match component {
+                Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+                Component::ParentDir => pending.push(Pending::Parent),
+                Component::Normal(name) => pending.push(Pending::Normal(name.to_os_string())),
+            }
+            continue;
+        }
+        match component {
+            Component::Prefix(_) | Component::RootDir => prefix.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                prefix.pop();
+            }
+            Component::Normal(name) => {
+                prefix.push(name);
+                if !prefix.exists() {
+                    prefix.pop();
+                    pending.push(Pending::Normal(name.to_os_string()));
+                    missing = true;
+                }
+            }
+        }
+    }
+    let mut resolved = prefix.canonicalize()?;
+    for component in pending {
+        match component {
+            Pending::Normal(name) => resolved.push(name),
+            Pending::Parent => {
+                resolved.pop();
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return false;
+    }
+    let mut parts = path.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let first_bytes = first.as_bytes();
+    if first_bytes.len() >= 2 && first_bytes[1] == b':' && first_bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if first.is_empty() || first == "." || first == ".." {
+        return false;
+    }
+    if !parts.all(|part| !part.is_empty() && part != "." && part != "..") {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if Path::new(path)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_target_path(root: &Path, path: &Path, context: &str) -> Result<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        DiffError::Invalid(format!(
+            "{context} path escapes its directory: {}",
+            path.display()
+        ))
+    })?;
+    let mut current = root.to_path_buf();
+    let mut has_component = false;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(DiffError::Invalid(format!(
+                "{context} path escapes its directory: {}",
+                path.display()
+            )));
+        };
+        has_component = true;
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(DiffError::Invalid(format!(
+                    "{context} contains a symbolic link: {}",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                // A non-directory ancestor (for example on Unix when a path
+                // component is a regular file) cannot contain a symlink.
+                let blocked_by_file = current.parent().is_some_and(|parent| {
+                    fs::symlink_metadata(parent)
+                        .is_ok_and(|metadata| !metadata.is_dir() && !metadata.is_symlink())
+                });
+                if blocked_by_file {
+                    break;
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    if !has_component {
+        return Err(DiffError::Invalid(format!(
+            "{context} path does not name a file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn backup_file(path: &Path, backup_dir: &Path, relative: &str) -> Result<()> {
