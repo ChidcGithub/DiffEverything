@@ -68,17 +68,20 @@ pub fn compare_workbooks_with_budget(
         .collect();
     let mut sheets_renamed = Vec::new();
     let mut rename_candidates = Vec::new();
+    let mut claimed_added = BTreeSet::new();
     for removed in &sheets_removed {
         let Some(left_sheet) = left_book.sheet(removed) else {
             continue;
         };
         let fingerprint = left_sheet.fingerprint();
         if let Some(added) = sheets_added.iter().find(|added| {
-            right_book
-                .sheet(added)
-                .is_some_and(|right_sheet| right_sheet.fingerprint() == fingerprint)
+            !claimed_added.contains(*added)
+                && right_book
+                    .sheet(added)
+                    .is_some_and(|right_sheet| right_sheet.fingerprint() == fingerprint)
         }) {
-            rename_candidates.push((removed.clone(), added.clone()));
+            claimed_added.insert(added.to_string());
+            rename_candidates.push((removed.clone(), added.to_string()));
         }
     }
     for (from, to) in rename_candidates {
@@ -280,10 +283,10 @@ fn align_signatures(left: &[String], right: &[String]) -> (Vec<Option<usize>>, V
     (left_match, right_match)
 }
 
-fn signature_has_content(signature: &str) -> bool {
-    signature
-        .chars()
-        .any(|character| character != '\u{1f}' && character != '\u{1e}')
+fn push_signature_field(signature: &mut String, value: &str) {
+    signature.push_str(&value.len().to_string());
+    signature.push(':');
+    signature.push_str(value);
 }
 
 fn compare_sheet_cells(
@@ -298,12 +301,18 @@ fn compare_sheet_cells(
     Vec<crate::model::SheetColumnMove>,
     bool,
 ) {
-    let left_signatures: Vec<String> = (0..left.rows)
-        .map(|row| sheet_row_signature(left, row, compare_formulas, ignored))
-        .collect();
-    let right_signatures: Vec<String> = (0..right.rows)
-        .map(|row| sheet_row_signature(right, row, compare_formulas, ignored))
-        .collect();
+    let mut left_signatures = Vec::with_capacity(left.rows as usize);
+    let mut left_has_content = Vec::with_capacity(left.rows as usize);
+    for row in 0..left.rows {
+        let (signature, has_content) = sheet_row_signature(left, row, compare_formulas, ignored);
+        left_signatures.push(signature);
+        left_has_content.push(has_content);
+    }
+    let mut right_signatures = Vec::with_capacity(right.rows as usize);
+    for row in 0..right.rows {
+        let (signature, _) = sheet_row_signature(right, row, compare_formulas, ignored);
+        right_signatures.push(signature);
+    }
     if left_signatures.len().saturating_mul(right_signatures.len()) > 4_000_000 {
         let (cells, truncated) =
             compare_sheet_cells_positionally(left, right, compare_formulas, max_cells, ignored);
@@ -316,7 +325,7 @@ fn compare_sheet_cells(
     // edited rows positionally.
     let mut rows_moved = Vec::new();
     for candidate in 0..left_signatures.len() {
-        if left_match[candidate].is_some() || !signature_has_content(&left_signatures[candidate]) {
+        if left_match[candidate].is_some() || !left_has_content[candidate] {
             continue;
         }
         if let Some(target) = (0..right_signatures.len()).find(|target| {
@@ -468,16 +477,23 @@ fn align_sheet_columns(
             Vec::new(),
         );
     }
-    let left_signatures: Vec<String> = (0..left.columns)
-        .map(|column| sheet_column_signature(left, column, compare_formulas, ignored))
-        .collect();
-    let right_signatures: Vec<String> = (0..right.columns)
-        .map(|column| sheet_column_signature(right, column, compare_formulas, ignored))
-        .collect();
+    let mut left_signatures = Vec::with_capacity(left.columns as usize);
+    let mut left_has_content = Vec::with_capacity(left.columns as usize);
+    for column in 0..left.columns {
+        let (signature, has_content) =
+            sheet_column_signature(left, column, compare_formulas, ignored);
+        left_signatures.push(signature);
+        left_has_content.push(has_content);
+    }
+    let mut right_signatures = Vec::with_capacity(right.columns as usize);
+    for column in 0..right.columns {
+        let (signature, _) = sheet_column_signature(right, column, compare_formulas, ignored);
+        right_signatures.push(signature);
+    }
     let (mut left_match, mut right_match) = align_signatures(&left_signatures, &right_signatures);
     let mut moved = Vec::new();
     for candidate in 0..left_signatures.len() {
-        if left_match[candidate].is_some() || !signature_has_content(&left_signatures[candidate]) {
+        if left_match[candidate].is_some() || !left_has_content[candidate] {
             continue;
         }
         if let Some(target) = (0..right_signatures.len()).find(|target| {
@@ -512,22 +528,23 @@ fn sheet_column_signature(
     column: u32,
     compare_formulas: bool,
     ignored: &BTreeSet<String>,
-) -> String {
+) -> (String, bool) {
     if column_is_ignored(column, ignored) {
-        return String::new();
+        return (String::new(), false);
     }
     let mut value = String::new();
+    let mut has_content = false;
     for row in 0..sheet.rows {
-        value.push_str(&sheet.value(row, column).unwrap_or_default());
-        value.push('\u{1f}');
+        let cell_value = sheet.value(row, column).unwrap_or_default();
+        has_content |= !cell_value.is_empty();
+        push_signature_field(&mut value, &cell_value);
         if compare_formulas {
-            value.push_str(&normalize_formula(
-                &sheet.formula(row, column).unwrap_or_default(),
-            ));
+            let formula = normalize_formula(&sheet.formula(row, column).unwrap_or_default());
+            has_content |= !formula.is_empty();
+            push_signature_field(&mut value, &formula);
         }
-        value.push('\u{1e}');
     }
-    value
+    (value, has_content)
 }
 
 fn compare_sheet_cells_positionally(
@@ -641,30 +658,49 @@ fn sheet_row_signature(
     row: u32,
     compare_formulas: bool,
     ignored: &BTreeSet<String>,
-) -> String {
+) -> (String, bool) {
     let mut value = String::new();
+    let mut has_content = false;
     for column in 0..sheet.columns {
         if column_is_ignored(column, ignored) {
             continue;
         }
-        value.push_str(&sheet.value(row, column).unwrap_or_default());
-        value.push('\u{1f}');
+        let cell_value = sheet.value(row, column).unwrap_or_default();
+        has_content |= !cell_value.is_empty();
+        push_signature_field(&mut value, &cell_value);
         if compare_formulas {
-            value.push_str(&normalize_formula(
-                &sheet.formula(row, column).unwrap_or_default(),
-            ));
+            let formula = normalize_formula(&sheet.formula(row, column).unwrap_or_default());
+            has_content |= !formula.is_empty();
+            push_signature_field(&mut value, &formula);
         }
-        value.push('\u{1e}');
     }
-    value
+    (value, has_content)
 }
 
 fn normalize_formula(formula: &str) -> String {
-    formula
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .flat_map(char::to_uppercase)
-        .collect()
+    let mut normalized = String::new();
+    let mut in_string = false;
+    let mut characters = formula.chars().peekable();
+    while let Some(character) = characters.next() {
+        if in_string {
+            normalized.push(character);
+            if character == '"' {
+                if characters.peek() == Some(&'"') {
+                    if let Some(escaped) = characters.next() {
+                        normalized.push(escaped);
+                    }
+                } else {
+                    in_string = false;
+                }
+            }
+        } else if character == '"' {
+            in_string = true;
+            normalized.push(character);
+        } else if !character.is_whitespace() {
+            normalized.extend(character.to_uppercase());
+        }
+    }
+    normalized
 }
 
 fn column_is_ignored(column: u32, ignored: &BTreeSet<String>) -> bool {
@@ -688,6 +724,34 @@ struct XlsxMetadata {
     sheets: BTreeMap<String, SheetMeta>,
 }
 
+struct ParsedDefinedName {
+    name: String,
+    local_sheet_id: Option<u32>,
+    value: String,
+}
+
+fn record_sheet_ref(
+    event: &quick_xml::events::BytesStart<'_>,
+    sheet_refs: &mut Vec<(String, String)>,
+) {
+    let name = attribute_value(event, "name").unwrap_or_default();
+    let relationship = attribute_value(event, "id").unwrap_or_default();
+    if !name.is_empty() && !relationship.is_empty() {
+        sheet_refs.push((name, relationship));
+    }
+}
+
+fn xml_reference_text(reference: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(character)) = reference.resolve_char_ref() {
+        return character.to_string();
+    }
+    let entity: &str = reference;
+    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(entity) {
+        return resolved.to_string();
+    }
+    format!("&{entity};")
+}
+
 fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata, String> {
     if !package.contains("xl/workbook.xml") {
         return Err("xlsx: missing xl/workbook.xml".to_string());
@@ -695,47 +759,81 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
     let workbook_xml = package.read_text("xl/workbook.xml")?;
     let mut metadata = XlsxMetadata::default();
     let mut sheet_refs: Vec<(String, String)> = Vec::new();
+    let mut parsed_defined_names: Vec<ParsedDefinedName> = Vec::new();
     let mut reader = XmlReader::from_str(&workbook_xml);
     reader.config_mut().trim_text(false);
-    let mut current_defined_name: Option<String> = None;
+    let mut current_defined_name: Option<ParsedDefinedName> = None;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
-                match event.local_name().as_ref() {
-                    "sheet" => {
-                        let name = attribute_value(&event, "name").unwrap_or_default();
-                        let relationship = attribute_value(&event, "id").unwrap_or_default();
-                        if !name.is_empty() && !relationship.is_empty() {
-                            sheet_refs.push((name, relationship));
-                        }
+            Ok(Event::Start(event)) => match event.local_name().as_ref() {
+                "sheet" => record_sheet_ref(&event, &mut sheet_refs),
+                "definedName" => {
+                    if let Some(name) = attribute_value(&event, "name") {
+                        current_defined_name = Some(ParsedDefinedName {
+                            name,
+                            local_sheet_id: attribute_value(&event, "localSheetId")
+                                .and_then(|value| value.trim().parse::<u32>().ok()),
+                            value: String::new(),
+                        });
                     }
-                    "definedName" => {
-                        if let Some(name) = attribute_value(&event, "name") {
-                            current_defined_name = Some(name);
-                        }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(event)) => match event.local_name().as_ref() {
+                "sheet" => record_sheet_ref(&event, &mut sheet_refs),
+                "definedName" => {
+                    if let Some(name) = attribute_value(&event, "name") {
+                        parsed_defined_names.push(ParsedDefinedName {
+                            name,
+                            local_sheet_id: attribute_value(&event, "localSheetId")
+                                .and_then(|value| value.trim().parse::<u32>().ok()),
+                            value: String::new(),
+                        });
                     }
-                    _ => {}
+                }
+                _ => {}
+            },
+            Ok(Event::Text(event)) => {
+                if let Some(current) = &mut current_defined_name {
+                    current
+                        .value
+                        .push_str(&event.xml_content(XmlVersion::Implicit1_0));
                 }
             }
-            Ok(Event::Text(event)) => {
-                if let Some(name) = &current_defined_name {
-                    let value = event.xml_content(XmlVersion::Implicit1_0);
-                    metadata
-                        .defined_names
-                        .entry(name.clone())
-                        .or_default()
-                        .push_str(&value);
+            Ok(Event::CData(event)) => {
+                if let Some(current) = &mut current_defined_name {
+                    current
+                        .value
+                        .push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some(current) = &mut current_defined_name {
+                    current.value.push_str(&xml_reference_text(&event));
                 }
             }
             Ok(Event::End(event)) => {
-                if event.local_name().as_ref() == "definedName" {
-                    current_defined_name = None;
+                if event.local_name().as_ref() == "definedName"
+                    && let Some(parsed) = current_defined_name.take()
+                {
+                    parsed_defined_names.push(parsed);
                 }
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(error.to_string()),
         }
+    }
+
+    for parsed in parsed_defined_names {
+        let key = match parsed.local_sheet_id {
+            Some(index) => match sheet_refs.get(index as usize) {
+                Some((sheet_name, _)) => format!("{sheet_name}!{}", parsed.name),
+                None => format!("{}!{}", parsed.name, index),
+            },
+            None => parsed.name,
+        };
+        metadata.defined_names.insert(key, parsed.value);
     }
 
     let mut rels = BTreeMap::new();
@@ -777,6 +875,7 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
         let mut max_row = 0u32;
         let mut min_column = u32::MAX;
         let mut max_column = 0u32;
+        let mut drawing_ids = BTreeSet::new();
         let mut reader = XmlReader::from_str(&sheet_xml);
         reader.config_mut().trim_text(true);
         loop {
@@ -800,31 +899,33 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
                         }
                         "row" => {
                             if let Some(r) = attribute_value(&event, "r")
-                                && attribute_value(&event, "hidden")
-                                    .is_some_and(|value| matches!(value.as_str(), "1" | "true"))
-                                && let Ok(row) = r.parse::<u32>()
+                                && xml_bool_attribute(&event, "hidden")
+                                && let Ok(row) = r.trim().parse::<u32>()
+                                && row >= 1
                             {
                                 sheet.hidden_rows.insert(row);
                             }
                         }
                         "col" => {
-                            let hidden = attribute_value(&event, "hidden")
-                                .is_some_and(|value| matches!(value.as_str(), "1" | "true"));
-                            if hidden {
+                            if xml_bool_attribute(&event, "hidden") {
                                 let min = attribute_value(&event, "min")
-                                    .and_then(|value| value.parse::<u32>().ok())
-                                    .unwrap_or(1);
+                                    .and_then(|value| value.trim().parse::<u32>().ok())
+                                    .unwrap_or(1)
+                                    .clamp(1, 16_384);
                                 let max = attribute_value(&event, "max")
-                                    .and_then(|value| value.parse::<u32>().ok())
-                                    .unwrap_or(min);
-                                for column in min..=max.min(min.saturating_add(16_384)) {
-                                    sheet.hidden_columns.insert(column);
+                                    .and_then(|value| value.trim().parse::<u32>().ok())
+                                    .unwrap_or(min)
+                                    .clamp(min, 16_384);
+                                for column in min..=max {
+                                    // OOXML column indexes are 1-based; internal
+                                    // paths use 0-based spreadsheet column names.
+                                    sheet.hidden_columns.insert(column - 1);
                                 }
                             }
                         }
                         "drawing" => {
                             if let Some(id) = attribute_value(&event, "id") {
-                                sheet.drawings.insert(id);
+                                drawing_ids.insert(id);
                             }
                         }
                         _ => {}
@@ -835,7 +936,23 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
                 Err(error) => return Err(error.to_string()),
             }
         }
-        sheet.charts = read_sheet_charts(package, part, &sheet.drawings);
+        if !drawing_ids.is_empty() {
+            let file = part.rsplit('/').next().unwrap_or(part.as_str());
+            let directory = part
+                .rsplit_once('/')
+                .map(|(directory, _)| directory)
+                .unwrap_or("xl/worksheets");
+            let rels_name = format!("{directory}/_rels/{file}.rels");
+            let sheet_rels = read_relationships(package, &rels_name, directory);
+            for id in drawing_ids {
+                if let Some(target) = sheet_rels.get(&id) {
+                    sheet.drawings.insert(target.clone());
+                } else {
+                    sheet.drawings.insert(id);
+                }
+            }
+        }
+        sheet.charts = read_sheet_charts(package, &sheet.drawings);
         sheet.conditional_formats = read_conditional_formats(&sheet_xml, &dxfs);
         if min_row != u32::MAX {
             sheet.used_range = Some((min_row, max_row, min_column, max_column));
@@ -843,6 +960,13 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
         metadata.sheets.insert(sheet_name, sheet);
     }
     Ok(metadata)
+}
+
+fn xml_bool_attribute(event: &quick_xml::events::BytesStart<'_>, local: &str) -> bool {
+    attribute_value(event, local).is_some_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
 }
 
 fn read_dxfs(package: &Package<'_>) -> Vec<String> {
@@ -914,64 +1038,146 @@ fn dxf_token(local: &str, event: &quick_xml::events::BytesStart<'_>) -> String {
 }
 
 fn read_conditional_formats(xml: &str, dxfs: &[String]) -> BTreeSet<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TextTarget {
+        Formula,
+        Sqref,
+    }
+
     let mut formats = BTreeSet::new();
     let mut sqref = String::new();
     let mut rule: Option<String> = None;
     let mut formulas: Vec<String> = Vec::new();
-    let mut in_formula = false;
-    let mut formula_text = String::new();
+    let mut elements: Vec<String> = Vec::new();
+    let mut pending_rules: Vec<String> = Vec::new();
+    let mut text_target: Option<TextTarget> = None;
+    let mut text = String::new();
+    let mut ext_depth = 0usize;
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(false);
     loop {
         match reader.read_event() {
-            Ok(Event::Start(event)) => match event.local_name().as_ref() {
-                "conditionalFormatting" => {
-                    sqref = attribute_value(&event, "sqref").unwrap_or_default();
+            Ok(Event::Start(event)) => {
+                let local_name = event.local_name();
+                match local_name.as_ref() {
+                    "conditionalFormatting" => {
+                        sqref = attribute_value(&event, "sqref").unwrap_or_default();
+                    }
+                    "cfRule" => {
+                        rule = Some(conditional_rule_string(&event, dxfs));
+                        formulas.clear();
+                        elements.clear();
+                        ext_depth = 0;
+                    }
+                    "formula" if rule.is_some() => {
+                        text_target = Some(TextTarget::Formula);
+                        text.clear();
+                    }
+                    "f" if rule.is_some() && text_target.is_none() => {
+                        text_target = Some(TextTarget::Formula);
+                        text.clear();
+                    }
+                    "sqref" if rule.is_none() => {
+                        text_target = Some(TextTarget::Sqref);
+                        text.clear();
+                        sqref.clear();
+                    }
+                    "extLst" if rule.is_some() => {
+                        ext_depth = 1;
+                    }
+                    local if rule.is_some() => {
+                        if ext_depth > 0 {
+                            ext_depth += 1;
+                        } else if text_target.is_none() {
+                            elements.push(dxf_token(local, &event));
+                        }
+                    }
+                    _ => {}
                 }
-                "cfRule" => {
-                    rule = Some(conditional_rule_string(&event, dxfs));
-                    formulas.clear();
-                }
-                "formula" if rule.is_some() => {
-                    in_formula = true;
-                    formula_text.clear();
-                }
-                _ => {}
-            },
+            }
             Ok(Event::Empty(event)) => {
-                if event.local_name().as_ref() == "cfRule" {
-                    let entry = format!("{sqref}|{}", conditional_rule_string(&event, dxfs));
-                    formats.insert(entry);
+                let local_name = event.local_name();
+                match local_name.as_ref() {
+                    "cfRule" => {
+                        pending_rules.push(conditional_rule_string(&event, dxfs));
+                    }
+                    "formula" | "f" | "extLst" if rule.is_some() => {}
+                    "sqref" if rule.is_none() => {}
+                    local if rule.is_some() && ext_depth == 0 && text_target.is_none() => {
+                        elements.push(dxf_token(local, &event));
+                    }
+                    _ => {}
                 }
             }
-            Ok(Event::Text(event)) if in_formula => {
-                formula_text.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+            Ok(Event::Text(event)) => {
+                if text_target.is_some() {
+                    text.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                }
             }
-            Ok(Event::End(event)) => match event.local_name().as_ref() {
-                "formula" if in_formula => {
-                    let formula = formula_text.trim();
-                    if !formula.is_empty() {
-                        formulas.push(formula.to_string());
-                    }
-                    in_formula = false;
+            Ok(Event::CData(event)) => {
+                if text_target.is_some() {
+                    text.push_str(&event.xml_content(XmlVersion::Implicit1_0));
                 }
-                "cfRule" => {
-                    if let Some(rule) = rule.take() {
-                        let formulas = if formulas.is_empty() {
-                            String::new()
-                        } else {
-                            format!("|formula={}", formulas.join(";"))
-                        };
-                        formats.insert(format!("{sqref}|{rule}{formulas}"));
-                    }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if text_target.is_some() {
+                    text.push_str(&xml_reference_text(&event));
                 }
-                "conditionalFormatting" => sqref.clear(),
-                _ => {}
-            },
+            }
+            Ok(Event::End(event)) => {
+                let local_name = event.local_name();
+                match local_name.as_ref() {
+                    "formula" | "f" if text_target == Some(TextTarget::Formula) => {
+                        let formula = text.trim();
+                        if !formula.is_empty() {
+                            formulas.push(formula.to_string());
+                        }
+                        text.clear();
+                        text_target = None;
+                    }
+                    "sqref" if text_target == Some(TextTarget::Sqref) => {
+                        sqref = text.trim().to_string();
+                        text.clear();
+                        text_target = None;
+                    }
+                    "cfRule" => {
+                        text_target = None;
+                        text.clear();
+                        ext_depth = 0;
+                        if let Some(rule) = rule.take() {
+                            let mut entry = rule;
+                            if !elements.is_empty() {
+                                entry.push_str("|elements=");
+                                entry.push_str(&elements.join("|"));
+                            }
+                            if !formulas.is_empty() {
+                                entry.push_str("|formula=");
+                                entry.push_str(&formulas.join(";"));
+                            }
+                            pending_rules.push(entry);
+                        }
+                    }
+                    "conditionalFormatting" => {
+                        for entry in pending_rules.drain(..) {
+                            formats.insert(format!("{sqref}|{entry}"));
+                        }
+                        sqref.clear();
+                        text_target = None;
+                        text.clear();
+                    }
+                    _ if ext_depth > 0 => {
+                        ext_depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(_) => break,
         }
+    }
+    for entry in pending_rules {
+        formats.insert(format!("{sqref}|{entry}"));
     }
     formats
 }
@@ -1008,24 +1214,10 @@ fn conditional_rule_string(event: &quick_xml::events::BytesStart<'_>, dxfs: &[St
 
 fn read_sheet_charts(
     package: &Package<'_>,
-    sheet_part: &str,
     drawings: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
     let mut charts = BTreeMap::new();
-    if drawings.is_empty() {
-        return charts;
-    }
-    let file = sheet_part.rsplit('/').next().unwrap_or(sheet_part);
-    let directory = sheet_part
-        .rsplit_once('/')
-        .map(|(directory, _)| directory)
-        .unwrap_or("xl/worksheets");
-    let rels_name = format!("{directory}/_rels/{file}.rels");
-    let rels = read_relationships(package, &rels_name, directory);
-    for drawing_id in drawings {
-        let Some(drawing_part) = rels.get(drawing_id) else {
-            continue;
-        };
+    for drawing_part in drawings {
         let Ok(drawing_xml) = package.read_text(drawing_part) else {
             continue;
         };
@@ -1050,12 +1242,11 @@ fn read_sheet_charts(
                     let Some(id) = attribute_value(&event, "id") else {
                         continue;
                     };
-                    let Some(target) = chart_rels.get(&id) else {
+                    let Some(chart_part) = chart_rels.get(&id) else {
                         continue;
                     };
-                    let chart_part = resolve_part_path(base, target);
-                    if let Ok(chart_xml) = package.read_text(&chart_part) {
-                        charts.insert(chart_part, hex_digest(chart_xml.as_bytes()));
+                    if let Ok(chart_xml) = package.read_text(chart_part) {
+                        charts.insert(chart_part.clone(), hex_digest(chart_xml.as_bytes()));
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -1253,10 +1444,10 @@ impl Sheet {
         let mut value = String::new();
         for row in 0..self.rows {
             for column in 0..self.columns {
-                value.push_str(&self.value(row, column).unwrap_or_default());
-                value.push('\u{1f}');
-                value.push_str(&self.formula(row, column).unwrap_or_default());
-                value.push('\u{1e}');
+                let cell_value = self.value(row, column).unwrap_or_default();
+                push_signature_field(&mut value, &cell_value);
+                let formula = self.formula(row, column).unwrap_or_default();
+                push_signature_field(&mut value, &formula);
             }
         }
         value

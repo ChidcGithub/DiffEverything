@@ -293,3 +293,294 @@ fn column_names_are_spreadsheet_style() {
     assert_eq!(column_name(701), "ZZ");
     assert_eq!(column_name(702), "AAA");
 }
+
+#[test]
+fn hidden_xlsx_columns_use_zero_based_spreadsheet_names() {
+    use rust_xlsxwriter::Workbook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.write(0, 0, "value").unwrap();
+    sheet.set_column_hidden(0).unwrap();
+    workbook.save(&old).unwrap();
+
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.write(0, 0, "value").unwrap();
+    workbook.save(&new).unwrap();
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    let sheet = &diff.sheets[0];
+    assert!(
+        sheet.hidden_dimensions.iter().any(|change| {
+            change.path == "Sheet1/column[A]/hidden"
+                && change.left.as_deref() == Some("true")
+                && change.right.as_deref() == Some("false")
+        }),
+        "{:?}",
+        sheet.hidden_dimensions
+    );
+    assert!(
+        !sheet
+            .hidden_dimensions
+            .iter()
+            .any(|change| change.path.contains("column[B]")),
+        "{:?}",
+        sheet.hidden_dimensions
+    );
+}
+
+#[test]
+fn detects_xlsx_chart_changes_and_resolves_drawing_paths() {
+    use rust_xlsxwriter::{Chart, ChartType, Workbook};
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    for (path, chart_type) in [(&old, ChartType::Column), (&new, ChartType::Line)] {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write(0, 0, 10).unwrap();
+        sheet.write(1, 0, 20).unwrap();
+        sheet.write(2, 0, 30).unwrap();
+        let mut chart = Chart::new(chart_type);
+        chart.add_series().set_values("Sheet1!$A$1:$A$3");
+        chart.title().set_name("Revenue");
+        sheet.insert_chart(0, 2, &chart).unwrap();
+        workbook.save(path).unwrap();
+    }
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let package = Package::new(&left).unwrap();
+    let metadata = read_xlsx_metadata(&package).unwrap();
+    let sheet_meta = &metadata.sheets["Sheet1"];
+    assert!(
+        sheet_meta.drawings.contains("xl/drawings/drawing1.xml"),
+        "{:?}",
+        sheet_meta.drawings
+    );
+    assert!(
+        sheet_meta.charts.contains_key("xl/charts/chart1.xml"),
+        "{:?}",
+        sheet_meta.charts
+    );
+
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    let sheet = &diff.sheets[0];
+    assert!(sheet.cells.is_empty(), "{:?}", sheet.cells);
+    assert!(
+        sheet
+            .chart_changes
+            .iter()
+            .any(|change| change.path == "Sheet1/chart[xl/charts/chart1.xml]"),
+        "{:?}",
+        sheet.chart_changes
+    );
+}
+
+#[test]
+fn detects_xlsx_conditional_format_color_scale_changes() {
+    use rust_xlsxwriter::{ConditionalFormat2ColorScale, Workbook};
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    for (path, min_color, max_color) in [(&old, "F8696B", "63BE7B"), (&new, "FF0000", "00FF00")] {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write(0, 0, 10).unwrap();
+        let rule = ConditionalFormat2ColorScale::new()
+            .set_minimum_color(min_color)
+            .set_maximum_color(max_color);
+        sheet.add_conditional_format(0, 0, 2, 0, &rule).unwrap();
+        workbook.save(path).unwrap();
+    }
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    let sheet = &diff.sheets[0];
+    assert!(
+        !sheet.conditional_formats_added.is_empty()
+            || !sheet.conditional_formats_removed.is_empty(),
+        "{:?}",
+        sheet
+    );
+}
+
+#[test]
+fn detects_xlsx_conditional_formula_operator_changes() {
+    use rust_xlsxwriter::{ConditionalFormatFormula, Format, Workbook};
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    for (path, formula) in [(&old, "=$A$1>5"), (&new, "=$A$1<5")] {
+        let mut workbook = Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write(0, 0, 10).unwrap();
+        let rule = ConditionalFormatFormula::new()
+            .set_rule(formula)
+            .set_format(Format::new().set_background_color("FFC7CE"));
+        sheet.add_conditional_format(0, 0, 2, 0, &rule).unwrap();
+        workbook.save(path).unwrap();
+    }
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    let sheet = &diff.sheets[0];
+    assert!(
+        !sheet.conditional_formats_added.is_empty()
+            && !sheet.conditional_formats_removed.is_empty(),
+        "{:?}",
+        sheet
+    );
+}
+
+#[test]
+fn scopes_xlsx_defined_names_to_their_sheets() {
+    use rust_xlsxwriter::Workbook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    for (path, sheet_name) in [(&old, "Sheet1"), (&new, "Sheet2")] {
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet();
+        workbook.add_worksheet();
+        workbook
+            .define_name(format!("{sheet_name}!Local"), "=Sheet1!$A$1")
+            .unwrap();
+        workbook.save(path).unwrap();
+    }
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    assert!(
+        diff.defined_names.iter().any(|change| {
+            change.path == "defined_name/Sheet1!Local"
+                && change.left.is_some()
+                && change.right.is_none()
+        }),
+        "{:?}",
+        diff.defined_names
+    );
+    assert!(
+        diff.defined_names.iter().any(|change| {
+            change.path == "defined_name/Sheet2!Local"
+                && change.left.is_none()
+                && change.right.is_some()
+        }),
+        "{:?}",
+        diff.defined_names
+    );
+}
+
+#[test]
+fn decodes_xml_entities_in_xlsx_defined_names() {
+    use rust_xlsxwriter::Workbook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    for (path, formula) in [(&old, "=\"a&b\""), (&new, "=\"ab\"")] {
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet();
+        workbook.define_name("Label", formula).unwrap();
+        workbook.save(path).unwrap();
+    }
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    let change = diff
+        .defined_names
+        .iter()
+        .find(|change| change.path == "defined_name/Label")
+        .unwrap_or_else(|| panic!("missing defined name change: {:?}", diff.defined_names));
+    assert_eq!(change.left.as_deref(), Some("\"a&b\""));
+    assert_eq!(change.right.as_deref(), Some("\"ab\""));
+}
+
+#[test]
+fn renames_duplicate_sheets_one_to_one() {
+    use rust_xlsxwriter::Workbook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.xlsx");
+    let new = dir.path().join("new.xlsx");
+
+    let mut workbook = Workbook::new();
+    for sheet_name in ["A", "B"] {
+        let sheet = workbook.add_worksheet();
+        sheet.set_name(sheet_name).unwrap();
+        sheet.write(0, 0, "same").unwrap();
+    }
+    workbook.save(&old).unwrap();
+
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.set_name("C").unwrap();
+    sheet.write(0, 0, "same").unwrap();
+    workbook.save(&new).unwrap();
+
+    let left = std::fs::read(&old).unwrap();
+    let right = std::fs::read(&new).unwrap();
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    assert_eq!(diff.sheets_renamed.len(), 1, "{:?}", diff.sheets_renamed);
+    assert_eq!(diff.sheets_renamed[0].to, "C", "{:?}", diff.sheets_renamed);
+    assert_eq!(diff.sheets_removed.len(), 1, "{:?}", diff.sheets_removed);
+    assert!(diff.sheets_added.is_empty(), "{:?}", diff.sheets_added);
+}
+
+#[test]
+fn row_and_sheet_fingerprints_do_not_collide_on_embedded_separators() {
+    let left = Sheet {
+        rows: 1,
+        columns: 2,
+        cells: vec![vec![Some("x".into()), Some("y\u{1f}\u{1e}".into())]],
+        formulas: vec![vec![None, None]],
+        hidden: false,
+    };
+    let right = Sheet {
+        rows: 1,
+        columns: 2,
+        cells: vec![vec![Some("x\u{1f}\u{1e}y".into()), None]],
+        formulas: vec![vec![None, None]],
+        hidden: false,
+    };
+    let ignored = std::collections::BTreeSet::new();
+    let (left_signature, left_has_content) = sheet_row_signature(&left, 0, false, &ignored);
+    let (right_signature, right_has_content) = sheet_row_signature(&right, 0, false, &ignored);
+    assert!(left_has_content && right_has_content);
+    assert_ne!(left_signature, right_signature);
+    assert_ne!(left.fingerprint(), right.fingerprint());
+}
+
+#[test]
+fn formula_normalization_preserves_string_literals() {
+    assert_eq!(
+        normalize_formula(" =if( a1 > 0 , \"A B\" , \"C\" ) "),
+        "=IF(A1>0,\"A B\",\"C\")"
+    );
+    assert_ne!(normalize_formula("=\"A B\""), normalize_formula("=\"AB\""));
+    assert_ne!(normalize_formula("=\"a\""), normalize_formula("=\"A\""));
+    assert_eq!(
+        normalize_formula("=\"a\"\"b\""),
+        normalize_formula(" = \"a\"\"b\" ")
+    );
+}
