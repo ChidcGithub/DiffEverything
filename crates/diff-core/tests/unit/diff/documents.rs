@@ -484,6 +484,341 @@ fn extracts_ofd_text() {
     assert!(text.contains("# Page 1"));
 }
 
+fn ofd_page_xml(text: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content>
+    <ofd:TextObject ID="1">
+      <ofd:TextCode X="0" Y="0">{text}</ofd:TextCode>
+    </ofd:TextObject>
+  </ofd:Content>
+</ofd:Page>"#
+    )
+}
+
+fn ofd_with_ordered_pages(title: &str, pages: &[(&str, &str)]) -> Vec<u8> {
+    let manifest = format!(
+        r#"<?xml version="1.0"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0">
+  <ofd:DocBody>
+    <ofd:DocInfo><ofd:Title>{title}</ofd:Title></ofd:DocInfo>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#
+    );
+    let mut document = String::from(
+        r#"<?xml version="1.0"?><ofd:Document xmlns:ofd="http://www.ofdspec.org/2016"><ofd:Pages>"#,
+    );
+    for (index, (part, _)) in pages.iter().enumerate() {
+        document.push_str(&format!(
+            r#"<ofd:Page ID="{id}" BaseLoc="Pages/{part}/Content.xml"/>"#,
+            id = index + 1,
+            part = part
+        ));
+    }
+    document.push_str("</ofd:Pages></ofd:Document>");
+
+    let mut owned: Vec<(String, String)> = vec![
+        ("OFD.xml".to_string(), manifest),
+        ("Doc_0/Document.xml".to_string(), document),
+    ];
+    for (part, text) in pages {
+        owned.push((
+            format!("Doc_0/Pages/{part}/Content.xml"),
+            ofd_page_xml(text),
+        ));
+    }
+    let files: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_str()))
+        .collect();
+    build_zip(&files)
+}
+
+#[test]
+fn ofd_page_order_follows_document_then_natural_fallback() {
+    let manifest = r#"<?xml version="1.0"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:DocBody>
+    <ofd:DocInfo><ofd:Title>Ordered</ofd:Title></ofd:DocInfo>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#;
+    let document = r#"<?xml version="1.0"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Pages>
+    <ofd:Page ID="2" BaseLoc="Pages/Page_1/Content.xml"/>
+    <ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/>
+  </ofd:Pages>
+</ofd:Document>"#;
+    let page_zero = ofd_page_xml("File zero");
+    let page_one = ofd_page_xml("File one");
+    let ordered = build_zip(&[
+        ("OFD.xml", manifest),
+        ("Doc_0/Document.xml", document),
+        ("Doc_0/Pages/Page_0/Content.xml", page_zero.as_str()),
+        ("Doc_0/Pages/Page_1/Content.xml", page_one.as_str()),
+    ]);
+    let text = extract_ofd_text(&ordered).unwrap();
+    let first = text.find("# Page 1\nFile one").unwrap();
+    let second = text.find("# Page 2\nFile zero").unwrap();
+    assert!(first < second, "{text}");
+
+    let page_two = ofd_page_xml("Two");
+    let page_ten = ofd_page_xml("Ten");
+    let annotation = ofd_page_xml("Ignored annotation");
+    let fallback = build_zip(&[
+        ("OFD.xml", manifest),
+        ("Doc_0/Pages/Page_10/Content.xml", page_ten.as_str()),
+        ("Doc_0/Pages/Page_2/Content.xml", page_two.as_str()),
+        ("Doc_0/Pages/Page_2/Annotations.xml", annotation.as_str()),
+    ]);
+    let text = extract_ofd_text(&fallback).unwrap();
+    let two = text.find("# Page 1\nTwo").unwrap();
+    let ten = text.find("# Page 2\nTen").unwrap();
+    assert!(two < ten, "{text}");
+    assert!(!text.contains("Ignored annotation"), "{text}");
+}
+
+#[test]
+fn ofd_decodes_entities_and_compares_positions_sizes_and_fonts() {
+    let make = |size: &str, boundary: &str, font_size: &str, second_line: &str| {
+        let content = format!(
+            r#"<?xml version="1.0"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Area><ofd:PhysicalBox>{size}</ofd:PhysicalBox></ofd:Area>
+  <ofd:Content>
+    <ofd:TextObject ID="1" Boundary="{boundary}" Font="F1" Size="{font_size}">
+      <ofd:TextCode X="5" Y="6">AT&amp;T &lt;x&gt; &#x4E2D;&#25991; &quot;ok&quot;</ofd:TextCode>
+      <ofd:TextCode X="5" Y="16">{second_line}</ofd:TextCode>
+    </ofd:TextObject>
+  </ofd:Content>
+</ofd:Page>"#
+        );
+        build_zip(&[
+            (
+                "OFD.xml",
+                r#"<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016"><ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>"#,
+            ),
+            ("Doc_0/Pages/Page_0/Content.xml", content.as_str()),
+        ])
+    };
+    let left = make("0 0 210 297", "10 20 100 40", "4.2", "Line &amp; two");
+    let right = make("0 0 210 300", "12 20 100 40", "5.0", "Line &amp; changed");
+    let text = extract_ofd_text(&left).unwrap();
+    assert!(
+        text.contains("AT&T <x> 中文 \"ok\""),
+        "entities were not decoded: {text}"
+    );
+    assert!(text.contains("Line & two"), "{text}");
+
+    let diff = compare_ofd_documents(&left, &right).unwrap();
+    assert_eq!(diff.left_pages, Some(1));
+    assert_eq!(diff.right_pages, Some(1));
+    let size = diff
+        .metadata
+        .iter()
+        .find(|field| field.path == "metadata/page[1]/size")
+        .expect("page size metadata change");
+    assert_eq!(size.left.as_deref(), Some("210.0x297.0"));
+    assert_eq!(size.right.as_deref(), Some("210.0x300.0"));
+
+    let first = diff
+        .blocks
+        .iter()
+        .find(|block| block.path == "page[1]/block[1]")
+        .expect("first positioned OFD block");
+    assert_eq!(first.left.as_deref(), Some("AT&T <x> 中文 \"ok\""));
+    let style = first.style.as_ref().expect("font style change");
+    assert_eq!(style.left.as_deref(), Some("font=F1;size=4.2"));
+    assert_eq!(style.right.as_deref(), Some("font=F1;size=5.0"));
+    let position = first.position.as_ref().expect("position change");
+    assert_eq!(position.left.as_deref(), Some("x=15.0,y=26.0"));
+    assert_eq!(position.right.as_deref(), Some("x=17.0,y=26.0"));
+
+    let second = diff
+        .blocks
+        .iter()
+        .find(|block| block.path == "page[1]/block[2]")
+        .expect("second positioned OFD block");
+    assert_eq!(second.change, ChangeKind::Changed);
+    assert_eq!(second.left.as_deref(), Some("Line & two"));
+    assert_eq!(second.right.as_deref(), Some("Line & changed"));
+}
+
+#[test]
+fn ofd_compares_docinfo_templates_media_and_signatures() {
+    let make = |title: &str,
+                author: &str,
+                default_size: &str,
+                header: &str,
+                media: &str,
+                signature: &str| {
+        let manifest = format!(
+            r#"<?xml version="1.0"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0">
+  <ofd:DocBody>
+    <ofd:DocInfo>
+      <ofd:DocID>doc-1</ofd:DocID>
+      <ofd:Title>{title}</ofd:Title>
+      <ofd:Author>{author}</ofd:Author>
+      <ofd:CustomDatas><ofd:CustomData Name="Dept">R&amp;D</ofd:CustomData></ofd:CustomDatas>
+    </ofd:DocInfo>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+    <ofd:Signatures>Doc_0/Signs/Signatures.xml</ofd:Signatures>
+  </ofd:DocBody>
+</ofd:OFD>"#
+        );
+        let document = format!(
+            r#"<?xml version="1.0"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:PageArea><ofd:PhysicalBox>{default_size}</ofd:PhysicalBox></ofd:PageArea>
+  </ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>"#
+        );
+        let page = r#"<?xml version="1.0"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content>
+    <ofd:TextObject ID="1"><ofd:TextCode X="0" Y="0">Body</ofd:TextCode></ofd:TextObject>
+  </ofd:Content>
+  <ofd:Templates><ofd:TemplatePage ID="2" BaseLoc="Tpls/Tpl_0/Content.xml"/></ofd:Templates>
+</ofd:Page>"#;
+        let template = ofd_page_xml(header);
+        let signatures = format!(
+            r#"<?xml version="1.0"?><ofd:Signatures xmlns:ofd="http://www.ofdspec.org/2016">{signature}</ofd:Signatures>"#
+        );
+        build_zip(&[
+            ("OFD.xml", manifest.as_str()),
+            ("Doc_0/Document.xml", document.as_str()),
+            ("Doc_0/Pages/Page_0/Content.xml", page),
+            ("Doc_0/Tpls/Tpl_0/Content.xml", template.as_str()),
+            ("Doc_0/Res/image_0.png", media),
+            ("Doc_0/Signs/Signatures.xml", signatures.as_str()),
+        ])
+    };
+    let left = make(
+        "A &amp; B",
+        "Alice &amp; Bob",
+        "0 0 100 200",
+        "Old header",
+        "old-image",
+        "sig-a",
+    );
+    let right = make(
+        "A &amp; C",
+        "Alice &amp; Carol",
+        "0 0 100 300",
+        "New header",
+        "new-image",
+        "sig-b",
+    );
+
+    let text = extract_ofd_text(&left).unwrap();
+    assert!(text.contains("Old header"), "{text}");
+    assert!(text.contains("Body"), "{text}");
+
+    let diff = compare_ofd_documents(&left, &right).unwrap();
+    let title = diff
+        .metadata
+        .iter()
+        .find(|field| field.path == "metadata/docinfo/Title")
+        .expect("DocInfo title change");
+    assert_eq!(title.left.as_deref(), Some("A & B"));
+    assert_eq!(title.right.as_deref(), Some("A & C"));
+    let author = diff
+        .metadata
+        .iter()
+        .find(|field| field.path == "metadata/docinfo/Author")
+        .expect("DocInfo author change");
+    assert_eq!(author.left.as_deref(), Some("Alice & Bob"));
+    assert_eq!(author.right.as_deref(), Some("Alice & Carol"));
+    assert!(
+        diff.metadata
+            .iter()
+            .any(|field| field.path == "metadata/page[1]/size"),
+        "{:?}",
+        diff.metadata
+    );
+    assert!(
+        diff.metadata
+            .iter()
+            .any(|field| field.path.starts_with("metadata/signature/")),
+        "{:?}",
+        diff.metadata
+    );
+    assert!(
+        diff.blocks.iter().any(|block| {
+            block.path == "page[1]/block[2]"
+                && block.left.as_deref() == Some("Old header")
+                && block.right.as_deref() == Some("New header")
+        }),
+        "{:?}",
+        diff.blocks
+    );
+    let media = diff
+        .media
+        .iter()
+        .find(|media| media.path == "Doc_0/Res/image_0.png")
+        .expect("OFD media change");
+    assert_eq!(media.kind, "image");
+    assert!(media.left_size.is_some() && media.right_size.is_some());
+}
+
+#[test]
+fn ofd_page_insertion_and_move_align_without_shifting_blocks() {
+    let left = ofd_with_ordered_pages("Pages", &[("Page_0", "Alpha"), ("Page_1", "Beta")]);
+    let right = ofd_with_ordered_pages(
+        "Pages",
+        &[
+            ("Page_0", "Alpha"),
+            ("Page_1", "Inserted"),
+            ("Page_2", "Beta"),
+        ],
+    );
+    let diff = compare_ofd_documents(&left, &right).unwrap();
+    assert_eq!(diff.left_pages, Some(2));
+    assert_eq!(diff.right_pages, Some(3));
+    assert_eq!(diff.blocks.len(), 1, "{:?}", diff.blocks);
+    assert_eq!(diff.blocks[0].change, ChangeKind::Added);
+    assert_eq!(diff.blocks[0].path, "page[2]/block[1]");
+    assert_eq!(diff.blocks[0].right.as_deref(), Some("Inserted"));
+
+    let left = ofd_with_ordered_pages(
+        "Pages",
+        &[("Page_0", "Alpha"), ("Page_1", "Beta"), ("Page_2", "Gamma")],
+    );
+    let right = ofd_with_ordered_pages(
+        "Pages",
+        &[("Page_0", "Beta"), ("Page_1", "Gamma"), ("Page_2", "Alpha")],
+    );
+    let diff = compare_ofd_documents(&left, &right).unwrap();
+    let moved = diff
+        .blocks
+        .iter()
+        .find(|block| block.change == ChangeKind::Moved)
+        .expect("moved page block");
+    assert_eq!(moved.right.as_deref(), Some("Alpha"));
+    assert_eq!(moved.moved_from.as_deref(), Some("page[1]/block[1]"));
+    assert_eq!(moved.path, "page[3]/block[1]");
+}
+
+#[test]
+fn ofd_rejects_wrong_manifest_root() {
+    let page = ofd_page_xml("Hello");
+    let bad_manifest = build_zip(&[
+        (
+            "OFD.xml",
+            r#"<ofd:NotOFD xmlns:ofd="http://www.ofdspec.org/2016"/>"#,
+        ),
+        ("Doc_0/Pages/Page_0/Content.xml", page.as_str()),
+    ]);
+    let error = extract_ofd_text(&bad_manifest).unwrap_err();
+    assert!(error.contains("OFD.xml root is not OFD"), "{error}");
+}
+
 #[test]
 fn extracts_docx_text_and_headers() {
     let document = r#"<?xml version="1.0"?>

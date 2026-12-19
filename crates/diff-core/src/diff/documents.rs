@@ -66,20 +66,9 @@ pub fn extract_ofd_text(bytes: &[u8]) -> std::result::Result<String, String> {
 }
 
 fn extract_ofd_text_package(package: &Package<'_>) -> std::result::Result<String, String> {
-    let mut pages: Vec<&String> = package
-        .names
-        .iter()
-        .filter(|name| name.contains("/Pages/") && name.ends_with(".xml"))
-        .collect();
-    pages.sort();
-    if pages.is_empty() {
-        return Err("no OFD page XML found".to_string());
-    }
-
+    let parsed = parse_ofd_package(package)?;
     let mut out = String::new();
-    for (index, name) in pages.iter().enumerate() {
-        let xml = package.read_text(name)?;
-        let text = extract_ofd_xml(&xml)?;
+    for (index, text) in parsed.pages.iter().enumerate() {
         if !text.trim().is_empty() {
             out.push_str(&format!("# Page {}\n{}\n\n", index + 1, text.trim()));
         }
@@ -90,40 +79,948 @@ fn extract_ofd_text_package(package: &Package<'_>) -> std::result::Result<String
     Ok(normalize_text(out))
 }
 
-fn extract_ofd_xml(xml: &str) -> std::result::Result<String, String> {
+#[derive(Debug, Default)]
+struct OfdManifest {
+    metadata: BTreeMap<String, String>,
+    doc_roots: Vec<String>,
+    signature_parts: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct OfdDocumentManifest {
+    pages: Vec<String>,
+    template_pages: Vec<String>,
+    default_size: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct OfdPagePart {
+    raw_text: String,
+    blocks: Vec<OfdTextBlock>,
+    size: Option<String>,
+    templates: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct OfdTextBlock {
+    text: String,
+    style: Option<String>,
+    position: Option<String>,
+}
+
+struct OfdTextObjectState {
+    boundary: Option<(f64, f64)>,
+    style: Option<String>,
+}
+
+impl OfdTextObjectState {
+    fn from_event(event: &BytesStart<'_>) -> Self {
+        let boundary = attribute_value(event, "Boundary").and_then(|value| ofd_xy(&value));
+        let mut style_parts = Vec::new();
+        for name in [
+            "Font",
+            "Size",
+            "FillColor",
+            "StrokeColor",
+            "Weight",
+            "Bold",
+            "Italic",
+        ] {
+            if let Some(value) = attribute_value(event, name) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    style_parts.push(format!("{}={}", name.to_ascii_lowercase(), value));
+                }
+            }
+        }
+        Self {
+            boundary,
+            style: (!style_parts.is_empty()).then(|| style_parts.join(";")),
+        }
+    }
+
+    fn block_meta(&self, code_xy: Option<(f64, f64)>) -> (Option<String>, Option<String>) {
+        (self.style.clone(), ofd_position(self.boundary, code_xy))
+    }
+}
+
+struct OfdPageTarget {
+    part: String,
+    doc_dir: String,
+    default_size: Option<String>,
+    document_templates: Vec<String>,
+}
+
+struct ParsedOfd {
+    pages: Vec<String>,
+    blocks: Vec<ParsedBlock>,
+    metadata: BTreeMap<String, String>,
+}
+
+fn parse_ofd_package(package: &Package<'_>) -> std::result::Result<ParsedOfd, String> {
+    let mut metadata = BTreeMap::new();
+    let mut doc_roots = Vec::new();
+    let mut manifest_signatures = Vec::new();
+    if let Some(manifest_name) = find_ofd_part(package, "OFD.xml") {
+        let xml = package.read_text(&manifest_name)?;
+        let manifest = parse_ofd_manifest(&xml)?;
+        metadata.extend(manifest.metadata);
+        doc_roots = manifest.doc_roots;
+        manifest_signatures = manifest.signature_parts;
+    }
+
+    let mut targets = Vec::new();
+    for doc_root in &doc_roots {
+        let Some(doc_part) = resolve_ofd_part(package, &[""], doc_root) else {
+            continue;
+        };
+        let xml = match package.read_text(&doc_part) {
+            Ok(xml) => xml,
+            Err(error) if is_budget_error(&error) => return Err(error),
+            Err(_) => continue,
+        };
+        let manifest = match parse_ofd_document_manifest(&xml) {
+            Ok(manifest) => manifest,
+            // Keep the previous tolerant behavior: a missing or damaged
+            // Document.xml falls back to scanning Pages/*/Content.xml.
+            Err(_) => continue,
+        };
+        if manifest.pages.is_empty() {
+            continue;
+        }
+        let doc_dir = ofd_parent_dir(&doc_part);
+        for base_loc in manifest.pages {
+            let Some(part) = resolve_ofd_part(package, &[doc_dir.as_str(), ""], &base_loc) else {
+                return Err(format!("OFD page part not found: {base_loc}"));
+            };
+            targets.push(OfdPageTarget {
+                part,
+                doc_dir: doc_dir.clone(),
+                default_size: manifest.default_size.clone(),
+                document_templates: manifest.template_pages.clone(),
+            });
+        }
+    }
+
+    if targets.is_empty() {
+        let fallback = ofd_fallback_page_parts(package);
+        if fallback.is_empty() {
+            return Err("no OFD page XML found".to_string());
+        }
+        for part in fallback {
+            let doc_dir = ofd_doc_dir_from_page_part(&part);
+            targets.push(OfdPageTarget {
+                part,
+                doc_dir,
+                default_size: None,
+                document_templates: Vec::new(),
+            });
+        }
+    }
+
+    add_ofd_signature_metadata(package, &manifest_signatures, &mut metadata)?;
+
+    let mut pages = Vec::with_capacity(targets.len());
+    let mut blocks = Vec::new();
+    for (page_index, target) in targets.into_iter().enumerate() {
+        let page_number = page_index + 1;
+        let page_xml = package.read_text(&target.part)?;
+        let main =
+            parse_ofd_page_xml(&page_xml).map_err(|error| format!("{}: {error}", target.part))?;
+        let OfdPagePart {
+            raw_text: mut page_raw,
+            blocks: mut page_blocks,
+            size: page_size,
+            templates: page_templates,
+        } = main;
+
+        let page_dir = ofd_parent_dir(&target.part);
+        let mut pending_templates = page_templates;
+        pending_templates.extend(target.document_templates.iter().cloned());
+        let mut visited = BTreeSet::new();
+        visited.insert(normalize_ofd_name(&target.part));
+        let mut cursor = 0usize;
+        while cursor < pending_templates.len() {
+            let reference = pending_templates[cursor].clone();
+            cursor += 1;
+            let Some(part) = resolve_ofd_part(
+                package,
+                &[target.doc_dir.as_str(), page_dir.as_str(), ""],
+                &reference,
+            ) else {
+                continue;
+            };
+            if !visited.insert(normalize_ofd_name(&part)) {
+                continue;
+            }
+            let xml = package.read_text(&part)?;
+            let template = parse_ofd_page_xml(&xml).map_err(|error| format!("{part}: {error}"))?;
+            if !template.raw_text.trim().is_empty() {
+                if !page_raw.trim().is_empty() {
+                    page_raw.push('\n');
+                }
+                page_raw.push_str(template.raw_text.trim());
+            }
+            page_blocks.extend(template.blocks);
+            pending_templates.extend(template.templates);
+        }
+
+        pages.push(normalize_text(page_raw));
+        let mut block_number = 0usize;
+        for block in page_blocks {
+            block_number += 1;
+            blocks.push(ParsedBlock {
+                path: format!("page[{page_number}]/block[{block_number}]"),
+                kind: "text".to_string(),
+                text: block.text,
+                style: block.style,
+                position: block.position,
+            });
+        }
+        if let Some(size) = page_size.or(target.default_size) {
+            metadata.insert(format!("page[{page_number}]/size"), size);
+        }
+    }
+
+    Ok(ParsedOfd {
+        pages,
+        blocks,
+        metadata,
+    })
+}
+
+fn ofd_reference_text(reference: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(character)) = reference.resolve_char_ref() {
+        return character.to_string();
+    }
+    let name: &str = reference;
+    if let Some(resolved) = quick_xml::escape::resolve_predefined_entity(name) {
+        return resolved.to_string();
+    }
+    format!("&{name};")
+}
+
+fn ofd_xy(value: &str) -> Option<(f64, f64)> {
+    let mut values = value
+        .split(|character: char| character.is_whitespace() || character == ',')
+        .filter(|part| !part.is_empty());
+    let x = values.next()?.parse::<f64>().ok()?;
+    let y = values.next()?.parse::<f64>().ok()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+fn ofd_physical_box_size(value: &str) -> Option<String> {
+    let mut values = Vec::with_capacity(4);
+    for part in value
+        .split(|character: char| character.is_whitespace() || character == ',')
+        .filter(|part| !part.is_empty())
+    {
+        let number = part.parse::<f64>().ok()?;
+        if !number.is_finite() {
+            return None;
+        }
+        values.push(number);
+        if values.len() == 4 {
+            break;
+        }
+    }
+    if values.len() < 4 {
+        return None;
+    }
+    let width = (values[2] - values[0]).abs();
+    let height = (values[3] - values[1]).abs();
+    Some(format!("{width:.1}x{height:.1}"))
+}
+
+fn ofd_position(boundary: Option<(f64, f64)>, code: Option<(f64, f64)>) -> Option<String> {
+    let (x, y) = match (boundary, code) {
+        (Some((bx, by)), Some((cx, cy))) => (bx + cx, by + cy),
+        (Some((bx, by)), None) => (bx, by),
+        (None, Some((cx, cy))) => (cx, cy),
+        (None, None) => return None,
+    };
+    Some(format!("x={x:.1},y={y:.1}"))
+}
+
+fn parse_ofd_page_xml(xml: &str) -> std::result::Result<OfdPagePart, String> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut out = String::new();
-    let mut in_text = false;
+    let mut part = OfdPagePart::default();
+    let mut depth = 0usize;
+    let mut saw_root = false;
+    let mut in_text_code = false;
+    let mut code_text = String::new();
+    let mut code_xy: Option<(f64, f64)> = None;
+    let mut current_object: Option<OfdTextObjectState> = None;
+    let mut physical_capture: Option<(usize, String)> = None;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => {
-                if event.local_name().as_ref() == "TextCode" {
-                    in_text = true;
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if !saw_root {
+                    if local != "Page" {
+                        return Err(format!("OFD page root is not Page: {local}"));
+                    }
+                    saw_root = true;
+                }
+                match local {
+                    "TextObject" => {
+                        current_object = Some(OfdTextObjectState::from_event(&event));
+                    }
+                    "TextCode" => {
+                        in_text_code = true;
+                        code_text.clear();
+                        let x = attribute_value(&event, "X")
+                            .and_then(|value| value.trim().parse::<f64>().ok());
+                        let y = attribute_value(&event, "Y")
+                            .and_then(|value| value.trim().parse::<f64>().ok());
+                        code_xy = x.zip(y).filter(|(x, y)| x.is_finite() && y.is_finite());
+                    }
+                    "PhysicalBox" if physical_capture.is_none() => {
+                        physical_capture = Some((depth, String::new()));
+                    }
+                    "TemplatePage" => {
+                        if let Some(base_loc) = attribute_value(&event, "BaseLoc") {
+                            let base_loc = base_loc.trim();
+                            if !base_loc.is_empty() {
+                                part.templates.push(base_loc.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if !saw_root {
+                    if local != "Page" {
+                        return Err(format!("OFD page root is not Page: {local}"));
+                    }
+                    saw_root = true;
+                }
+                if local == "TemplatePage"
+                    && let Some(base_loc) = attribute_value(&event, "BaseLoc")
+                {
+                    let base_loc = base_loc.trim();
+                    if !base_loc.is_empty() {
+                        part.templates.push(base_loc.to_string());
+                    }
                 }
             }
-            Ok(Event::End(event)) => match event.local_name().as_ref() {
-                "TextCode" => {
-                    in_text = false;
-                    out.push('\n');
+            Ok(Event::Text(event)) => {
+                let value = event.xml_content(XmlVersion::Implicit1_0);
+                if in_text_code {
+                    code_text.push_str(&value);
                 }
-                "TextObject" => out.push('\n'),
-                _ => {}
-            },
-            Ok(Event::Text(event)) if in_text => {
-                out.push_str(&event.xml_content(quick_xml::XmlVersion::Implicit1_0));
+                if let Some((_, buffer)) = physical_capture.as_mut() {
+                    buffer.push_str(&value);
+                }
             }
-            Ok(Event::CData(event)) if in_text => {
-                out.push_str(event.as_ref());
+            Ok(Event::CData(event)) => {
+                let value = event.as_ref();
+                if in_text_code {
+                    code_text.push_str(value);
+                }
+                if let Some((_, buffer)) = physical_capture.as_mut() {
+                    buffer.push_str(value);
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                let value = ofd_reference_text(&event);
+                if in_text_code {
+                    code_text.push_str(&value);
+                }
+                if let Some((_, buffer)) = physical_capture.as_mut() {
+                    buffer.push_str(&value);
+                }
+            }
+            Ok(Event::End(event)) => {
+                depth = depth.saturating_sub(1);
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "TextCode" if in_text_code => {
+                        in_text_code = false;
+                        part.raw_text.push_str(&code_text);
+                        part.raw_text.push('\n');
+                        let text = code_text.trim();
+                        if !text.is_empty() {
+                            let (style, position) = match &current_object {
+                                Some(object) => object.block_meta(code_xy),
+                                None => (None, ofd_position(None, code_xy)),
+                            };
+                            part.blocks.push(OfdTextBlock {
+                                text: text.to_string(),
+                                style,
+                                position,
+                            });
+                        }
+                    }
+                    "TextObject" => {
+                        part.raw_text.push('\n');
+                        current_object = None;
+                    }
+                    "PhysicalBox"
+                        if physical_capture
+                            .as_ref()
+                            .is_some_and(|(at, _)| *at == depth) =>
+                    {
+                        if let Some((_, buffer)) = physical_capture.take()
+                            && part.size.is_none()
+                        {
+                            part.size = ofd_physical_box_size(&buffer);
+                        }
+                    }
+                    _ => {}
+                }
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(error.to_string()),
         }
     }
+    if !saw_root {
+        return Err("OFD page has no root element".to_string());
+    }
+    Ok(part)
+}
 
-    Ok(out.trim().to_string())
+#[allow(dead_code)]
+fn extract_ofd_xml(xml: &str) -> std::result::Result<String, String> {
+    Ok(parse_ofd_page_xml(xml)?.raw_text.trim().to_string())
+}
+
+fn parse_ofd_manifest(xml: &str) -> std::result::Result<OfdManifest, String> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut manifest = OfdManifest::default();
+    let mut depth = 0usize;
+    let mut saw_root = false;
+    let mut doc_info_depth: Option<usize> = None;
+    let mut leaf: Option<(String, usize, String)> = None;
+    let mut capture: Option<(&'static str, usize, String)> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref().to_string();
+                if !saw_root {
+                    if local != "OFD" {
+                        return Err(format!("OFD.xml root is not OFD: {local}"));
+                    }
+                    saw_root = true;
+                    if let Some(version) = attribute_value(&event, "Version") {
+                        let version = version.trim();
+                        if !version.is_empty() {
+                            manifest
+                                .metadata
+                                .insert("ofd/version".to_string(), version.to_string());
+                        }
+                    }
+                }
+                if local == "DocInfo" {
+                    doc_info_depth = Some(depth);
+                } else if local == "DocRoot" {
+                    capture = Some(("docroot", depth, String::new()));
+                } else if local == "Signatures" {
+                    capture = Some(("signatures", depth, String::new()));
+                } else if doc_info_depth.is_some() && leaf.is_none() && local != "CustomDatas" {
+                    let key = if local == "CustomData" {
+                        match attribute_value(&event, "Name") {
+                            Some(name) if !name.trim().is_empty() => {
+                                format!("CustomData/{}", name.trim())
+                            }
+                            _ => "CustomData".to_string(),
+                        }
+                    } else {
+                        local
+                    };
+                    leaf = Some((key, depth, String::new()));
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if !saw_root {
+                    if local != "OFD" {
+                        return Err(format!("OFD.xml root is not OFD: {local}"));
+                    }
+                    saw_root = true;
+                    if let Some(version) = attribute_value(&event, "Version") {
+                        let version = version.trim();
+                        if !version.is_empty() {
+                            manifest
+                                .metadata
+                                .insert("ofd/version".to_string(), version.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(event)) => {
+                let value = event.xml_content(XmlVersion::Implicit1_0);
+                if let Some((_, _, buffer)) = capture.as_mut() {
+                    buffer.push_str(&value);
+                }
+                if let Some((_, _, buffer)) = leaf.as_mut() {
+                    buffer.push_str(&value);
+                }
+            }
+            Ok(Event::CData(event)) => {
+                let value = event.as_ref();
+                if let Some((_, _, buffer)) = capture.as_mut() {
+                    buffer.push_str(value);
+                }
+                if let Some((_, _, buffer)) = leaf.as_mut() {
+                    buffer.push_str(value);
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                let value = ofd_reference_text(&event);
+                if let Some((_, _, buffer)) = capture.as_mut() {
+                    buffer.push_str(&value);
+                }
+                if let Some((_, _, buffer)) = leaf.as_mut() {
+                    buffer.push_str(&value);
+                }
+            }
+            Ok(Event::End(event)) => {
+                depth = depth.saturating_sub(1);
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                let finish_capture = capture.as_ref().is_some_and(|(kind, at, _)| {
+                    *at == depth
+                        && ((*kind == "docroot" && local == "DocRoot")
+                            || (*kind == "signatures" && local == "Signatures"))
+                });
+                if finish_capture {
+                    let (kind, _, buffer) = capture.take().unwrap();
+                    let trimmed = buffer.trim();
+                    if !trimmed.is_empty() {
+                        match kind {
+                            "docroot" => manifest.doc_roots.push(trimmed.to_string()),
+                            _ => manifest.signature_parts.push(trimmed.to_string()),
+                        }
+                    }
+                }
+                if leaf.as_ref().is_some_and(|(_, at, _)| *at == depth) {
+                    let (key, _, buffer) = leaf.take().unwrap();
+                    let trimmed = buffer.trim();
+                    if !trimmed.is_empty() {
+                        manifest
+                            .metadata
+                            .insert(format!("docinfo/{key}"), trimmed.to_string());
+                    }
+                }
+                if doc_info_depth == Some(depth) && local == "DocInfo" {
+                    doc_info_depth = None;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if !saw_root {
+        return Err("OFD.xml has no root element".to_string());
+    }
+    Ok(manifest)
+}
+
+fn parse_ofd_document_manifest(xml: &str) -> std::result::Result<OfdDocumentManifest, String> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut manifest = OfdDocumentManifest::default();
+    let mut depth = 0usize;
+    let mut saw_root = false;
+    let mut physical_capture: Option<(usize, String)> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if !saw_root {
+                    if local != "Document" {
+                        return Err(format!("document root is not Document: {local}"));
+                    }
+                    saw_root = true;
+                }
+                match local {
+                    "Page" => {
+                        if let Some(base_loc) = attribute_value(&event, "BaseLoc") {
+                            let base_loc = base_loc.trim();
+                            if !base_loc.is_empty() {
+                                manifest.pages.push(base_loc.to_string());
+                            }
+                        }
+                    }
+                    "TemplatePage" => {
+                        if let Some(base_loc) = attribute_value(&event, "BaseLoc") {
+                            let base_loc = base_loc.trim();
+                            if !base_loc.is_empty() {
+                                manifest.template_pages.push(base_loc.to_string());
+                            }
+                        }
+                    }
+                    "PhysicalBox" if physical_capture.is_none() => {
+                        physical_capture = Some((depth, String::new()));
+                    }
+                    _ => {}
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if !saw_root {
+                    if local != "Document" {
+                        return Err(format!("document root is not Document: {local}"));
+                    }
+                    saw_root = true;
+                }
+                match local {
+                    "Page" => {
+                        if let Some(base_loc) = attribute_value(&event, "BaseLoc") {
+                            let base_loc = base_loc.trim();
+                            if !base_loc.is_empty() {
+                                manifest.pages.push(base_loc.to_string());
+                            }
+                        }
+                    }
+                    "TemplatePage" => {
+                        if let Some(base_loc) = attribute_value(&event, "BaseLoc") {
+                            let base_loc = base_loc.trim();
+                            if !base_loc.is_empty() {
+                                manifest.template_pages.push(base_loc.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if let Some((_, buffer)) = physical_capture.as_mut() {
+                    buffer.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if let Some((_, buffer)) = physical_capture.as_mut() {
+                    buffer.push_str(event.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some((_, buffer)) = physical_capture.as_mut() {
+                    buffer.push_str(&ofd_reference_text(&event));
+                }
+            }
+            Ok(Event::End(event)) => {
+                depth = depth.saturating_sub(1);
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "PhysicalBox"
+                    && physical_capture
+                        .as_ref()
+                        .is_some_and(|(at, _)| *at == depth)
+                    && let Some((_, buffer)) = physical_capture.take()
+                    && manifest.default_size.is_none()
+                {
+                    manifest.default_size = ofd_physical_box_size(&buffer);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if !saw_root {
+        return Err("Document.xml has no root element".to_string());
+    }
+    Ok(manifest)
+}
+
+fn normalize_ofd_name(name: &str) -> String {
+    name.replace('\\', "/")
+}
+
+fn ofd_parent_dir(part: &str) -> String {
+    let normalized = normalize_ofd_name(part);
+    match normalized.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn find_ofd_part(package: &Package<'_>, candidate: &str) -> Option<String> {
+    if package.contains(candidate) {
+        return Some(candidate.to_string());
+    }
+    let normalized = normalize_ofd_name(candidate);
+    if normalized != candidate && package.contains(&normalized) {
+        return Some(normalized);
+    }
+    package
+        .names
+        .iter()
+        .find(|name| {
+            let normalized_name = normalize_ofd_name(name);
+            normalized_name == normalized || normalized_name.eq_ignore_ascii_case(&normalized)
+        })
+        .cloned()
+}
+
+fn resolve_ofd_part(package: &Package<'_>, bases: &[&str], raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized_raw = normalize_ofd_name(raw);
+    let mut candidates = Vec::new();
+    if normalized_raw.starts_with('/') {
+        candidates.push(resolve_part_path("", &normalized_raw));
+    } else {
+        for base in bases {
+            let base = normalize_ofd_name(base);
+            let base = base.trim_matches('/');
+            candidates.push(resolve_part_path(base, &normalized_raw));
+        }
+        candidates.push(resolve_part_path("", &normalized_raw));
+    }
+    let mut tried = BTreeSet::new();
+    for candidate in candidates {
+        if !tried.insert(candidate.clone()) {
+            continue;
+        }
+        if let Some(found) = find_ofd_part(package, &candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn ofd_part_is_page_content(name: &str) -> bool {
+    let normalized = normalize_ofd_name(name);
+    if normalized.ends_with('/') {
+        return false;
+    }
+    let has_pages = normalized
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("Pages"));
+    if !has_pages {
+        return false;
+    }
+    normalized
+        .rsplit('/')
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case("Content.xml"))
+}
+
+fn ofd_part_is_any_page_xml(name: &str) -> bool {
+    let normalized = normalize_ofd_name(name);
+    if normalized.ends_with('/') {
+        return false;
+    }
+    let has_pages = normalized
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("Pages"));
+    has_pages && normalized.to_ascii_lowercase().ends_with(".xml")
+}
+
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    let (mut left_index, mut right_index) = (0usize, 0usize);
+    while left_index < left_chars.len() && right_index < right_chars.len() {
+        if left_chars[left_index].is_ascii_digit() && right_chars[right_index].is_ascii_digit() {
+            let left_start = left_index;
+            while left_index < left_chars.len() && left_chars[left_index].is_ascii_digit() {
+                left_index += 1;
+            }
+            let right_start = right_index;
+            while right_index < right_chars.len() && right_chars[right_index].is_ascii_digit() {
+                right_index += 1;
+            }
+            let left_digits = &left_chars[left_start..left_index];
+            let right_digits = &right_chars[right_start..right_index];
+            let left_zeroes = left_digits
+                .iter()
+                .position(|character| *character != '0')
+                .unwrap_or(left_digits.len());
+            let right_zeroes = right_digits
+                .iter()
+                .position(|character| *character != '0')
+                .unwrap_or(right_digits.len());
+            let left_significant = &left_digits[left_zeroes..];
+            let right_significant = &right_digits[right_zeroes..];
+            let ordering = left_significant
+                .len()
+                .cmp(&right_significant.len())
+                .then_with(|| left_significant.cmp(right_significant));
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        } else {
+            let ordering = left_chars[left_index].cmp(&right_chars[right_index]);
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            left_index += 1;
+            right_index += 1;
+        }
+    }
+    left_chars
+        .len()
+        .saturating_sub(left_index)
+        .cmp(&right_chars.len().saturating_sub(right_index))
+        .then_with(|| left.cmp(right))
+}
+
+fn ofd_fallback_page_parts(package: &Package<'_>) -> Vec<String> {
+    let mut parts: Vec<String> = package
+        .names
+        .iter()
+        .filter(|name| ofd_part_is_page_content(name))
+        .cloned()
+        .collect();
+    if parts.is_empty() {
+        parts = package
+            .names
+            .iter()
+            .filter(|name| ofd_part_is_any_page_xml(name))
+            .cloned()
+            .collect();
+    }
+    parts.sort_by(|left, right| {
+        let left = normalize_ofd_name(left);
+        let right = normalize_ofd_name(right);
+        natural_cmp(&left, &right).then_with(|| left.cmp(&right))
+    });
+    let mut seen = BTreeSet::new();
+    parts.retain(|name| seen.insert(normalize_ofd_name(name)));
+    parts
+}
+
+fn ofd_doc_dir_from_page_part(part: &str) -> String {
+    let normalized = normalize_ofd_name(part);
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if let Some(index) = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("Pages"))
+        && index > 0
+    {
+        return segments[..index].join("/");
+    }
+    ofd_parent_dir(&normalized)
+}
+
+fn ofd_media_part(name: &str) -> bool {
+    let normalized = normalize_ofd_name(name);
+    if normalized.ends_with('/') {
+        return false;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let in_resources = normalized
+        .split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("Res"));
+    if in_resources {
+        return !lower.ends_with(".xml");
+    }
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    matches!(
+        extension,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "webp"
+            | "svg"
+            | "ttf"
+            | "otf"
+            | "ttc"
+            | "woff"
+            | "woff2"
+            | "emf"
+            | "wmf"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "ogg"
+    )
+}
+
+fn ofd_media_hashes(package: &Package<'_>) -> std::result::Result<(MediaHashes, bool), String> {
+    let mut hashes = MediaHashes::new();
+    let mut incomplete = false;
+    for name in package.names.iter().filter(|name| ofd_media_part(name)) {
+        match package.hash_entry(name) {
+            Ok(Some((hash, size))) => {
+                hashes.insert(name.clone(), (hash, size));
+            }
+            Ok(None) => incomplete = true,
+            Err(error) if error.contains("expanded-bytes budget exhausted") => {
+                return Err(error);
+            }
+            Err(_) => incomplete = true,
+        }
+    }
+    Ok((hashes, incomplete))
+}
+
+fn add_ofd_signature_metadata(
+    package: &Package<'_>,
+    manifest_signatures: &[String],
+    metadata: &mut BTreeMap<String, String>,
+) -> std::result::Result<(), String> {
+    let mut names = BTreeSet::new();
+    for name in &package.names {
+        if name.ends_with('/') {
+            continue;
+        }
+        let normalized = normalize_ofd_name(name);
+        let in_signs = normalized
+            .split('/')
+            .any(|segment| segment.eq_ignore_ascii_case("Signs"));
+        let signatures_file = normalized
+            .rsplit('/')
+            .next()
+            .is_some_and(|file| file.eq_ignore_ascii_case("Signatures.xml"));
+        if in_signs || signatures_file {
+            names.insert(name.clone());
+        }
+    }
+    for raw in manifest_signatures {
+        if let Some(part) = resolve_ofd_part(package, &[""], raw) {
+            names.insert(part);
+        }
+    }
+    for name in names {
+        match package.hash_entry(&name) {
+            Ok(Some((hash, size))) => {
+                metadata.insert(
+                    format!("signature/{}", normalize_ofd_name(&name)),
+                    format!("{hash}:{size}"),
+                );
+            }
+            Ok(None) => {}
+            Err(error) if error.contains("expanded-bytes budget exhausted") => {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn extract_docx_text(bytes: &[u8]) -> std::result::Result<String, String> {
@@ -1744,14 +2641,18 @@ fn parse_mixed_side(
             })
         }
         crate::model::FileKind::Ofd => {
-            let pages = ofd_page_texts(bytes)?;
-            let mut blocks = pages_to_blocks(&pages);
+            let package = Package::with_limits(bytes, Some(budget.clone()), max_entry_bytes)?;
+            let parsed = parse_ofd_package(&package)?;
+            if parsed.blocks.is_empty() {
+                return Err("OFD contains no extractable text".to_string());
+            }
+            let mut blocks = parsed.blocks;
             let truncated = blocks.len() > max_blocks;
             blocks.truncate(max_blocks);
             Ok(MixedDocument {
                 blocks,
                 tables: Vec::new(),
-                metadata: BTreeMap::new(),
+                metadata: parsed.metadata,
                 truncated,
             })
         }
@@ -2082,11 +2983,31 @@ pub fn compare_ofd_documents(
     left: &[u8],
     right: &[u8],
 ) -> std::result::Result<DocumentDiff, String> {
-    let left_pages = ofd_page_texts(left)?;
-    let right_pages = ofd_page_texts(right)?;
-    compare_page_documents("ofd", &left_pages, &right_pages)
+    let (left_result, right_result) =
+        rayon::join(|| parse_ofd_side(left), || parse_ofd_side(right));
+    let (left_doc, left_media, left_incomplete) = left_result?;
+    let (right_doc, right_media, right_incomplete) = right_result?;
+    let mut diff = compare_page_blocks(
+        "ofd",
+        &left_doc.pages,
+        &right_doc.pages,
+        left_doc.blocks,
+        right_doc.blocks,
+    )?;
+    diff.metadata = compare_metadata(&left_doc.metadata, &right_doc.metadata);
+    diff.media = compare_media_maps(&left_media, &right_media, "image");
+    diff.input_truncated = left_incomplete || right_incomplete;
+    Ok(diff)
 }
 
+fn parse_ofd_side(bytes: &[u8]) -> std::result::Result<(ParsedOfd, MediaHashes, bool), String> {
+    let package = Package::new(bytes)?;
+    let parsed = parse_ofd_package(&package)?;
+    let (media, incomplete) = ofd_media_hashes(&package)?;
+    Ok((parsed, media, incomplete))
+}
+
+#[allow(dead_code)]
 fn compare_page_documents(
     format: &str,
     left_pages: &[String],
@@ -2147,30 +3068,19 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
         .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
 }
 
+#[allow(dead_code)]
 fn ofd_page_texts(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
     let package = Package::new(bytes)?;
     ofd_page_texts_package(&package)
 }
 
+#[allow(dead_code)]
 fn ofd_page_texts_package(package: &Package<'_>) -> std::result::Result<Vec<String>, String> {
-    let mut pages: Vec<&String> = package
-        .names
-        .iter()
-        .filter(|name| name.contains("/Pages/") && name.ends_with(".xml"))
-        .collect();
-    pages.sort();
-    if pages.is_empty() {
-        return Err("no OFD page XML found".to_string());
-    }
-    let mut texts = Vec::with_capacity(pages.len());
-    for name in pages {
-        let xml = package.read_text(name)?;
-        texts.push(normalize_text(extract_ofd_xml(&xml)?));
-    }
-    if texts.iter().all(|text| text.is_empty()) {
+    let parsed = parse_ofd_package(package)?;
+    if parsed.pages.iter().all(|text| text.is_empty()) {
         return Err("OFD contains no extractable text".to_string());
     }
-    Ok(texts)
+    Ok(parsed.pages)
 }
 
 #[derive(Debug, Clone)]
