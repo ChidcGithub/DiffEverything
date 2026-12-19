@@ -43,6 +43,10 @@ Local release binary SHA-256 values (Windows x86_64, before the final tag rebuil
 | `standard` | 29,389,824 | `257CEA3FE39617D926126E92186B0DF92492E04CD45D4366A11B309363A6FF3C` |
 | `full` | 60,558,336 | `871FC45426A1A33DE06DB554961A71D2C64FAB8545149475259B2D916C6E9D8E` |
 
+Release: tag `v2.0.0-indev1219` points to commit `a94bbb49134e7b3772d6b691a7411cb490e8c3c8`. Workflow run `50431417299` succeeded (preflight, all 9 variant/platform builds and the release job) and published <https://github.com/ChidcGithub/DiffEverything/releases/tag/v2.0.0-indev1219>. It is marked Pre-release and is not Latest (`1.3.2` remains Latest); the release body matches `docs/releases/v2.0.0-indev1219.md`.
+
+The release has 13 assets: nine archives (`diff-everything-2.0.0-indev1219-<minimal|standard|full>-<target>.<zip|tar.gz>`), one CycloneDX 1.5 SBOM per variant, and `SHA256SUMS` (1,567 bytes, SHA-256 `fc320d9756a8a1ef0a99d9cb770453dc1e4170ce35f7f6525c8d3158aea9c675`). GitHub asset digests match the `SHA256SUMS` entries; archives include the binary, README, LICENSE and `THIRD_PARTY_LICENSES.md`. Windows ZIP sizes: minimal 11,096,717 bytes, standard 11,541,605 bytes, full 19,152,399 bytes.
+
 ## Release Verification (v2.0.0-indev - Cyprus)
 
 DiffEverything 2.0.0-indev is the first pre-release of the 2.0 line and is not marked Latest. It introduces the versioned report contract and tag-driven release automation:
