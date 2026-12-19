@@ -3,11 +3,53 @@ use crate::diff::mapping::ProguardMapping;
 use crate::diff::text;
 use crate::model::TextDiff;
 use droidsaw_dex::DexFile;
-use droidsaw_dex::classes::decompile_class;
+use droidsaw_dex::classes::{TypeToClassDefMap, decompile_class_ext_with_census};
+use droidsaw_dex::ids::ClassDefItem;
+use droidsaw_dex::r8_inversion::{TrampolineCensus, build_trampoline_census};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// Per-DEX decompiler state shared by parallel class decompilation.
+///
+/// `droidsaw_dex::classes::decompile_class` rebuilds its trampoline census and
+/// scans `class_defs` for each class. Building the census and type-to-class
+/// map once per DEX avoids that quadratic cost on large APKs while producing
+/// the same Java source.
+struct DecompileContext {
+    type_to_class_def: TypeToClassDefMap,
+    census: TrampolineCensus,
+}
+
+impl DecompileContext {
+    fn new(dex: &DexFile) -> Self {
+        Self {
+            type_to_class_def: TypeToClassDefMap::build(dex),
+            census: build_trampoline_census(dex),
+        }
+    }
+
+    fn decompile(
+        &self,
+        dex: &DexFile,
+        bytes: &[u8],
+        class_def: &ClassDefItem,
+        descriptor: &str,
+    ) -> String {
+        catch_unwind(AssertUnwindSafe(|| {
+            decompile_class_ext_with_census(
+                dex,
+                bytes,
+                class_def,
+                None,
+                Some(&self.type_to_class_def),
+                Some(&self.census),
+            )
+        }))
+        .unwrap_or_else(|_| format!("// decompilation panicked for {descriptor}\n"))
+    }
+}
 
 /// Decompile every class in a DEX file to Java source using droidsaw-dex.
 ///
@@ -16,16 +58,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// recorded as a comment.
 pub fn decompile_dex_classes(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let dex = DexFile::parse(bytes, None).map_err(|error| format!("DEX parse: {error:?}"))?;
+    let context = DecompileContext::new(&dex);
     let classes: Vec<(String, String)> = dex
         .class_defs
         .par_iter()
-        .map(|class_def| {
+        .enumerate()
+        .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
+        .map(|(_, class_def)| {
             let descriptor = dex
                 .get_type_descriptor(class_def.class_idx)
                 .unwrap_or("L?;")
                 .to_string();
-            let source = catch_unwind(AssertUnwindSafe(|| decompile_class(&dex, bytes, class_def)))
-                .unwrap_or_else(|_| format!("// decompilation panicked for {descriptor}\n"));
+            let source = context.decompile(&dex, bytes, class_def, &descriptor);
             (descriptor, source)
         })
         .collect();
@@ -171,9 +215,16 @@ pub fn compare_dex(
 
     let left_full_source = only_left.len() <= FULL_SOURCE_CLASS_LIMIT;
     let right_full_source = only_right.len() <= FULL_SOURCE_CLASS_LIMIT;
+    let rendered_changed = &changed[..changed.len().min(MAX_CHANGED_CLASSES)];
 
-    let mut left_jobs: Vec<usize> = changed.iter().map(|pair| pair.left_index).collect();
-    let mut right_jobs: Vec<usize> = changed.iter().map(|pair| pair.right_index).collect();
+    let mut left_jobs: Vec<usize> = rendered_changed
+        .iter()
+        .map(|pair| pair.left_index)
+        .collect();
+    let mut right_jobs: Vec<usize> = rendered_changed
+        .iter()
+        .map(|pair| pair.right_index)
+        .collect();
     if left_full_source {
         left_jobs.extend(
             only_left
@@ -283,7 +334,7 @@ pub fn compare_dex(
         let header = format!("// changed classes: {}\n", changed.len());
         left_view.push_str(&header);
         right_view.push_str(&header);
-        for pair in changed.iter().take(MAX_CHANGED_CLASSES) {
+        for pair in rendered_changed {
             if let Some(source) = left_sources.get(&pair.left_descriptor) {
                 push_class(
                     &mut left_view,
@@ -314,7 +365,7 @@ pub fn compare_dex(
         let semantic_header = "// --- method-level semantic comparison (normalized registers/branches/pool refs) ---\n";
         left_view.push_str(semantic_header);
         right_view.push_str(semantic_header);
-        for pair in changed.iter().take(MAX_CHANGED_CLASSES) {
+        for pair in rendered_changed {
             let (Some(left), Some(right)) = (
                 left_model.classes.get(&pair.left_key),
                 right_model.classes.get(&pair.right_key),
@@ -397,10 +448,14 @@ fn class_indices(
 ) -> BTreeMap<String, DexClassRef> {
     let mut classes = BTreeMap::new();
     for (index, class_def) in dex.class_defs.iter().enumerate() {
+        // Match AOSP first-wins resolution for duplicate class_idx rows.
+        if dex.class_def_is_shadowed(index) {
+            continue;
+        }
         let Ok(descriptor) = dex.get_type_descriptor(class_def.class_idx) else {
             continue;
         };
-        let mut key = model
+        let base_key = model
             .keys_by_descriptor
             .get(descriptor)
             .cloned()
@@ -409,9 +464,14 @@ fn class_indices(
                     .map(|mapping| mapping.class_name(descriptor).name)
                     .unwrap_or_else(|| descriptor.to_string())
             });
-        if let std::collections::btree_map::Entry::Occupied(entry) = classes.entry(key.clone()) {
-            let _ = entry;
-            key = format!("{key}#{descriptor}");
+        let mut key = base_key.clone();
+        if classes.contains_key(&key) {
+            key = format!("{base_key}#{descriptor}");
+            let mut suffix = 2usize;
+            while classes.contains_key(&key) {
+                key = format!("{base_key}#{descriptor}#{suffix}");
+                suffix = suffix.saturating_add(1);
+            }
         }
         classes.insert(
             key,
@@ -425,7 +485,11 @@ fn class_indices(
 }
 
 fn decompile_indices(dex: &DexFile, bytes: &[u8], indices: &[usize]) -> BTreeMap<String, String> {
-    indices
+    if indices.is_empty() {
+        return BTreeMap::new();
+    }
+    let context = DecompileContext::new(dex);
+    let classes: Vec<(String, String)> = indices
         .par_iter()
         .filter_map(|index| {
             let class_def = dex.class_defs.get(*index)?;
@@ -433,11 +497,18 @@ fn decompile_indices(dex: &DexFile, bytes: &[u8], indices: &[usize]) -> BTreeMap
                 .get_type_descriptor(class_def.class_idx)
                 .unwrap_or("L?;")
                 .to_string();
-            let source = catch_unwind(AssertUnwindSafe(|| decompile_class(dex, bytes, class_def)))
-                .unwrap_or_else(|_| format!("// decompilation panicked for {descriptor}\n"));
+            let source = context.decompile(dex, bytes, class_def, &descriptor);
             Some((descriptor, source))
         })
-        .collect()
+        .collect();
+    // Indexed parallel collection preserves input order, so duplicate
+    // descriptors resolve deterministically rather than by rayon's reduction
+    // order.
+    let mut sources = BTreeMap::new();
+    for (descriptor, source) in classes {
+        sources.insert(descriptor, source);
+    }
+    sources
 }
 
 fn push_class(output: &mut String, header: &str, source: &str) {

@@ -19,6 +19,58 @@ fn decompiles_dex_to_java() {
 }
 
 #[test]
+fn decompiled_classes_are_deterministic_and_sorted() {
+    let bytes = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let classes = decompile_dex_classes(&bytes).unwrap();
+    assert!(classes.len() > 1);
+    let keys: Vec<_> = classes.keys().cloned().collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted);
+
+    let source = decompile_dex(&bytes).unwrap();
+    let headers: Vec<&str> = source
+        .lines()
+        .filter(|line| line.starts_with("// class "))
+        .collect();
+    assert_eq!(headers.len(), classes.len());
+    assert!(
+        headers.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{headers:?}"
+    );
+    assert_eq!(source, decompile_dex(&bytes).unwrap());
+}
+
+#[test]
+fn subset_decompilation_matches_full_class_sources() {
+    let bytes = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let full = decompile_dex_classes(&bytes).unwrap();
+    let dex = DexFile::parse(&bytes, None).unwrap();
+    let indices: Vec<usize> = dex
+        .class_defs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
+        .map(|(index, _)| index)
+        .collect();
+    let subset = decompile_indices(&dex, &bytes, &indices);
+    assert_eq!(subset, full);
+    assert!(decompile_indices(&dex, &bytes, &[]).is_empty());
+}
+
+#[test]
+fn invalid_and_truncated_dex_report_errors() {
+    let invalid = b"not a dex file";
+    let error = decompile_dex_classes(invalid).unwrap_err();
+    assert!(error.contains("DEX parse"), "{error}");
+
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let error = compare_dex(&left, invalid, 3, 200, None).unwrap_err();
+    assert!(error.contains("DEX parse (right)"), "{error}");
+    assert!(decompile_dex(&left[..4]).is_err());
+}
+
+#[test]
 fn labels_unmapped_obfuscated_classes() {
     assert_eq!(class_label("Lc/k/a;", None), "Lc/k/a; [obfuscated]");
     assert_eq!(
