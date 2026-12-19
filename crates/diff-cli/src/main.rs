@@ -673,8 +673,19 @@ fn resolve_input(
         return Ok((repo, text));
     }
     if link::is_http_link(&text) {
-        let path = link::resolve_http_input(&text, temp_dir, download)?;
-        return Ok((path, text));
+        #[cfg(feature = "linked-input")]
+        {
+            let path = link::resolve_http_input(&text, temp_dir, download)?;
+            return Ok((path, text));
+        }
+        #[cfg(not(feature = "linked-input"))]
+        {
+            let _ = (temp_dir, download);
+            anyhow::bail!(
+                "HTTP(S) inputs require the `linked-input` feature (use the full build): {}",
+                redact_credentials(&text)
+            );
+        }
     }
     remote::resolve_input(spec, temp_dir, auth)
 }

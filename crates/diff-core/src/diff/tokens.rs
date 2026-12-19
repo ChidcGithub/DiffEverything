@@ -36,26 +36,41 @@ pub struct Token {
     pub kind: String,
 }
 
+#[allow(unreachable_code)]
 pub fn language_for_name(name: &str) -> Option<(&'static str, tree_sitter::Language)> {
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or(&lower);
     let language = match ext {
+        #[cfg(feature = "lang-rust")]
         "rs" => ("rust", tree_sitter_rust::LANGUAGE.into()),
+        #[cfg(feature = "lang-python")]
         "py" | "pyi" => ("python", tree_sitter_python::LANGUAGE.into()),
+        #[cfg(feature = "lang-javascript")]
         "js" | "jsx" | "mjs" | "cjs" => ("javascript", tree_sitter_javascript::LANGUAGE.into()),
+        #[cfg(feature = "lang-typescript")]
         "ts" => (
             "typescript",
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         ),
+        #[cfg(feature = "lang-typescript")]
         "tsx" => ("tsx", tree_sitter_typescript::LANGUAGE_TSX.into()),
+        #[cfg(feature = "lang-c")]
         "c" | "h" => ("c", tree_sitter_c::LANGUAGE.into()),
+        #[cfg(feature = "lang-cpp")]
         "cc" | "cpp" | "cxx" | "hpp" | "hh" => ("cpp", tree_sitter_cpp::LANGUAGE.into()),
+        #[cfg(feature = "lang-go")]
         "go" => ("go", tree_sitter_go::LANGUAGE.into()),
+        #[cfg(feature = "lang-java")]
         "java" => ("java", tree_sitter_java::LANGUAGE.into()),
+        #[cfg(feature = "lang-bash")]
         "sh" | "bash" | "zsh" | "fish" => ("bash", tree_sitter_bash::LANGUAGE.into()),
+        #[cfg(feature = "lang-ruby")]
         "rb" => ("ruby", tree_sitter_ruby::LANGUAGE.into()),
+        #[cfg(feature = "lang-c-sharp")]
         "cs" => ("csharp", tree_sitter_c_sharp::LANGUAGE.into()),
+        #[cfg(feature = "lang-swift")]
         "swift" => ("swift", tree_sitter_swift::LANGUAGE.into()),
+        #[cfg(feature = "lang-lua")]
         "lua" => ("lua", tree_sitter_lua::LANGUAGE.into()),
         _ => return None,
     };

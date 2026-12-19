@@ -6,6 +6,43 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Release Verification (v2.0.0-indev1219 - Cyprus)
+
+DiffEverything 2.0.0-indev1219 splits heavy optional dependencies behind Cargo features and publishes multiple feature combinations:
+
+- `diff-core` gates every Tree-sitter grammar behind `lang-*` features. `syntax-core` enables Rust, Python, JavaScript, C, Go, Java and Lua; `syntax-full` adds Bash, C++, C#, Ruby, Swift and TypeScript/TSX. `printpdf` is gated by `pdf-report`, `pdf-extract` by `pdf-fallback`; `full` enables all of them.
+- `diff-cli` forwards syntax/PDF features, gates `ureq` plus the embedded Windows aria2 binary behind `linked-input`, and gates `quick-xml`/`ssh2`/`smb2`/`tokio` behind `remote` (which implies `linked-input`). Default features are `syntax-core`; `--no-default-features` builds the local minimal variant, `--all-features` builds full.
+- Disabled syntax languages fall back to text diff with a warning. `minimal`/`standard` reject URL inputs with a message naming the missing feature. Without `pdf-report`, `--pdf-visual` still writes HTML/PNG/JSON and the `lopdf`-based `report-vector.pdf`, but skips `report.pdf`/`report-overlay.pdf`. Symphonia uses an explicit format/codec feature list instead of `all-formats`/`all-codecs`/`all-meta`.
+- `.github/workflows/release.yml` now uses a 3×3 matrix (`minimal`, `standard`, `full` × Windows x86_64, Linux x86_64, macOS arm64), runs Clippy/tests per combination, packages variant-tagged archives, generates one CycloneDX 1.5 SBOM per variant via `tools/generate-sbom.py --manifest-path crates/diff-cli/Cargo.toml` with matching feature flags, writes `SHA256SUMS`, and creates the GitHub pre-release with `docs/releases/v2.0.0-indev1219.md`.
+- CI checks formatting, Clippy across minimal/default/all-features, and tests for full, default and (on Linux) minimal configurations.
+
+Local feature-matrix verification (release profile, Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                         passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings    passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked --no-default-features              passed: 443 tests
+cargo test --workspace --locked                                    passed: 477 tests
+cargo test --workspace --locked --all-features                     passed: 497 tests
+cargo build --release --locked -p diff-cli --no-default-features   passed: 26,123,264 bytes (24.91 MiB)
+cargo build --release --locked -p diff-cli --no-default-features --features syntax-core passed: 29,389,824 bytes (28.03 MiB)
+cargo build --release --locked -p diff-cli --all-features          passed: 60,558,336 bytes (57.75 MiB)
+scripts/smoke-test.ps1 (full binary)                               passed: 189 passed, 0 failed
+python tools/bump-version.py --check                               passed: 2.0.0-indev1219 (Cyprus)
+python tools/generate-sbom.py --manifest-path crates/diff-cli/Cargo.toml --no-default-features --features syntax-core passed: 559 components
+python tools/generate-sbom.py --manifest-path crates/diff-cli/Cargo.toml --all-features passed: 625 components
+```
+
+Local release binary SHA-256 values (Windows x86_64, before the final tag rebuild):
+
+| Variant | Bytes | SHA-256 |
+|---|---:|---|
+| `minimal` | 26,123,264 | `7C1CF194B7DBD7AA7650E5E0923DBEB1B23197A317D70F84EE5A116E84A2719A` |
+| `standard` | 29,389,824 | `257CEA3FE39617D926126E92186B0DF92492E04CD45D4366A11B309363A6FF3C` |
+| `full` | 60,558,336 | `871FC45426A1A33DE06DB554961A71D2C64FAB8545149475259B2D916C6E9D8E` |
+
 ## Release Verification (v2.0.0-indev - Cyprus)
 
 DiffEverything 2.0.0-indev is the first pre-release of the 2.0 line and is not marked Latest. It introduces the versioned report contract and tag-driven release automation:

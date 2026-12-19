@@ -275,18 +275,26 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 - The catalog is display-only: it does not change format detection, dispatch or comparison behavior.
 - `--version` intentionally omits the feature list; use `--support` for capability discovery.
 
+## Cargo Features and Build Variants
+
+- `diff-core` keeps the Tree-sitter runtime always linked but gates every grammar crate behind a `lang-*` feature (`lang-rust`, `lang-python`, `lang-javascript`, `lang-c`, `lang-go`, `lang-java`, `lang-lua`, `lang-bash`, `lang-cpp`, `lang-c-sharp`, `lang-ruby`, `lang-swift`, `lang-typescript`). `syntax-core` selects Rust, Python, JavaScript, C, Go, Java and Lua; `syntax-full` adds Bash, C++, C#, Ruby, Swift and TypeScript/TSX.
+- `pdf-report` gates `printpdf` (`report.pdf` and `report-overlay.pdf`); without it `--pdf-visual` still writes HTML, PNG, JSON and the `lopdf`-based `report-vector.pdf`. `pdf-fallback` gates the optional `pdf-extract` pass used when the built-in `lopdf` page extractor finds no text.
+- `diff-cli` forwards the syntax/PDF features. `linked-input` gates `ureq`, the embedded Windows aria2 asset and HTTP(S) file downloads. `remote` implies `linked-input` and adds `quick-xml`, `ssh2`, `smb2` and `tokio` for WebDAV/SFTP/SMB. Local `--git-history` and `git` clone support need none of those network crates.
+- `diff-core` defaults to `syntax-core`; `diff-cli` defaults to `syntax-core` as well. `full` enables `syntax-full`, `pdf-report`, `pdf-fallback` and `remote`. `language_for_name` compiles only enabled match arms; disabled languages fall back to text diff with a warning. Disabled URL inputs fail with a message naming the required feature.
+- `minimal = --no-default-features`, `standard = --no-default-features --features syntax-core`, `full = --all-features`. The release workflow builds all three combinations for every platform.
+
 ## Version and Build Metadata
 
-- The package/display version is `2.0.0-indev`, codename `Cyprus`.
+- The package/display version is `2.0.0-indev1219`, codename `Cyprus`.
 - `tools/bump-version.py <version> <codename>` updates `Cargo.toml`, `Cargo.lock`, `TOOL_CODENAME`/`TOOL_VERSION`, the CLI version constants, the version CLI test, README and this document. `python tools/bump-version.py --check` verifies they agree and runs in CI and the release preflight job.
 - `diff-cli/build.rs` captures the git commit, Cargo target/profile and `rustc --version` at compile time. Missing git data falls back to `unknown`. `SOURCE_DATE_EPOCH` pins the embedded build timestamp for reproducible builds.
 - `-V` / `version` exposes the short semantic version; `--version` / `long_version` appends commit, build profile/target, rustc, license and repository metadata. Build metadata is display-only and does not affect diff behavior.
 
 ## Release Automation
 
-- `.github/workflows/release.yml` triggers on `v*` tags. A preflight job runs `tools/bump-version.py --check`, requires the tag to equal `v` + the Cargo package version, and classifies hyphenated versions (for example `2.0.0-indev`) as pre-releases.
-- Three native builders (Windows x86_64, Linux x86_64, macOS arm64) run formatting/Clippy/tests, build the release binary, package the binary with README/LICENSE/third-party notices, attest build provenance and upload artifacts.
-- A release job generates a CycloneDX 1.5 SBOM from `cargo metadata --locked` (`tools/generate-sbom.py`), writes `SHA256SUMS`, and creates the GitHub release with `docs/releases/v<TAG>.md` notes when present. Pre-releases pass `--prerelease --latest=false`; stable releases are marked Latest.
+- `.github/workflows/release.yml` triggers on `v*` tags. A preflight job runs `tools/bump-version.py --check`, requires the tag to equal `v` + the Cargo package version, and classifies hyphenated versions (for example `2.0.0-indev1219`) as pre-releases.
+- The build matrix crosses three native platforms (Windows x86_64, Linux x86_64, macOS arm64) with three feature combinations (`minimal`, `standard`, `full`), producing nine archives. Each job runs fmt (once), Clippy and the workspace tests for its feature combination, builds the release binary with those exact flags, packages the binary with README/LICENSE/third-party notices, attests build provenance and uploads artifacts.
+- A release job generates one CycloneDX 1.5 SBOM per feature combination (`tools/generate-sbom.py --manifest-path crates/diff-cli/Cargo.toml` plus the matching feature flags), writes `SHA256SUMS`, and creates the GitHub release with `docs/releases/v<TAG>.md` notes when present. Pre-releases pass `--prerelease --latest=false`; stable releases are marked Latest.
 - `docs/RELEASING.md` records the complete manual and automated checklist.
 
 ## Performance and Safety Boundaries

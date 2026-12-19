@@ -1,12 +1,12 @@
 # DiffEverything
 
-**Current release: 2.0.0-indev (Cyprus)**
+**Current release: 2.0.0-indev1219 (Cyprus)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
 The design draws on diffoscope, Graphtage, difftastic, Open Diff, uni-diff, diff-pdf, nbdime, HDiffPatch and others. See [docs/REFERENCES.md](docs/REFERENCES.md).
 
-**2.0 pre-release:** `2.0.0-indev (Cyprus)` introduces the versioned report envelope (`schema_version: "2.0"`), `#[non_exhaustive]` public model types, version-bump tooling and a tag-driven multi-platform release workflow. See [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md) and [docs/RELEASING.md](docs/RELEASING.md). This pre-release is not marked Latest.
+**2.0 pre-release:** `2.0.0-indev1219 (Cyprus)` introduces the versioned report envelope (`schema_version: "2.0"`), `#[non_exhaustive]` public model types, feature-split builds (`minimal` / `standard` / `full`), version-bump tooling and a tag-driven multi-platform release workflow. See [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md). This pre-release is not marked Latest.
 
 ## Features
 
@@ -37,6 +37,33 @@ The design draws on diffoscope, Graphtage, difftastic, Open Diff, uni-diff, diff
 | Workflow | — | Exit codes, `--name-only`, `--quiet`, `--summary-only`, format/capability discovery with `--support`, streaming fallback for large files, directory sync, session save/load, external comparator delegation, parallel directory/archive comparison (`--jobs`), terminal progress, packed-application legal prompt, completely-different (>99%) verdict, optional Kaspersky security scan |
 | Linked input | HTTP(S) files, Git repository URLs | Download with embedded aria2 (100 MiB confirmation guard, `-y`), compare locally; `--git-history` compares refs, HEAD and commit metadata (up to 2,000 commits); Kaspersky scan runs by default for linked inputs |
 | Remote input | WebDAV / HTTP(S) / SFTP / SMB | Download files or recursive directories, then compare locally; URL credentials or `--remote-user` / `--remote-password` |
+
+## Build Variants
+
+The 2.0 tree splits heavy optional subsystems behind Cargo features. GitHub releases publish three feature combinations for each platform:
+
+| Variant | Cargo features | Included | Local Windows x86_64 binary |
+|---|---|---|---:|
+| `minimal` | `--no-default-features` | Local comparisons and all non-optional formats; no Tree-sitter grammars, no HTTP(S)/remote inputs, no PDF fallback or PDF report export | 24.9 MiB |
+| `standard` (default) | `syntax-core` | `minimal` plus Tree-sitter token/tree/graph modes for Rust, Python, JavaScript, C, Go, Java and Lua | 28.0 MiB |
+| `full` | `--all-features` (`full`) | `standard` plus Tree-sitter for Bash, C++, C#, Ruby, Swift, TypeScript/TSX; HTTP(S) linked inputs with embedded Windows aria2; WebDAV/SFTP/SMB remote inputs; `pdf-extract` fallback; `report.pdf`/`report-overlay.pdf` export | 57.8 MiB |
+
+Feature names:
+
+```text
+default = ["syntax-core"]
+syntax-core = ["lang-rust", "lang-python", "lang-javascript", "lang-c",
+               "lang-go", "lang-java", "lang-lua"]
+syntax-full = ["syntax-core", "lang-bash", "lang-cpp", "lang-c-sharp",
+               "lang-ruby", "lang-swift", "lang-typescript"]
+pdf-report   = printpdf PDF report/overlay export
+pdf-fallback = pdf-extract text fallback
+linked-input = HTTP(S) file links and embedded aria2
+remote       = linked-input + WebDAV/SFTP/SMB support
+full         = ["syntax-full", "pdf-report", "pdf-fallback", "remote"]
+```
+
+Build locally with `cargo build --release -p diff-cli` (standard), add `--no-default-features` for `minimal`, or `--all-features` / `--features full` for `full`. Disabled syntax languages fall back to text diff with a warning. `minimal`/`standard` reject HTTP(S) and remote URL inputs with a message pointing to the full build; they still produce HTML, JSON, PNG and `report-vector.pdf` from `--pdf-visual`, but skip `report.pdf`/`report-overlay.pdf` without `pdf-report`. Single languages can be enabled explicitly with `--no-default-features --features lang-<name>`.
 
 ## Quick Start
 
@@ -204,7 +231,7 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 2.0.0-indev (Cyprus) built 2026-12-18 09:23:48 UTC
+diff-everything 2.0.0-indev1219 (Cyprus) built 2026-12-19 02:16:09 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Built:      <build-time>
@@ -364,7 +391,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 2.0.0-indev (Cyprus)
+DiffEverything 2.0.0-indev1219 (Cyprus)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
@@ -432,7 +459,9 @@ elapsed  7 ms
 ## Limitations
 
 - PDF uses the text layer by default; `--pdf-visual` requires poppler `pdftoppm`, and `--ocr` requires Tesseract. Portable builds can be installed separately.
-- PDF visual output includes `report.pdf` (side-by-side + heatmap), `report-overlay.pdf` (raster red overlay), `report-vector.pdf` (vector rectangles appended to page content), `report.json` (machine-readable page summary), plus HTML/PNG; `report.html` embeds base64 PNGs and is self-contained.
+- PDF visual output includes `report.pdf` (side-by-side + heatmap) and `report-overlay.pdf` (raster red overlay) when built with `pdf-report` (the `full` variant), `report-vector.pdf` (vector rectangles appended to page content), `report.json` (machine-readable page summary), plus HTML/PNG; `report.html` embeds base64 PNGs and is self-contained. `minimal`/`standard` still write `report-vector.pdf`, `report.html`, `report.json` and the page images, but skip `report.pdf`/`report-overlay.pdf`.
+- HTTP(S) file links, embedded Windows aria2 and WebDAV/SFTP/SMB remote inputs require the `linked-input`/`remote` features and are included in the `full` variant. `minimal`/`standard` are local-only and report a clear error for URL inputs. Local Git history via `--git-history` and `git` still works in every variant.
+- Tree-sitter token/tree/graph modes only cover grammars compiled into the binary: `standard` includes Rust, Python, JavaScript, C, Go, Java and Lua; `full` includes all 13 languages. Other languages fall back to text diff with a warning. `pdf-fallback` (the extra `pdf-extract` pass after the built-in `lopdf` page extractor) is included only in `full`.
 - WebDAV / HTTP(S) / SFTP / SMB support file input; WebDAV / SFTP / SMB support recursive directories.
 - aria2 is embedded only in Windows builds. The executable is stored zstd-compressed in the binary and extracted to the temporary directory on first use; Linux and macOS use `aria2c` from PATH when present and otherwise fall back to the built-in HTTP downloader.
 - Git history requires `git` on PATH. Remote histories are capped at 2,000 commits per side, and refs/commit metadata are compared rather than every commit patch.

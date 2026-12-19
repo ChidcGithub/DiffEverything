@@ -1,7 +1,11 @@
 use serde_json::Value;
+#[cfg(feature = "remote")]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(feature = "remote")]
+use std::process::Stdio;
+use std::process::{Command, Output};
+#[cfg(feature = "remote")]
 use std::time::Duration;
 
 fn fixture(relative: &str) -> PathBuf {
@@ -820,7 +824,7 @@ fn json_output_is_machine_readable() {
     assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], "2.0");
-    assert_eq!(value["version"], "2.0.0-indev (Cyprus)");
+    assert_eq!(value["version"], "2.0.0-indev1219 (Cyprus)");
     assert_eq!(value["status"], "different");
     assert_eq!(value["root"]["body"]["type"], "structured");
     assert_eq!(value["summary"]["structured_changes"], 5);
@@ -859,6 +863,7 @@ fn aligns_inserted_json_array_items() {
     assert_eq!(changes[0]["right"]["id"], 0);
 }
 
+#[cfg(feature = "lang-rust")]
 #[test]
 fn graph_mode_reports_precise_changes() {
     let output = run(&[
@@ -885,6 +890,7 @@ fn graph_mode_reports_precise_changes() {
     );
 }
 
+#[cfg(feature = "lang-rust")]
 #[test]
 fn graph_mode_reports_moved_nodes() {
     let dir = tempfile::tempdir().unwrap();
@@ -935,6 +941,7 @@ fn name_only_and_quiet() {
     assert!(quiet.stdout.is_empty());
 }
 
+#[cfg(feature = "lang-rust")]
 #[test]
 fn token_mode_ignores_comments_and_formatting() {
     let output = run_str(&[
@@ -2420,7 +2427,7 @@ fn version_reports_codename_and_build_info() {
     assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
     let text = stdout(&long);
     for field in [
-        "2.0.0-indev (Cyprus)",
+        "2.0.0-indev1219 (Cyprus)",
         "Commit:",
         "Build:",
         "Built:",
@@ -2438,7 +2445,7 @@ fn version_reports_codename_and_build_info() {
     let text = stdout(&short);
     assert!(
         text.trim()
-            .starts_with("diff-everything 2.0.0-indev (Cyprus) built "),
+            .starts_with("diff-everything 2.0.0-indev1219 (Cyprus) built "),
         "{text}"
     );
     assert!(text.trim().ends_with(" UTC"), "{text}");
@@ -2945,6 +2952,7 @@ fn security_scan_blocks_detected_files_with_mock_kaspersky() {
     );
 }
 
+#[cfg(feature = "linked-input")]
 #[test]
 fn linked_download_over_100_mib_requires_yes() {
     use tiny_http::{Method, Response, Server, StatusCode};
@@ -2985,6 +2993,7 @@ fn linked_download_over_100_mib_requires_yes() {
     assert!(error.contains("rerun with -y"), "{error}");
 }
 
+#[cfg(feature = "linked-input")]
 #[test]
 fn linked_inputs_scan_with_kaspersky_by_default() {
     use tiny_http::{Response, Server};
@@ -3173,6 +3182,7 @@ fn git_history_pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (root, left, right)
 }
 
+#[cfg(feature = "linked-input")]
 fn mock_kaspersky(dir: &Path, report: &str) -> PathBuf {
     #[cfg(windows)]
     {
@@ -3236,6 +3246,7 @@ fn local_tool(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "lang-rust")]
 #[test]
 fn tree_mode_finds_modified_node() {
     let output = run_str(&[
@@ -3543,11 +3554,19 @@ fn pdf_visual_diff_when_pdftoppm_is_available() {
         !html.contains("src=\"heatmaps/"),
         "report.html should embed images"
     );
-    let pdf = std::fs::read(output_dir.join("report.pdf")).unwrap();
-    assert!(pdf.starts_with(b"%PDF"));
-    assert!(pdf.len() > 1000);
-    let overlay = std::fs::read(output_dir.join("report-overlay.pdf")).unwrap();
-    assert!(overlay.starts_with(b"%PDF"));
+    #[cfg(feature = "pdf-report")]
+    {
+        let pdf = std::fs::read(output_dir.join("report.pdf")).unwrap();
+        assert!(pdf.starts_with(b"%PDF"));
+        assert!(pdf.len() > 1000);
+        let overlay = std::fs::read(output_dir.join("report-overlay.pdf")).unwrap();
+        assert!(overlay.starts_with(b"%PDF"));
+    }
+    #[cfg(not(feature = "pdf-report"))]
+    {
+        assert!(!output_dir.join("report.pdf").exists());
+        assert!(!output_dir.join("report-overlay.pdf").exists());
+    }
     assert!(output_dir.join("overlays/page-1.png").exists());
 
     let vector_path = output_dir.join("report-vector.pdf");
@@ -3599,6 +3618,7 @@ fn tui_format_falls_back_when_piped() {
     assert!(!text.contains('\x1b'), "TUI fallback leaked ANSI escapes");
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn sftp_known_hosts_verification() {
     let port = {
@@ -3701,6 +3721,7 @@ fn sftp_known_hosts_verification() {
     assert!(stderr(&output).contains("mismatch"), "{}", stderr(&output));
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn webdav_remote_inputs_with_local_server() {
     use tiny_http::{Response, Server};
@@ -3732,6 +3753,7 @@ fn webdav_remote_inputs_with_local_server() {
     assert!(text.contains("@@ "), "{text}");
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn webdav_uses_basic_auth() {
     use tiny_http::{Response, Server};
@@ -3775,6 +3797,7 @@ fn webdav_uses_basic_auth() {
     assert!(stdout(&output).contains("@@ "), "{}", stdout(&output));
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn remote_inputs_with_same_file_name_do_not_collide() {
     use tiny_http::{Response, Server};
@@ -3804,6 +3827,7 @@ fn remote_inputs_with_same_file_name_do_not_collide() {
     assert!(text.contains("added in the right side"), "{text}");
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn webdav_directory_recursion_with_local_server() {
     use tiny_http::{Response, Server};
@@ -3870,6 +3894,7 @@ fn webdav_directory_recursion_with_local_server() {
     assert!(text.contains("new-only.txt"), "{text}");
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn sftp_remote_inputs_with_local_server() {
     let port = {
@@ -3930,6 +3955,7 @@ fn sftp_remote_inputs_with_local_server() {
     assert!(text.contains("@@ "), "{text}");
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn smb_remote_inputs_with_local_server() {
     let port = {
@@ -4005,6 +4031,7 @@ fn smb_remote_inputs_with_local_server() {
     assert!(text.contains("new-only.txt"), "{text}");
 }
 
+#[cfg(feature = "remote")]
 #[test]
 fn sftp_remote_directories_with_local_server() {
     let port = {

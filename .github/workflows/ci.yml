@@ -20,7 +20,14 @@ jobs:
         run: python3 tools/bump-version.py --check
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
-        run: cargo test --workspace
+      - name: Clippy (all features)
+        run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
+      - name: Tests (all features)
+        run: cargo test --workspace --locked --all-features
+      - name: Clippy (minimal)
+        run: cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
+      - name: Tests (standard default)
+        run: cargo test --workspace --locked
+      - name: Tests (minimal)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --locked --no-default-features

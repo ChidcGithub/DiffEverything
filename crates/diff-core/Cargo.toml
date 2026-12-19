@@ -6,6 +6,43 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["syntax-core"]
+syntax-core = [
+    "lang-rust",
+    "lang-python",
+    "lang-javascript",
+    "lang-c",
+    "lang-go",
+    "lang-java",
+    "lang-lua",
+]
+syntax-full = [
+    "syntax-core",
+    "lang-bash",
+    "lang-cpp",
+    "lang-c-sharp",
+    "lang-ruby",
+    "lang-swift",
+    "lang-typescript",
+]
+lang-bash = ["dep:tree-sitter-bash"]
+lang-c = ["dep:tree-sitter-c"]
+lang-c-sharp = ["dep:tree-sitter-c-sharp"]
+lang-cpp = ["dep:tree-sitter-cpp"]
+lang-go = ["dep:tree-sitter-go"]
+lang-java = ["dep:tree-sitter-java"]
+lang-javascript = ["dep:tree-sitter-javascript"]
+lang-lua = ["dep:tree-sitter-lua"]
+lang-python = ["dep:tree-sitter-python"]
+lang-ruby = ["dep:tree-sitter-ruby"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-swift = ["dep:tree-sitter-swift"]
+lang-typescript = ["dep:tree-sitter-typescript"]
+pdf-report = ["dep:printpdf"]
+pdf-fallback = ["dep:pdf-extract"]
+full = ["syntax-full", "pdf-report", "pdf-fallback"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
@@ -27,9 +64,9 @@ lofty = "0.24.0"
 lz4_flex.workspace = true
 lzma-rs.workspace = true
 lopdf = "0.47.0"
-pdf-extract = "0.12.1"
+pdf-extract = { version = "0.12.1", optional = true }
 plist.workspace = true
-printpdf = { version = "0.13.0", default-features = false, features = ["images", "png"] }
+printpdf = { version = "0.13.0", default-features = false, features = ["images", "png"], optional = true }
 quick-xml = "0.42.0"
 rayon.workspace = true
 rpm.workspace = true
@@ -41,26 +78,40 @@ serde_yaml = "0.9.34"
 sha2.workspace = true
 snap.workspace = true
 sevenz-rust = "0.6.1"
-symphonia = { version = "0.6.1", default-features = false, features = ["all-formats", "all-codecs", "all-meta"] }
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "aac",
+    "adpcm",
+    "alac",
+    "flac",
+    "id3v1",
+    "id3v2",
+    "isomp4",
+    "mkv",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 similar.workspace = true
 tar = "0.4.46"
 thiserror.workspace = true
 tempfile.workspace = true
 toml = "1.2.3"
 tree-sitter = "0.26.13"
-tree-sitter-bash = "0.25.1"
-tree-sitter-c = "0.24.2"
-tree-sitter-c-sharp = "0.24.0"
-tree-sitter-cpp = "0.23.4"
-tree-sitter-go = "0.25.0"
-tree-sitter-java = "0.23.5"
-tree-sitter-javascript = "0.25.0"
-tree-sitter-lua = "0.5.0"
-tree-sitter-python = "0.25.0"
-tree-sitter-ruby = "0.23.1"
-tree-sitter-rust = "0.24.2"
-tree-sitter-swift = "0.7.4"
-tree-sitter-typescript = "0.23.2"
+tree-sitter-bash = { version = "0.25.1", optional = true }
+tree-sitter-c = { version = "0.24.2", optional = true }
+tree-sitter-c-sharp = { version = "0.24.0", optional = true }
+tree-sitter-cpp = { version = "0.23.4", optional = true }
+tree-sitter-go = { version = "0.25.0", optional = true }
+tree-sitter-java = { version = "0.23.5", optional = true }
+tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-lua = { version = "0.5.0", optional = true }
+tree-sitter-python = { version = "0.25.0", optional = true }
+tree-sitter-ruby = { version = "0.23.1", optional = true }
+tree-sitter-rust = { version = "0.24.2", optional = true }
+tree-sitter-swift = { version = "0.7.4", optional = true }
+tree-sitter-typescript = { version = "0.23.2", optional = true }
 walkdir.workspace = true
 zip.workspace = true
 zstd.workspace = true

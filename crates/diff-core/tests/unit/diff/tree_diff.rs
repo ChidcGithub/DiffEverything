@@ -1,4 +1,5 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
+#![cfg(feature = "lang-rust")]
 use super::*;
 
 fn rust(source: &str) -> SyntaxNode {

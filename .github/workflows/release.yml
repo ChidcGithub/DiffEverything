@@ -58,13 +58,49 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - variant: minimal
+            features: "--no-default-features"
+            os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-          - os: ubuntu-22.04
+          - variant: minimal
+            features: "--no-default-features"
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-15
+          - variant: minimal
+            features: "--no-default-features"
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - variant: standard
+            features: "--no-default-features --features syntax-core"
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - variant: standard
+            features: "--no-default-features --features syntax-core"
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - variant: standard
+            features: "--no-default-features --features syntax-core"
+            os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - variant: full
+            features: "--all-features"
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - variant: full
+            features: "--all-features"
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - variant: full
+            features: "--all-features"
+            os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
     runs-on: ${{ matrix.os }}
@@ -83,19 +119,19 @@ jobs:
       - name: Check version metadata
         run: python tools/bump-version.py --check
       - name: Format
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.variant == 'standard'
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Tests
-        run: cargo test --workspace --locked
-      - name: Build release binary
-        run: cargo build --release --locked -p diff-cli
+      - name: Clippy (${{ matrix.variant }})
+        run: cargo clippy --workspace --all-targets --locked ${{ matrix.features }} -- -D warnings
+      - name: Tests (${{ matrix.variant }})
+        run: cargo test --workspace --locked ${{ matrix.features }}
+      - name: Build release binary (${{ matrix.variant }})
+        run: cargo build --release --locked -p diff-cli ${{ matrix.features }}
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "diff-everything-$env:VERSION-${{ matrix.target }}"
+          $name = "diff-everything-$env:VERSION-${{ matrix.variant }}-${{ matrix.target }}"
           New-Item -ItemType Directory -Force dist\pkg | Out-Null
           Copy-Item target\release\diff-everything.exe dist\pkg\diff-everything.exe
           Copy-Item README.md, LICENSE, THIRD_PARTY_LICENSES.md dist\pkg\
@@ -104,7 +140,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name="diff-everything-${VERSION}-${{ matrix.target }}"
+          name="diff-everything-${VERSION}-${{ matrix.variant }}-${{ matrix.target }}"
           mkdir -p dist/pkg
           cp target/release/diff-everything dist/pkg/diff-everything
           cp README.md LICENSE THIRD_PARTY_LICENSES.md dist/pkg/
@@ -117,7 +153,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-${{ matrix.variant }}-${{ matrix.target }}
           path: dist/diff-everything-*
           if-no-files-found: error
 
@@ -135,10 +171,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - name: Generate SBOM
+      - name: Generate SBOMs
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
-        run: python3 tools/generate-sbom.py --output "artifacts/diff-everything-${VERSION}-sbom.cdx.json"
+        run: |
+          python3 tools/generate-sbom.py \
+            --output "artifacts/diff-everything-${VERSION}-minimal-sbom.cdx.json" \
+            --manifest-path crates/diff-cli/Cargo.toml \
+            --no-default-features
+          python3 tools/generate-sbom.py \
+            --output "artifacts/diff-everything-${VERSION}-standard-sbom.cdx.json" \
+            --manifest-path crates/diff-cli/Cargo.toml \
+            --no-default-features --features syntax-core
+          python3 tools/generate-sbom.py \
+            --output "artifacts/diff-everything-${VERSION}-full-sbom.cdx.json" \
+            --manifest-path crates/diff-cli/Cargo.toml \
+            --all-features
       - name: Generate checksums
         run: |
           cd artifacts

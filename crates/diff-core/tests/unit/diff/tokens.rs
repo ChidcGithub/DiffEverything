@@ -1,4 +1,5 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
+#![cfg(feature = "lang-rust")]
 use super::*;
 
 #[test]
@@ -30,15 +31,32 @@ fn detects_syntax_change() {
 
 #[test]
 fn maps_additional_languages() {
-    for (name, expected) in [
-        ("script.sh", "bash"),
-        ("app.rb", "ruby"),
-        ("Program.cs", "csharp"),
-        ("main.swift", "swift"),
-        ("init.lua", "lua"),
-    ] {
+    let mut expected = vec![("init.lua", "lua")];
+    #[cfg(feature = "lang-bash")]
+    expected.push(("script.sh", "bash"));
+    #[cfg(feature = "lang-ruby")]
+    expected.push(("app.rb", "ruby"));
+    #[cfg(feature = "lang-c-sharp")]
+    expected.push(("Program.cs", "csharp"));
+    #[cfg(feature = "lang-swift")]
+    expected.push(("main.swift", "swift"));
+    #[cfg(feature = "lang-c")]
+    expected.push(("main.c", "c"));
+    #[cfg(feature = "lang-cpp")]
+    expected.push(("main.cpp", "cpp"));
+    #[cfg(feature = "lang-go")]
+    expected.push(("main.go", "go"));
+    #[cfg(feature = "lang-java")]
+    expected.push(("Main.java", "java"));
+    #[cfg(feature = "lang-javascript")]
+    expected.push(("app.js", "javascript"));
+    #[cfg(feature = "lang-typescript")]
+    expected.extend([("app.ts", "typescript"), ("app.tsx", "tsx")]);
+    #[cfg(feature = "lang-python")]
+    expected.push(("app.py", "python"));
+    for (name, language_name) in expected {
         let (language, _) = language_for_name(name).unwrap();
-        assert_eq!(language, expected);
+        assert_eq!(language, language_name);
     }
 }
 

@@ -17,10 +17,21 @@ use std::sync::Arc;
 type MediaHashes = BTreeMap<String, (String, u64)>;
 
 pub fn extract_pdf_text(bytes: &[u8]) -> std::result::Result<String, String> {
-    if let Ok(Some(text)) = page_aware_pdf_text(bytes) {
-        return Ok(text);
+    let page_aware = page_aware_pdf_text(bytes);
+    if let Ok(Some(text)) = &page_aware {
+        return Ok(text.clone());
     }
-    pdf_extract::extract_text_from_mem(bytes).map_err(|error| error.to_string())
+    #[cfg(feature = "pdf-fallback")]
+    {
+        pdf_extract::extract_text_from_mem(bytes).map_err(|error| error.to_string())
+    }
+    #[cfg(not(feature = "pdf-fallback"))]
+    {
+        match page_aware {
+            Ok(_) => Err("PDF contains no extractable page text".to_string()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn page_aware_pdf_text(bytes: &[u8]) -> std::result::Result<Option<String>, String> {

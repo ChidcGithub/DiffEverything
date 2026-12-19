@@ -22,9 +22,23 @@ import sys
 from pathlib import Path
 
 
-def cargo_metadata() -> dict:
+def cargo_metadata(
+    manifest_path: str | None,
+    no_default_features: bool,
+    all_features: bool,
+    features: str | None,
+) -> dict:
+    command = ["cargo", "metadata", "--locked", "--format-version", "1"]
+    if manifest_path:
+        command += ["--manifest-path", manifest_path]
+    if no_default_features:
+        command.append("--no-default-features")
+    if all_features:
+        command.append("--all-features")
+    if features:
+        command += ["--features", features]
     output = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        command,
         check=True,
         capture_output=True,
         encoding="utf-8",
@@ -132,9 +146,33 @@ def main() -> int:
         default=default_timestamp(),
         help="RFC 3339 UTC timestamp (defaults to SOURCE_DATE_EPOCH or now)",
     )
+    parser.add_argument(
+        "--manifest-path",
+        help="Cargo manifest selecting the feature combination (for example crates/diff-cli/Cargo.toml)",
+    )
+    parser.add_argument(
+        "--no-default-features",
+        action="store_true",
+        help="Pass --no-default-features to cargo metadata",
+    )
+    parser.add_argument(
+        "--all-features",
+        action="store_true",
+        help="Pass --all-features to cargo metadata",
+    )
+    parser.add_argument(
+        "--features",
+        help="Comma/space separated features passed to cargo metadata",
+    )
     args = parser.parse_args()
 
-    sbom = build_sbom(cargo_metadata(), args.timestamp)
+    metadata = cargo_metadata(
+        args.manifest_path,
+        args.no_default_features,
+        args.all_features,
+        args.features,
+    )
+    sbom = build_sbom(metadata, args.timestamp)
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")

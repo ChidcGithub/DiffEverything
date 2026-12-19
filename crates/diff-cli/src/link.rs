@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+#[cfg(feature = "linked-input")]
 use base64::Engine as _;
 use diff_core::model::{
     ArtifactInfo, DiffBody, DiffNode, DiffReport, DiffStatus, FileKind, Summary,
@@ -6,21 +7,24 @@ use diff_core::model::{
 use diff_core::progress::ProgressHandle;
 use serde_json::{Map, Value, json};
 use std::fs;
+#[cfg(feature = "linked-input")]
 use std::io::{IsTerminal, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use url::Url;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "linked-input"))]
 const ARIA2_ZST: &[u8] = include_bytes!("../assets/aria2c.exe.zst");
-#[cfg(windows)]
+#[cfg(all(windows, feature = "linked-input"))]
 const ARIA2_SIZE: u64 = 5_649_408;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "linked-input"))]
 const ARIA2_VERSION: &str = "1.37.0";
+#[cfg(feature = "linked-input")]
 const LARGE_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const HISTORY_LIMIT: usize = 2000;
 
+#[cfg_attr(not(feature = "linked-input"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct DownloadConfig<'a> {
     pub yes: bool,
@@ -55,6 +59,7 @@ pub fn is_git_url(spec: &str) -> bool {
     false
 }
 
+#[cfg(feature = "linked-input")]
 pub fn file_name(spec: &str) -> String {
     let raw = Url::parse(spec)
         .ok()
@@ -67,6 +72,7 @@ pub fn file_name(spec: &str) -> String {
     sanitize_file_name(&raw)
 }
 
+#[cfg(feature = "linked-input")]
 fn sanitize_file_name(raw: &str) -> String {
     let name: String = raw
         .chars()
@@ -106,6 +112,7 @@ fn sanitize_file_name(raw: &str) -> String {
     format!("{stem}{extension}")
 }
 
+#[cfg(feature = "linked-input")]
 pub fn resolve_http_input(
     spec: &str,
     temp_dir: &Path,
@@ -140,6 +147,7 @@ fn unique_suffix(spec: &str) -> u64 {
     hasher.finish()
 }
 
+#[cfg(feature = "linked-input")]
 pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>) -> Result<()> {
     let url = Url::parse(spec).with_context(|| format!("invalid URL {spec}"))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -244,6 +252,7 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
     Ok(())
 }
 
+#[cfg(feature = "linked-input")]
 fn warn_if_actual_large(destination: &Path, url: &Url, expected: Option<u64>) {
     if expected.is_some_and(|total| total > LARGE_FILE_BYTES) {
         return;
@@ -263,6 +272,7 @@ fn display_size(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / 1024.0 / 1024.0)
 }
 
+#[cfg(feature = "linked-input")]
 fn check_size_limit(total: Option<u64>, yes: bool) -> Result<()> {
     let Some(total) = total else {
         return Ok(());
@@ -284,6 +294,7 @@ fn check_size_limit(total: Option<u64>, yes: bool) -> Result<()> {
     }
 }
 
+#[cfg(feature = "linked-input")]
 fn probe_content_length(url: &Url, authorization: Option<&str>) -> Option<u64> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
@@ -320,10 +331,12 @@ fn probe_content_length(url: &Url, authorization: Option<&str>) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
+#[cfg(feature = "linked-input")]
 fn parse_content_range(value: &str) -> Option<u64> {
     value.rsplit('/').next()?.trim().parse().ok()
 }
 
+#[cfg(feature = "linked-input")]
 fn download_builtin(
     url: &Url,
     destination: &Path,
@@ -372,6 +385,7 @@ fn download_builtin(
     Ok(())
 }
 
+#[cfg(feature = "linked-input")]
 fn split_credentials(
     url: &Url,
     fallback_user: Option<&str>,
@@ -393,6 +407,7 @@ fn split_credentials(
     (clean, authorization)
 }
 
+#[cfg(feature = "linked-input")]
 fn credentials(
     url: &Url,
     fallback_user: Option<&str>,
@@ -411,6 +426,7 @@ fn credentials(
     ))
 }
 
+#[cfg(feature = "linked-input")]
 fn aria2_executable(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(path) = explicit {
         if !path.is_file() {
@@ -449,7 +465,7 @@ fn aria2_executable(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "linked-input"))]
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {
@@ -725,6 +741,6 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "linked-input"))]
 #[path = "../tests/unit/link.rs"]
 mod tests;

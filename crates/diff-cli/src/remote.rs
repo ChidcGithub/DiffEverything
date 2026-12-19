@@ -1,11 +1,18 @@
-use anyhow::{Context, Result};
+#[cfg(feature = "remote")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(feature = "remote")]
 use base64::Engine;
+#[cfg(feature = "remote")]
 use std::fs;
+#[cfg(feature = "remote")]
 use std::io::{Read, Write};
+#[cfg(feature = "remote")]
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use url::Url;
 
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub struct RemoteAuth {
     pub user: Option<String>,
@@ -13,6 +20,7 @@ pub struct RemoteAuth {
     pub sftp_known_hosts: Option<PathBuf>,
 }
 
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct RemoteSpec {
     url: Url,
@@ -37,6 +45,7 @@ impl RemoteSpec {
         Some(Self { url, webdav })
     }
 
+    #[cfg(feature = "remote")]
     fn file_name(&self) -> String {
         self.url
             .path_segments()
@@ -46,6 +55,7 @@ impl RemoteSpec {
             .unwrap_or_else(|| "remote.bin".to_string())
     }
 
+    #[cfg(feature = "remote")]
     fn credentials(&self, auth: &RemoteAuth) -> (Option<String>, Option<String>) {
         let user = auth
             .user
@@ -58,6 +68,7 @@ impl RemoteSpec {
         (user, password)
     }
 
+    #[cfg(feature = "remote")]
     fn fetch(&self, destination: &Path, auth: &RemoteAuth) -> Result<()> {
         match self.url.scheme() {
             "http" | "https" => self.fetch_http(destination, auth),
@@ -67,6 +78,7 @@ impl RemoteSpec {
         }
     }
 
+    #[cfg(feature = "remote")]
     fn fetch_http(&self, destination: &Path, auth: &RemoteAuth) -> Result<()> {
         if self.webdav {
             return download_webdav(&self.url, destination, auth, 0);
@@ -93,6 +105,7 @@ impl RemoteSpec {
         Ok(())
     }
 
+    #[cfg(feature = "remote")]
     fn fetch_smb(&self, destination: &Path, auth: &RemoteAuth) -> Result<()> {
         let host = self
             .url
@@ -165,6 +178,7 @@ impl RemoteSpec {
         Ok(())
     }
 
+    #[cfg(feature = "remote")]
     fn fetch_sftp(&self, destination: &Path, auth: &RemoteAuth) -> Result<()> {
         let host = self
             .url
@@ -232,6 +246,7 @@ impl RemoteSpec {
     }
 }
 
+#[cfg(feature = "remote")]
 async fn download_smb_dir(
     client: &mut smb2::SmbClient,
     tree: &mut smb2::Tree,
@@ -289,27 +304,39 @@ async fn download_smb_dir(
 pub fn resolve_input(spec: &Path, temp_dir: &Path, auth: &RemoteAuth) -> Result<(PathBuf, String)> {
     let text = spec.to_string_lossy().into_owned();
     if let Some(remote) = RemoteSpec::parse(&text) {
-        // Give each input its own directory so two URLs with the same final
-        // path segment (for example /left/README.md and /right/README.md)
-        // cannot overwrite each other in the shared temp directory.
-        let unique = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            text.hash(&mut hasher);
-            hasher.finish()
-        };
-        let root = temp_dir.join(format!("input-{unique:016x}"));
-        fs::create_dir_all(&root)?;
-        let destination = root.join(remote.file_name());
-        remote.fetch(&destination, auth).with_context(|| {
-            format!("failed to fetch remote input {}", redact_credentials(&text))
-        })?;
-        Ok((destination, text))
+        #[cfg(not(feature = "remote"))]
+        {
+            let _ = (temp_dir, auth, remote);
+            anyhow::bail!(
+                "remote input requires the `remote` feature (use the full build): {}",
+                redact_credentials(&text)
+            );
+        }
+        #[cfg(feature = "remote")]
+        {
+            // Give each input its own directory so two URLs with the same final
+            // path segment (for example /left/README.md and /right/README.md)
+            // cannot overwrite each other in the shared temp directory.
+            let unique = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut hasher);
+                hasher.finish()
+            };
+            let root = temp_dir.join(format!("input-{unique:016x}"));
+            fs::create_dir_all(&root)?;
+            let destination = root.join(remote.file_name());
+            remote.fetch(&destination, auth).with_context(|| {
+                format!("failed to fetch remote input {}", redact_credentials(&text))
+            })?;
+            Ok((destination, text))
+        }
     } else {
         Ok((spec.to_path_buf(), text))
     }
 }
 
+#[cfg(feature = "remote")]
 fn auth_header(url: &Url, auth: &RemoteAuth) -> (Url, Option<String>) {
     let mut clean_url = url.clone();
     let user = auth
@@ -332,6 +359,7 @@ fn auth_header(url: &Url, auth: &RemoteAuth) -> (Url, Option<String>) {
     (clean_url, header)
 }
 
+#[cfg(feature = "remote")]
 fn get_http_file(url: &Url, destination: &Path, auth: &RemoteAuth) -> Result<()> {
     let (url, header) = auth_header(url, auth);
     let agent = ureq::AgentBuilder::new().build();
@@ -347,6 +375,7 @@ fn get_http_file(url: &Url, destination: &Path, auth: &RemoteAuth) -> Result<()>
     Ok(())
 }
 
+#[cfg(feature = "remote")]
 #[derive(Debug)]
 struct WebDavEntry {
     url: Url,
@@ -354,6 +383,7 @@ struct WebDavEntry {
     is_dir: bool,
 }
 
+#[cfg(feature = "remote")]
 fn download_webdav(url: &Url, destination: &Path, auth: &RemoteAuth, depth: usize) -> Result<()> {
     if depth > 32 {
         anyhow::bail!("WebDAV directory recursion limit reached");
@@ -395,6 +425,7 @@ fn download_webdav(url: &Url, destination: &Path, auth: &RemoteAuth, depth: usiz
     Ok(())
 }
 
+#[cfg(feature = "remote")]
 fn propfind(url: &Url, auth: &RemoteAuth) -> Result<Option<Vec<WebDavEntry>>> {
     let (url, header) = auth_header(url, auth);
     let agent = ureq::AgentBuilder::new().build();
@@ -420,6 +451,7 @@ fn propfind(url: &Url, auth: &RemoteAuth) -> Result<Option<Vec<WebDavEntry>>> {
     parse_webdav_entries(&body, &url).map(Some)
 }
 
+#[cfg(feature = "remote")]
 fn parse_webdav_entries(body: &str, base: &Url) -> Result<Vec<WebDavEntry>> {
     let mut reader = quick_xml::Reader::from_str(body);
     reader.config_mut().trim_text(true);
@@ -499,8 +531,10 @@ fn parse_webdav_entries(body: &str, base: &Url) -> Result<Vec<WebDavEntry>> {
     Ok(entries)
 }
 
+#[cfg(feature = "remote")]
 const MAX_REMOTE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
+#[cfg(feature = "remote")]
 fn copy_remote_to_file(mut remote: impl Read, destination: &Path, display: &str) -> Result<()> {
     let mut file = fs::File::create(destination)?;
     let copied = std::io::copy(
@@ -516,6 +550,7 @@ fn copy_remote_to_file(mut remote: impl Read, destination: &Path, display: &str)
     Ok(())
 }
 
+#[cfg(feature = "remote")]
 fn download_sftp_dir(
     sftp: &ssh2::Sftp,
     remote: &Path,
@@ -550,6 +585,7 @@ fn download_sftp_dir(
     Ok(())
 }
 
+#[cfg(feature = "remote")]
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -570,6 +606,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+#[cfg(feature = "remote")]
 fn safe_remote_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
@@ -590,6 +627,6 @@ pub fn is_remote(spec: &Path) -> bool {
     RemoteSpec::parse(&spec.to_string_lossy()).is_some()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "remote"))]
 #[path = "../tests/unit/remote.rs"]
 mod tests;

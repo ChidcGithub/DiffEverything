@@ -1,6 +1,7 @@
 use crate::error::{DiffError, Result};
 use crate::image_export::{write_heatmap, write_overlay, write_side_by_side};
 use base64::Engine;
+#[cfg(feature = "pdf-report")]
 use printpdf::{Mm, Op, PdfDocument, PdfPage, PdfSaveOptions, Pt, RawImage, XObjectTransform};
 use serde::Serialize;
 use std::fs;
@@ -88,8 +89,11 @@ impl PdfVisualReport {
             ));
         }
         out.push_str(&format!("report: {}\n", self.report_html.display()));
-        out.push_str(&format!("pdf   : {}\n", self.report_pdf.display()));
-        out.push_str(&format!("overlay: {}\n", self.report_overlay_pdf.display()));
+        #[cfg(feature = "pdf-report")]
+        {
+            out.push_str(&format!("pdf   : {}\n", self.report_pdf.display()));
+            out.push_str(&format!("overlay: {}\n", self.report_overlay_pdf.display()));
+        }
         out.push_str(&format!("json   : {}\n", self.report_json.display()));
         out.push_str(&format!("vector : {}\n", self.report_vector_pdf.display()));
         out
@@ -210,10 +214,14 @@ pub fn visual_pdf_diff(
         &report_html,
     )?;
     let report_pdf = output_dir.join("report.pdf");
+    #[cfg(feature = "pdf-report")]
     write_pdf_report(&pages, &report_pdf)?;
     let report_overlay_pdf = output_dir.join("report-overlay.pdf");
-    let overlay_images: Vec<PathBuf> = pages.iter().map(|page| page.overlay.clone()).collect();
-    write_image_pdf(&overlay_images, &report_overlay_pdf)?;
+    #[cfg(feature = "pdf-report")]
+    {
+        let overlay_images: Vec<PathBuf> = pages.iter().map(|page| page.overlay.clone()).collect();
+        write_image_pdf(&overlay_images, &report_overlay_pdf)?;
+    }
     let report_vector_pdf = output_dir.join("report-vector.pdf");
     write_vector_report(left, &pages, &report_vector_pdf)?;
     let report_json = output_dir.join("report.json");
@@ -301,6 +309,7 @@ pub(crate) fn pdf_page_count(path: &Path) -> Result<usize> {
     Ok(document.get_pages().len())
 }
 
+#[cfg(feature = "pdf-report")]
 fn write_pdf_report(pages: &[PdfPageDiff], report_path: &Path) -> Result<()> {
     let mut document = PdfDocument::new("DiffEverything PDF visual diff");
     let mut pdf_pages = Vec::new();
@@ -422,6 +431,7 @@ fn vector_rectangles(
     content
 }
 
+#[cfg(feature = "pdf-report")]
 fn write_image_pdf(images: &[PathBuf], report_path: &Path) -> Result<()> {
     let mut document = PdfDocument::new("DiffEverything PDF overlay diff");
     let mut pdf_pages = Vec::new();
@@ -444,6 +454,7 @@ fn write_image_pdf(images: &[PathBuf], report_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "pdf-report")]
 fn place_pdf_image(
     id: printpdf::XObjectId,
     image: &RawImage,
@@ -470,10 +481,12 @@ fn place_pdf_image(
     }
 }
 
+#[cfg(feature = "pdf-report")]
 fn mm_to_points(mm: f32) -> f32 {
     mm * 72.0 / 25.4
 }
 
+#[cfg(feature = "pdf-report")]
 fn points_to_mm(points: f32) -> f32 {
     points * 25.4 / 72.0
 }
