@@ -149,3 +149,202 @@ fn byte_difference_ratio_averages_both_sides() {
     assert!((byte_difference_ratio("", "x") - 1.0).abs() < 0.001);
     assert!((byte_difference_ratio("", "") - 0.0).abs() < 0.001);
 }
+
+#[test]
+fn splits_cr_only_and_mixed_line_endings() {
+    let diff = compare_text("a\rb\rc\r", "a\rB\rc\r", 3, 100);
+    assert_eq!(diff.left_lines, 3);
+    assert_eq!(diff.right_lines, 3);
+    assert_eq!(diff.added_lines, 1);
+    assert_eq!(diff.removed_lines, 1);
+    assert!(diff.left_final_newline);
+    assert!(diff.right_final_newline);
+    let deleted = diff.hunks[0]
+        .lines
+        .iter()
+        .find(|line| line.tag == TextTag::Delete)
+        .unwrap();
+    assert_eq!(deleted.text, "b");
+    assert_eq!(deleted.ending, LineEnding::Cr);
+    assert_eq!(deleted.old_lineno, Some(2));
+    let inserted = diff.hunks[0]
+        .lines
+        .iter()
+        .find(|line| line.tag == TextTag::Insert)
+        .unwrap();
+    assert_eq!(inserted.text, "B");
+    assert_eq!(inserted.ending, LineEnding::Cr);
+    assert_eq!(inserted.new_lineno, Some(2));
+
+    let mixed = compare_text("one\r\ntwo\rthree\nfour", "one\r\ntwo\rTHREE\nfour", 0, 100);
+    assert_eq!(mixed.left_lines, 4);
+    assert_eq!(mixed.right_lines, 4);
+    assert!(!mixed.left_final_newline);
+    assert!(!mixed.right_final_newline);
+    let hunk = &mixed.hunks[0];
+    assert_eq!(hunk.old_start, 3);
+    assert_eq!(hunk.new_start, 3);
+    let deleted = hunk
+        .lines
+        .iter()
+        .find(|line| line.tag == TextTag::Delete)
+        .unwrap();
+    assert_eq!(deleted.text, "three");
+    assert_eq!(deleted.ending, LineEnding::Lf);
+    assert_eq!(deleted.old_lineno, Some(3));
+    let inserted = hunk
+        .lines
+        .iter()
+        .find(|line| line.tag == TextTag::Insert)
+        .unwrap();
+    assert_eq!(inserted.text, "THREE");
+    assert_eq!(inserted.ending, LineEnding::Lf);
+    assert_eq!(inserted.new_lineno, Some(3));
+}
+
+#[test]
+fn reports_line_ending_only_changes() {
+    let diff = compare_text("a\r\nb\r\n", "a\nb\n", 2, 100);
+    assert_eq!(diff.added_lines, 2);
+    assert_eq!(diff.removed_lines, 2);
+    let hunk = &diff.hunks[0];
+    let deleted: Vec<_> = hunk
+        .lines
+        .iter()
+        .filter(|line| line.tag == TextTag::Delete)
+        .collect();
+    assert_eq!(deleted.len(), 2);
+    assert!(
+        deleted
+            .iter()
+            .all(|line| line.ending == LineEnding::Crlf && !line.text.is_empty())
+    );
+    let inserted: Vec<_> = hunk
+        .lines
+        .iter()
+        .filter(|line| line.tag == TextTag::Insert)
+        .collect();
+    assert_eq!(inserted.len(), 2);
+    assert!(
+        inserted
+            .iter()
+            .all(|line| line.ending == LineEnding::Lf && !line.text.is_empty())
+    );
+}
+
+#[test]
+fn final_newline_difference_survives_normalization() {
+    let diff = compare_text_options("value", "VALUE\n", 3, 100, false, true);
+    assert_eq!(diff.added_lines, 1);
+    assert_eq!(diff.removed_lines, 1);
+    assert!(!diff.left_final_newline);
+    assert!(diff.right_final_newline);
+    let hunk = &diff.hunks[0];
+    assert!(hunk.lines.iter().any(|line| {
+        line.tag == TextTag::Delete && line.text == "value" && line.ending == LineEnding::NoNewline
+    }));
+    assert!(hunk.lines.iter().any(|line| {
+        line.tag == TextTag::Insert && line.text == "VALUE" && line.ending == LineEnding::Lf
+    }));
+}
+
+#[test]
+fn normalization_handles_cr_line_endings() {
+    let diff = compare_text_options("Keep\r  value\r", "keep\nvalue\n", 3, 100, true, true);
+    assert_eq!(diff.left_lines, 2);
+    assert_eq!(diff.right_lines, 2);
+    assert_eq!(diff.added_lines, 0);
+    assert_eq!(diff.removed_lines, 0);
+    assert!(diff.hunks.is_empty());
+
+    let diff = compare_text_options("a\rb\rc", "a\rX\rc", 0, 100, false, true);
+    assert_eq!(diff.left_lines, 3);
+    assert_eq!(diff.right_lines, 3);
+    assert_eq!(diff.added_lines, 1);
+    assert_eq!(diff.removed_lines, 1);
+    assert_eq!(diff.hunks[0].old_start, 2);
+    assert_eq!(diff.hunks[0].new_start, 2);
+    assert!(
+        diff.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.tag == TextTag::Insert && line.text == "X")
+    );
+}
+
+#[test]
+fn utf8_bom_invalid_bytes_are_marked_lossy() {
+    let valid = decode_text(&[0xEF, 0xBB, 0xBF, b'o', b'k']);
+    assert_eq!(valid.text, "ok");
+    assert_eq!(valid.encoding, "UTF-8 (BOM)");
+    assert!(!valid.lossy);
+
+    let invalid = decode_text(&[0xEF, 0xBB, 0xBF, b'o', 0xFF, b'k']);
+    assert_eq!(invalid.text, "o\u{FFFD}k");
+    assert_eq!(invalid.encoding, "UTF-8 (BOM)");
+    assert!(invalid.lossy);
+}
+
+#[test]
+fn decodes_bomless_utf16le_and_be() {
+    let sample = "caf\u{e9}\nworld\n";
+    let mut little_endian = Vec::new();
+    let mut big_endian = Vec::new();
+    for unit in sample.encode_utf16() {
+        little_endian.extend_from_slice(&unit.to_le_bytes());
+        big_endian.extend_from_slice(&unit.to_be_bytes());
+    }
+
+    let decoded = decode_text(&little_endian);
+    assert_eq!(decoded.text, sample);
+    assert_eq!(decoded.encoding, "UTF-16LE");
+    assert!(!decoded.lossy);
+
+    let decoded = decode_text(&big_endian);
+    assert_eq!(decoded.text, sample);
+    assert_eq!(decoded.encoding, "UTF-16BE");
+    assert!(!decoded.lossy);
+}
+
+#[test]
+fn utf16_bom_keeps_declared_endianness() {
+    // FF FE (LE BOM), U+FFFE (FE FF), 'A' (41 00). Re-running BOM sniffing on
+    // the remainder of an already stripped file would misread FE FF as a BE
+    // BOM and switch byte order.
+    let decoded = decode_text(&[0xFF, 0xFE, 0xFE, 0xFF, 0x41, 0x00]);
+    assert_eq!(decoded.encoding, "UTF-16LE");
+    assert_eq!(decoded.text, "\u{FFFE}A");
+    assert!(!decoded.lossy);
+}
+
+#[test]
+fn utf16_bom_invalid_surrogates_are_marked_lossy() {
+    let decoded = decode_text(&[0xFF, 0xFE, 0x41, 0x00, 0x00, 0xD8]);
+    assert_eq!(decoded.encoding, "UTF-16LE");
+    assert!(decoded.lossy);
+    assert!(decoded.text.starts_with('A'));
+    assert!(decoded.text.contains('\u{FFFD}'));
+}
+
+#[test]
+fn decodes_gbk_text_without_bom() {
+    let original = "这是用来检测中文编码的文本，包含足够多的汉字以便识别。\r\n第二行内容。\r\n";
+    let (bytes, _, had_errors) = encoding_rs::GBK.encode(original);
+    assert!(!had_errors);
+    let decoded = decode_text(&bytes);
+    assert_eq!(decoded.text, original);
+    assert_eq!(decoded.encoding, "GBK");
+    assert!(!decoded.lossy);
+}
+
+#[test]
+fn word_spans_reconstruct_changed_lines() {
+    let diff = compare_text("let value = 1;\n", "let value = 22;\n", 3, 100);
+    let hunk = &diff.hunks[0];
+    for tag in [TextTag::Delete, TextTag::Insert] {
+        let line = hunk.lines.iter().find(|line| line.tag == tag).unwrap();
+        let reconstructed: String = line.spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(reconstructed, line.text);
+        assert!(line.spans.iter().any(|span| span.changed));
+    }
+}

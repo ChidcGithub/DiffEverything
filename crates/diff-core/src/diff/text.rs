@@ -1,5 +1,53 @@
-use crate::model::{InlineSpan, TextDiff, TextHunk, TextLine, TextTag};
+use crate::model::{InlineSpan, LineEnding, TextDiff, TextHunk, TextLine, TextTag};
 use similar::{Algorithm, ChangeTag, TextDiff as SimilarDiff};
+
+/// Split text into lines the same way `similar`'s line tokenizer does:
+/// `\r\n`, `\n`, and bare `\r` all terminate a line, and terminators stay
+/// attached to the line they end.
+fn split_lines_inclusive(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                    lines.push(&text[line_start..index + 2]);
+                    index += 2;
+                } else {
+                    lines.push(&text[line_start..=index]);
+                    index += 1;
+                }
+                line_start = index;
+            }
+            b'\n' => {
+                lines.push(&text[line_start..=index]);
+                index += 1;
+                line_start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    if line_start < text.len() {
+        lines.push(&text[line_start..]);
+    }
+    lines
+}
+
+/// Strip exactly one line terminator, keeping any literal `\r` that belongs to
+/// the line body before its terminator.
+fn split_line_ending(line: &str) -> (&str, LineEnding) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, LineEnding::Crlf)
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, LineEnding::Lf)
+    } else if let Some(body) = line.strip_suffix('\r') {
+        (body, LineEnding::Cr)
+    } else {
+        (line, LineEnding::NoNewline)
+    }
+}
 
 /// Compare two decoded strings line-by-line, keeping a few lines of context
 /// around every changed region.
@@ -55,8 +103,8 @@ pub fn compare_text_options(
 
 fn normalize_for_compare(text: &str, ignore_whitespace: bool, ignore_case: bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\n', '\r']);
+    for line in split_lines_inclusive(text) {
+        let (body, ending) = split_line_ending(line);
         let mut body = if ignore_case {
             body.to_lowercase()
         } else {
@@ -66,7 +114,11 @@ fn normalize_for_compare(text: &str, ignore_whitespace: bool, ignore_case: bool)
             body = body.split_whitespace().collect::<Vec<_>>().join(" ");
         }
         out.push_str(&body);
-        out.push('\n');
+        // Line-ending style is normalized, but a missing final newline is a
+        // real difference and must stay visible to the line diff.
+        if ending != LineEnding::NoNewline {
+            out.push('\n');
+        }
     }
     out
 }
@@ -79,8 +131,8 @@ fn compare_text_impl(
     context: usize,
     max_hunks: usize,
 ) -> TextDiff {
-    let original_left_lines: Vec<&str> = original_left.split_inclusive('\n').collect();
-    let original_right_lines: Vec<&str> = original_right.split_inclusive('\n').collect();
+    let original_left_lines = split_lines_inclusive(original_left);
+    let original_right_lines = split_lines_inclusive(original_right);
 
     // Most large files differ only near the beginning or end. Strip the
     // common line prefix/suffix before running Myers/patience, so the diff
@@ -91,14 +143,14 @@ fn compare_text_impl(
     let left_diff_lines: &[&str] = if std::ptr::eq(diff_left, original_left) {
         &original_left_lines
     } else {
-        left_diff_owned = diff_left.split_inclusive('\n').collect::<Vec<_>>();
+        left_diff_owned = split_lines_inclusive(diff_left);
         &left_diff_owned
     };
     let right_diff_owned;
     let right_diff_lines: &[&str] = if std::ptr::eq(diff_right, original_right) {
         &original_right_lines
     } else {
-        right_diff_owned = diff_right.split_inclusive('\n').collect::<Vec<_>>();
+        right_diff_owned = split_lines_inclusive(diff_right);
         &right_diff_owned
     };
     let mut common_prefix = 0usize;
@@ -289,8 +341,7 @@ fn original_line(
     new_index: Option<usize>,
     left_lines: &[&str],
     right_lines: &[&str],
-) -> (String, crate::model::LineEnding) {
-    use crate::model::LineEnding;
+) -> (String, LineEnding) {
     let (index, lines) = match tag {
         ChangeTag::Equal => (old_index.or(new_index), left_lines),
         ChangeTag::Delete => (old_index, left_lines),
@@ -299,16 +350,8 @@ fn original_line(
     let Some(line) = index.and_then(|index| lines.get(index)) else {
         return (String::new(), LineEnding::NoNewline);
     };
-    let ending = if line.ends_with("\r\n") {
-        LineEnding::Crlf
-    } else if line.ends_with('\n') {
-        LineEnding::Lf
-    } else if line.ends_with('\r') {
-        LineEnding::Cr
-    } else {
-        LineEnding::NoNewline
-    };
-    (line.trim_end_matches(['\n', '\r']).to_string(), ending)
+    let (text, ending) = split_line_ending(line);
+    (text.to_string(), ending)
 }
 
 fn annotate_word_changes(hunks: &mut [TextHunk]) {
@@ -397,7 +440,7 @@ pub fn decode_text(bytes: &[u8]) -> DecodedText {
         return decode_utf8(rest, "UTF-8 (BOM)");
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let (text, _, lossy) = encoding_rs::UTF_16LE.decode(rest);
+        let (text, lossy) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
         return DecodedText {
             text: text.into_owned(),
             encoding: "UTF-16LE".to_string(),
@@ -405,12 +448,15 @@ pub fn decode_text(bytes: &[u8]) -> DecodedText {
         };
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let (text, _, lossy) = encoding_rs::UTF_16BE.decode(rest);
+        let (text, lossy) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
         return DecodedText {
             text: text.into_owned(),
             encoding: "UTF-16BE".to_string(),
             lossy,
         };
+    }
+    if let Some(decoded) = decode_bomless_utf16(bytes) {
+        return decoded;
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return DecodedText {
@@ -423,7 +469,7 @@ pub fn decode_text(bytes: &[u8]) -> DecodedText {
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(bytes, true);
     let encoding = detector.guess(None, true);
-    let (text, _, lossy) = encoding.decode(bytes);
+    let (text, lossy) = encoding.decode_without_bom_handling(bytes);
     DecodedText {
         text: text.into_owned(),
         encoding: encoding.name().to_string(),
@@ -431,12 +477,64 @@ pub fn decode_text(bytes: &[u8]) -> DecodedText {
     }
 }
 
-fn decode_utf8(bytes: &[u8], label: &str) -> DecodedText {
-    let text = String::from_utf8_lossy(bytes);
-    DecodedText {
+/// Detect ASCII-heavy UTF-16 files that lack a BOM. This must run before the
+/// UTF-8 check because UTF-16 bytes for ASCII text (for example `h\0i\0`) are
+/// themselves valid UTF-8 and would otherwise decode with embedded NULs.
+fn decode_bomless_utf16(bytes: &[u8]) -> Option<DecodedText> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !bytes.contains(&0) {
+        return None;
+    }
+    let units = bytes.len() / 2;
+    let mut even_nuls = 0usize;
+    let mut odd_nuls = 0usize;
+    for pair in bytes.as_chunks::<2>().0 {
+        if pair[0] == 0 {
+            even_nuls += 1;
+        }
+        if pair[1] == 0 {
+            odd_nuls += 1;
+        }
+    }
+    // In UTF-16LE ASCII text the high byte (second byte) is NUL; in UTF-16BE
+    // it is the first byte. Require a clear, asymmetric alternating-NUL
+    // pattern so legacy single-byte text and binary noise are not misread.
+    let (encoding, dominant, other) = if odd_nuls > even_nuls {
+        (encoding_rs::UTF_16LE, odd_nuls, even_nuls)
+    } else if even_nuls > odd_nuls {
+        (encoding_rs::UTF_16BE, even_nuls, odd_nuls)
+    } else {
+        return None;
+    };
+    if dominant < units.div_ceil(4) || dominant < other.saturating_mul(4) {
+        return None;
+    }
+    let (text, had_errors) = encoding.decode_without_bom_handling(bytes);
+    if had_errors
+        || text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
+    Some(DecodedText {
         text: text.into_owned(),
-        encoding: label.to_string(),
+        encoding: encoding.name().to_string(),
         lossy: false,
+    })
+}
+
+fn decode_utf8(bytes: &[u8], label: &str) -> DecodedText {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => DecodedText {
+            text: text.to_string(),
+            encoding: label.to_string(),
+            lossy: false,
+        },
+        Err(_) => DecodedText {
+            text: String::from_utf8_lossy(bytes).into_owned(),
+            encoding: label.to_string(),
+            lossy: true,
+        },
     }
 }
 
