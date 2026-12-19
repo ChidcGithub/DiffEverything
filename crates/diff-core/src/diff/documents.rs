@@ -2191,6 +2191,18 @@ pub fn compare_docx_documents_with_budget(
     })
 }
 
+struct WordPartSource {
+    name: String,
+    prefix: String,
+    entries: Option<WordPartEntries>,
+}
+
+#[derive(Clone, Copy)]
+struct WordPartEntries {
+    tag: &'static str,
+    skip_special_notes: bool,
+}
+
 fn parse_docx(
     package: &Package<'_>,
     max_blocks: usize,
@@ -2206,31 +2218,52 @@ fn parse_docx(
     parsed.tables.extend(part.tables);
     parsed.truncated |= part.truncated;
 
-    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut parts: Vec<WordPartSource> = Vec::new();
     for (prefix, label) in [("word/header", "header"), ("word/footer", "footer")] {
         let mut numbered = numbered_parts(&package.names, prefix, ".xml");
         numbered.sort_by_key(|(number, _)| *number);
         for (position, (_, name)) in numbered.into_iter().enumerate() {
-            parts.push((name, format!("{label}[{}]", position + 1)));
+            parts.push(WordPartSource {
+                name,
+                prefix: format!("{label}[{}]", position + 1),
+                entries: None,
+            });
         }
     }
-    for (name, label) in [
-        ("word/footnotes.xml", "footnote"),
-        ("word/endnotes.xml", "endnote"),
-        ("word/comments.xml", "comment"),
+    for (name, label, entry_tag, skip_special_notes) in [
+        ("word/footnotes.xml", "footnote", "footnote", true),
+        ("word/endnotes.xml", "endnote", "endnote", true),
+        ("word/comments.xml", "comment", "comment", false),
     ] {
         if package.contains(name) {
-            parts.push((name.to_string(), label.to_string()));
+            parts.push(WordPartSource {
+                name: name.to_string(),
+                prefix: label.to_string(),
+                entries: Some(WordPartEntries {
+                    tag: entry_tag,
+                    skip_special_notes,
+                }),
+            });
         }
     }
 
-    for (name, prefix) in parts {
+    for part_source in parts {
         if parsed.truncated {
             break;
         }
-        let xml = package.read_text(&name)?;
+        let xml = package.read_text(&part_source.name)?;
         let remaining = max_blocks.saturating_sub(parsed.blocks.len());
-        let part = parse_word_part(&xml, &prefix, remaining, max_table_rows)?;
+        let part = match part_source.entries {
+            Some(entries) => parse_word_entries_part(
+                &xml,
+                &part_source.prefix,
+                entries.tag,
+                entries.skip_special_notes,
+                remaining,
+                max_table_rows,
+            )?,
+            None => parse_word_part(&xml, &part_source.prefix, remaining, max_table_rows)?,
+        };
         parsed.blocks.extend(part.blocks);
         parsed.tables.extend(part.tables);
         parsed.truncated |= part.truncated;
@@ -2244,109 +2277,274 @@ fn parse_word_part(
     max_blocks: usize,
     max_table_rows: usize,
 ) -> std::result::Result<ParsedPart, String> {
+    parse_word_part_with_entries(xml, prefix, None, max_blocks, max_table_rows)
+}
+
+fn parse_word_entries_part(
+    xml: &str,
+    prefix: &str,
+    entry_tag: &str,
+    skip_special_notes: bool,
+    max_blocks: usize,
+    max_table_rows: usize,
+) -> std::result::Result<ParsedPart, String> {
+    parse_word_part_with_entries(
+        xml,
+        prefix,
+        Some(WordEntryRules {
+            tag: entry_tag,
+            skip_special_notes,
+        }),
+        max_blocks,
+        max_table_rows,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct WordEntryRules<'a> {
+    tag: &'a str,
+    skip_special_notes: bool,
+}
+
+fn is_special_note_type(value: &str) -> bool {
+    ["separator", "continuationSeparator", "continuationNotice"]
+        .iter()
+        .any(|special| value.eq_ignore_ascii_case(special))
+}
+
+fn is_ignored_word_subtree(local_name: &str) -> bool {
+    // Tracked deletions/moves are not part of the final document text, old
+    // property snapshots in revision elements are not current formatting, and
+    // mc:Fallback duplicates the mc:Choice content in modern Word files.
+    matches!(
+        local_name,
+        "del"
+            | "moveFrom"
+            | "rPrChange"
+            | "pPrChange"
+            | "tblPrChange"
+            | "trPrChange"
+            | "tcPrChange"
+            | "sectPrChange"
+            | "tblGridChange"
+            | "numberingChange"
+            | "Fallback"
+    )
+}
+
+fn parse_word_part_with_entries(
+    xml: &str,
+    prefix: &str,
+    entries: Option<WordEntryRules<'_>>,
+    max_blocks: usize,
+    max_table_rows: usize,
+) -> std::result::Result<ParsedPart, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut table_truncated = false;
     let mut parsed = ParsedPart::default();
     let mut paragraph_index = 0usize;
     let mut table_index = 0usize;
+    let mut current_prefix = prefix.to_string();
+    let mut entry_ordinal = 0usize;
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+    let mut paragraph_depth = 0usize;
     let mut in_text = false;
     let mut in_table = false;
+    let mut table_depth = 0usize;
     let mut in_cell = false;
+    let mut in_paragraph_props = false;
+    let mut in_run_props = false;
+    let mut in_numbering_props = false;
+    let mut in_tabs_definition = false;
     let mut current_text = String::new();
     let mut current_kind = "paragraph".to_string();
     let mut current_style = String::new();
     let mut current_format: BTreeSet<String> = BTreeSet::new();
     let mut current_run_format: BTreeSet<String> = BTreeSet::new();
-    let mut in_run_props = false;
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(event)) => match event.local_name().as_ref() {
-                "tbl" if !in_table => {
-                    in_table = true;
-                    table_rows.clear();
-                    row.clear();
-                    cell.clear();
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
                 }
-                "tr" if in_table => row.clear(),
-                "tc" if in_table => {
-                    cell.clear();
-                    in_cell = true;
+                let local = event.local_name();
+                let local_name = local.as_ref();
+                if is_ignored_word_subtree(local_name) {
+                    skip_until = Some(depth);
+                    continue;
                 }
-                "p" if !in_table => {
-                    current_text.clear();
-                    current_kind = "paragraph".to_string();
-                    current_style.clear();
-                    current_format.clear();
-                }
-                "pStyle" => {
-                    if let Some(value) = attribute_value(&event, "val") {
-                        current_style = value;
-                    }
-                }
-                "numPr" => current_kind = "list-item".to_string(),
-                "outlineLvl" => {
-                    if attribute_value(&event, "val").as_deref() == Some("0") {
-                        current_kind = "heading".to_string();
-                    }
-                }
-                "r" if !in_table => {
-                    current_run_format.clear();
-                }
-                "rPr" if !in_table => {
-                    in_run_props = true;
-                    current_run_format.clear();
-                }
-                "spacing" | "ind" if !in_run_props && !in_table => apply_paragraph_property(
-                    event.local_name().as_ref(),
-                    &event,
-                    &mut current_format,
-                ),
-                "jc" | "keepNext" | "keepLines" | "pageBreakBefore" | "widowControl"
-                    if !in_run_props && !in_table =>
+                if let Some(rules) = entries
+                    && !in_table
+                    && paragraph_depth == 0
+                    && local_name == rules.tag
                 {
-                    apply_paragraph_property(
-                        event.local_name().as_ref(),
-                        &event,
-                        &mut current_format,
-                    )
+                    entry_ordinal += 1;
+                    if rules.skip_special_notes
+                        && attribute_value(&event, "type")
+                            .is_some_and(|value| is_special_note_type(&value))
+                    {
+                        skip_until = Some(depth);
+                        continue;
+                    }
+                    let id = attribute_value(&event, "id")
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| entry_ordinal.to_string());
+                    current_prefix = format!("{prefix}[{id}]");
+                    paragraph_index = 0;
+                    table_index = 0;
+                    continue;
                 }
-                local if in_run_props && !in_table => {
-                    apply_run_property(local, &event, &mut current_run_format)
+                match local_name {
+                    "tbl" => {
+                        if in_table {
+                            table_depth += 1;
+                            push_word_separator(&mut cell, '\n');
+                        } else {
+                            in_table = true;
+                            table_depth = 1;
+                            in_cell = false;
+                            table_rows.clear();
+                            row.clear();
+                            cell.clear();
+                        }
+                    }
+                    "tr" if in_table => {
+                        if table_depth == 1 {
+                            row.clear();
+                        } else {
+                            push_word_separator(&mut cell, '\n');
+                        }
+                    }
+                    "tc" if in_table => {
+                        if table_depth == 1 {
+                            cell.clear();
+                            in_cell = true;
+                        } else {
+                            push_word_separator(&mut cell, '\t');
+                        }
+                    }
+                    "p" if !in_table => {
+                        if paragraph_depth == 0 {
+                            current_text.clear();
+                            current_kind = "paragraph".to_string();
+                            current_style.clear();
+                            current_format.clear();
+                            current_run_format.clear();
+                            in_paragraph_props = false;
+                            in_run_props = false;
+                            in_numbering_props = false;
+                            in_tabs_definition = false;
+                        } else {
+                            // A text box inside a paragraph contains its own
+                            // w:p elements. Keep the outer paragraph instead
+                            // of resetting or prematurely flushing its text.
+                            push_word_separator(&mut current_text, '\n');
+                        }
+                        paragraph_depth += 1;
+                    }
+                    "pPr" if !in_table => in_paragraph_props = true,
+                    "tabs" => in_tabs_definition = true,
+                    "pStyle" if !in_table && paragraph_depth == 1 => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            current_style = value;
+                        }
+                    }
+                    "numPr" if !in_table && paragraph_depth == 1 => {
+                        current_kind = "list-item".to_string();
+                        in_numbering_props = true;
+                    }
+                    "numId" | "ilvl" if !in_table && paragraph_depth == 1 && in_numbering_props => {
+                        apply_list_property(local_name, &event, &mut current_format);
+                    }
+                    "outlineLvl" if !in_table && paragraph_depth == 1 => {
+                        apply_outline_level(&event, &mut current_kind, &mut current_format);
+                    }
+                    "r" if !in_table => {
+                        current_run_format.clear();
+                    }
+                    "rPr" if !in_table => {
+                        // w:pPr/w:rPr formats the paragraph mark, not the
+                        // paragraph's runs.
+                        if !in_paragraph_props {
+                            in_run_props = true;
+                            current_run_format.clear();
+                        }
+                    }
+                    "spacing" | "ind" if !in_run_props && !in_table && paragraph_depth == 1 => {
+                        apply_paragraph_property(local_name, &event, &mut current_format)
+                    }
+                    "jc" | "keepNext" | "keepLines" | "pageBreakBefore" | "widowControl"
+                        if !in_run_props && !in_table && paragraph_depth == 1 =>
+                    {
+                        apply_paragraph_property(local_name, &event, &mut current_format)
+                    }
+                    local if in_run_props && !in_table => {
+                        apply_run_property(local, &event, &mut current_run_format)
+                    }
+                    "t" => in_text = true,
+                    "tab" | "br" | "cr" if !in_tabs_definition => {
+                        if !in_table {
+                            push_break(&mut current_text, local_name);
+                        } else if in_cell {
+                            push_break(&mut cell, local_name);
+                        }
+                    }
+                    _ => {}
                 }
-                "t" => in_text = true,
-                "tab" | "br" | "cr" if !in_table => {
-                    push_break(&mut current_text, event.local_name().as_ref())
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
                 }
-                _ => {}
-            },
-            Ok(Event::Empty(event)) => match event.local_name().as_ref() {
-                "spacing" | "ind" | "jc" | "keepNext" | "keepLines" | "pageBreakBefore"
-                | "widowControl"
-                    if !in_run_props && !in_table =>
-                {
-                    apply_paragraph_property(
-                        event.local_name().as_ref(),
-                        &event,
-                        &mut current_format,
-                    )
+                let local = event.local_name();
+                let local_name = local.as_ref();
+                match local_name {
+                    "pStyle" if !in_table && paragraph_depth == 1 => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            current_style = value;
+                        }
+                    }
+                    "numPr" if !in_table && paragraph_depth == 1 => {
+                        current_kind = "list-item".to_string();
+                    }
+                    "numId" | "ilvl" if !in_table && paragraph_depth == 1 && in_numbering_props => {
+                        apply_list_property(local_name, &event, &mut current_format);
+                    }
+                    "outlineLvl" if !in_table && paragraph_depth == 1 => {
+                        apply_outline_level(&event, &mut current_kind, &mut current_format);
+                    }
+                    "spacing" | "ind" if !in_run_props && !in_table && paragraph_depth == 1 => {
+                        apply_paragraph_property(local_name, &event, &mut current_format)
+                    }
+                    "jc" | "keepNext" | "keepLines" | "pageBreakBefore" | "widowControl"
+                        if !in_run_props && !in_table && paragraph_depth == 1 =>
+                    {
+                        apply_paragraph_property(local_name, &event, &mut current_format)
+                    }
+                    local if in_run_props && !in_table => {
+                        apply_run_property(local, &event, &mut current_run_format)
+                    }
+                    "tab" | "br" | "cr" if !in_tabs_definition => {
+                        if !in_table {
+                            push_break(&mut current_text, local_name);
+                        } else if in_cell {
+                            push_break(&mut cell, local_name);
+                        }
+                    }
+                    _ => {}
                 }
-                local if in_run_props && !in_table => {
-                    apply_run_property(local, &event, &mut current_run_format)
-                }
-                "tab" | "br" | "cr" if !in_table => {
-                    push_break(&mut current_text, event.local_name().as_ref())
-                }
-                "tab" | "br" | "cr" if in_table && in_cell => {
-                    push_break(&mut cell, event.local_name().as_ref())
-                }
-                _ => {}
-            },
+            }
             Ok(Event::Text(event)) if in_text => {
+                if skip_until.is_some() {
+                    continue;
+                }
                 let value = event.xml_content(XmlVersion::Implicit1_0);
                 if in_table {
                     if in_cell {
@@ -2357,6 +2555,9 @@ fn parse_word_part(
                 }
             }
             Ok(Event::CData(event)) if in_text => {
+                if skip_until.is_some() {
+                    continue;
+                }
                 if in_table {
                     if in_cell {
                         cell.push_str(event.as_ref());
@@ -2365,97 +2566,167 @@ fn parse_word_part(
                     current_text.push_str(event.as_ref());
                 }
             }
-            Ok(Event::End(event)) => match event.local_name().as_ref() {
-                "rPr" if !in_table => in_run_props = false,
-                "r" if !in_table => {
-                    current_format.extend(current_run_format.iter().cloned());
-                    current_run_format.clear();
-                    in_run_props = false;
-                }
-                "t" => in_text = false,
-                "tc" if in_table => {
-                    row.push(cell.trim().to_string());
-                    in_cell = false;
-                }
-                "tr" if in_table => {
-                    if !row.is_empty() {
-                        if table_rows.len() < max_table_rows {
-                            table_rows.push(std::mem::take(&mut row));
-                        } else {
-                            row.clear();
-                            table_truncated = true;
-                        }
+            Ok(Event::End(event)) => {
+                let local = event.local_name();
+                let local_name = local.as_ref();
+                if skip_until.is_some() {
+                    if skip_until == Some(depth) {
+                        skip_until = None;
                     }
+                    depth = depth.saturating_sub(1);
+                    continue;
                 }
-                "tbl" if in_table => {
-                    in_table = false;
-                    table_index += 1;
-                    parsed.truncated |= table_truncated;
-                    table_truncated = false;
-                    let path = format!("{prefix}/tbl[{table_index}]");
-                    if !table_rows.is_empty() {
-                        let columns = table_rows.iter().map(Vec::len).max().unwrap_or(0);
-                        if parsed.blocks.len() < max_blocks {
-                            parsed.blocks.push(ParsedBlock {
-                                path: path.clone(),
-                                kind: "table".to_string(),
-                                text: format!(
-                                    "table {} row(s) x {columns} column(s)",
-                                    table_rows.len()
-                                ),
-                                style: None,
-                                position: None,
-                            });
-                        } else {
-                            parsed.truncated = true;
-                        }
-                        parsed.tables.push(ParsedTableRows {
-                            path,
-                            rows: std::mem::take(&mut table_rows),
-                        });
+                if let Some(rules) = entries
+                    && !in_table
+                    && paragraph_depth == 0
+                    && local_name == rules.tag
+                {
+                    current_prefix = prefix.to_string();
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                match local_name {
+                    "rPr" if !in_table => in_run_props = false,
+                    "pPr" if !in_table => in_paragraph_props = false,
+                    "numPr" if !in_table => in_numbering_props = false,
+                    "tabs" => in_tabs_definition = false,
+                    "r" if !in_table => {
+                        current_format.extend(current_run_format.iter().cloned());
+                        current_run_format.clear();
+                        in_run_props = false;
                     }
-                }
-                "p" if !in_table => {
-                    let text = current_text.trim().to_string();
-                    if !text.is_empty() {
-                        paragraph_index += 1;
-                        if parsed.blocks.len() < max_blocks {
-                            let kind = if current_kind == "paragraph"
-                                && current_style.to_ascii_lowercase().contains("heading")
-                            {
-                                "heading".to_string()
+                    "t" => in_text = false,
+                    "tc" if in_table && table_depth == 1 => {
+                        row.push(cell.trim().to_string());
+                        in_cell = false;
+                    }
+                    "tr" if in_table && table_depth == 1 => {
+                        if !row.is_empty() {
+                            if table_rows.len() < max_table_rows {
+                                table_rows.push(std::mem::take(&mut row));
                             } else {
-                                current_kind.clone()
-                            };
-                            let mut style_parts = Vec::new();
-                            if !current_style.is_empty() {
-                                style_parts.push(format!("style={current_style}"));
+                                row.clear();
+                                table_truncated = true;
                             }
-                            style_parts.extend(current_format.iter().cloned());
-                            let style = (!style_parts.is_empty()).then(|| style_parts.join(";"));
-                            parsed.blocks.push(ParsedBlock {
-                                path: format!("{prefix}/p[{paragraph_index}]"),
-                                kind,
-                                text,
-                                style,
-                                position: None,
-                            });
-                        } else {
-                            parsed.truncated = true;
                         }
                     }
+                    "tbl" if in_table => {
+                        if table_depth > 1 {
+                            table_depth -= 1;
+                            push_word_separator(&mut cell, '\n');
+                        } else {
+                            in_table = false;
+                            table_depth = 0;
+                            table_index += 1;
+                            parsed.truncated |= table_truncated;
+                            table_truncated = false;
+                            let path = format!("{current_prefix}/tbl[{table_index}]");
+                            if !table_rows.is_empty() {
+                                let columns = table_rows.iter().map(Vec::len).max().unwrap_or(0);
+                                if parsed.blocks.len() < max_blocks {
+                                    parsed.blocks.push(ParsedBlock {
+                                        path: path.clone(),
+                                        kind: "table".to_string(),
+                                        text: format!(
+                                            "table {} row(s) x {columns} column(s)",
+                                            table_rows.len()
+                                        ),
+                                        style: None,
+                                        position: None,
+                                    });
+                                } else {
+                                    parsed.truncated = true;
+                                }
+                                parsed.tables.push(ParsedTableRows {
+                                    path,
+                                    rows: std::mem::take(&mut table_rows),
+                                });
+                            }
+                        }
+                    }
+                    "p" if !in_table => {
+                        if paragraph_depth > 1 {
+                            paragraph_depth -= 1;
+                            push_word_separator(&mut current_text, '\n');
+                        } else if paragraph_depth == 1 {
+                            paragraph_depth = 0;
+                            let text = current_text.trim().to_string();
+                            if !text.is_empty() {
+                                paragraph_index += 1;
+                                if parsed.blocks.len() < max_blocks {
+                                    let kind = if current_kind == "paragraph"
+                                        && current_style.to_ascii_lowercase().contains("heading")
+                                    {
+                                        "heading".to_string()
+                                    } else {
+                                        current_kind.clone()
+                                    };
+                                    let mut style_parts = Vec::new();
+                                    if !current_style.is_empty() {
+                                        style_parts.push(format!("style={current_style}"));
+                                    }
+                                    style_parts.extend(current_format.iter().cloned());
+                                    let style =
+                                        (!style_parts.is_empty()).then(|| style_parts.join(";"));
+                                    parsed.blocks.push(ParsedBlock {
+                                        path: format!("{current_prefix}/p[{paragraph_index}]"),
+                                        kind,
+                                        text,
+                                        style,
+                                        position: None,
+                                    });
+                                } else {
+                                    parsed.truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    "p" if in_table && in_cell && !cell.ends_with('\n') => {
+                        cell.push('\n');
+                    }
+                    _ => {}
                 }
-                "p" if in_table && in_cell && !cell.ends_with('\n') => {
-                    cell.push('\n');
-                }
-                _ => {}
-            },
+                depth = depth.saturating_sub(1);
+            }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(error.to_string()),
         }
     }
     Ok(parsed)
+}
+
+fn push_word_separator(target: &mut String, separator: char) {
+    if target.is_empty() {
+        return;
+    }
+    match target.chars().last() {
+        Some(last) if last == separator => {}
+        Some('\n' | '\t') if matches!(separator, '\n' | '\t') => {}
+        _ => target.push(separator),
+    }
+}
+
+fn apply_list_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTreeSet<String>) {
+    let Some(value) = attribute_value(event, "val") else {
+        return;
+    };
+    let key = match local_name {
+        "numId" => "num-id",
+        "ilvl" => "list-level",
+        _ => return,
+    };
+    tags.insert(format!("{key}:{value}"));
+}
+
+fn apply_outline_level(event: &BytesStart<'_>, kind: &mut String, tags: &mut BTreeSet<String>) {
+    let Some(value) = attribute_value(event, "val") else {
+        return;
+    };
+    if value.parse::<u32>().is_ok_and(|level| level <= 8) {
+        *kind = "heading".to_string();
+        tags.insert(format!("outline-level:{value}"));
+    }
 }
 
 fn apply_paragraph_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTreeSet<String>) {
@@ -2566,6 +2837,16 @@ fn apply_run_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTree
                     tags.insert(format!("font:{value}"));
                     break;
                 }
+            }
+        }
+        "rStyle" => {
+            if let Some(value) = attribute_value(event, "val") {
+                tags.insert(format!("run-style:{value}"));
+            }
+        }
+        "vertAlign" => {
+            if let Some(value) = attribute_value(event, "val") {
+                tags.insert(format!("vert-align:{value}"));
             }
         }
         _ => {}
@@ -2959,11 +3240,16 @@ fn compare_docx_tables(
 }
 
 fn rows_to_csv(rows: &[Vec<String>]) -> Vec<u8> {
+    // Merged cells (gridSpan) can make DOCX rows ragged. Pad them to the
+    // widest row so the CSV writer does not reject later rows.
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut writer = csv::WriterBuilder::new()
         .has_headers(false)
         .from_writer(Vec::new());
     for row in rows {
-        let _ = writer.write_record(row);
+        let mut record: Vec<&str> = row.iter().map(String::as_str).collect();
+        record.resize(columns, "");
+        let _ = writer.write_record(record);
     }
     writer.into_inner().unwrap_or_default()
 }
@@ -3825,38 +4111,87 @@ fn extract_word_xml(xml: &str) -> std::result::Result<String, String> {
     reader.config_mut().trim_text(false);
     let mut out = String::new();
     let mut in_text = false;
-    let mut in_table = false;
+    let mut in_tabs = false;
+    let mut table_depth = 0usize;
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(event)) => match event.local_name().as_ref() {
-                "t" => in_text = true,
-                "tbl" if !in_table => {
-                    in_table = true;
-                    out.push_str("\n# Table\n");
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
                 }
-                _ => {}
-            },
-            Ok(Event::End(event)) => match event.local_name().as_ref() {
-                "t" => in_text = false,
-                "p" => out.push('\n'),
-                "tc" => out.push('\t'),
-                "tr" => out.push('\n'),
-                "tbl" => {
-                    in_table = false;
-                    out.push('\n');
+                let local = event.local_name();
+                let local_name = local.as_ref();
+                if is_ignored_word_subtree(local_name) {
+                    skip_until = Some(depth);
+                    continue;
                 }
-                _ => {}
-            },
-            Ok(Event::Empty(event)) => match event.local_name().as_ref() {
-                "br" => out.push('\n'),
-                "tab" => out.push('\t'),
-                _ => {}
-            },
+                match local_name {
+                    "t" => in_text = true,
+                    "tabs" => in_tabs = true,
+                    "tbl" => {
+                        if table_depth == 0 {
+                            out.push_str("\n# Table\n");
+                        }
+                        table_depth += 1;
+                    }
+                    "tab" | "br" | "cr" if !in_tabs => {
+                        if local_name == "tab" {
+                            out.push('\t');
+                        } else {
+                            out.push('\n');
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(event)) => {
+                let local = event.local_name();
+                let local_name = local.as_ref();
+                if skip_until.is_some() {
+                    if skip_until == Some(depth) {
+                        skip_until = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                match local_name {
+                    "t" => in_text = false,
+                    "tabs" => in_tabs = false,
+                    "p" => out.push('\n'),
+                    "tc" => out.push('\t'),
+                    "tr" => out.push('\n'),
+                    "tbl" => {
+                        table_depth = table_depth.saturating_sub(1);
+                        out.push('\n');
+                    }
+                    _ => {}
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                match event.local_name().as_ref() {
+                    "br" => out.push('\n'),
+                    "tab" if !in_tabs => out.push('\t'),
+                    _ => {}
+                }
+            }
             Ok(Event::Text(event)) if in_text => {
+                if skip_until.is_some() {
+                    continue;
+                }
                 out.push_str(&event.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::CData(event)) if in_text => {
+                if skip_until.is_some() {
+                    continue;
+                }
                 out.push_str(event.as_ref());
             }
             Ok(Event::Eof) => break,

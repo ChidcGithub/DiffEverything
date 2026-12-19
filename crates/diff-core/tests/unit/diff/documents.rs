@@ -677,6 +677,219 @@ fn reports_docx_paragraph_metrics() {
 }
 
 #[test]
+fn docx_extracts_self_closing_heading_list_and_run_metadata() {
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading2"/><w:outlineLvl w:val="1"/><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Section title</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Styled heading</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:vertAlign w:val="superscript"/><w:b/></w:rPr><w:t>List item</w:t></w:r></w:p>
+    <w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t>Paragraph mark props</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = build_zip(&[("word/document.xml", document)]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_docx(&package, 100, 100).unwrap();
+    assert_eq!(parsed.blocks.len(), 4, "{:?}", parsed.blocks);
+
+    let heading = &parsed.blocks[0];
+    assert_eq!(heading.kind, "heading");
+    assert_eq!(heading.text, "Section title");
+    let heading_style = heading.style.as_deref().expect("heading style");
+    assert!(heading_style.contains("style=Heading2"), "{heading_style}");
+    assert!(heading_style.contains("outline-level:1"), "{heading_style}");
+
+    assert_eq!(parsed.blocks[1].kind, "heading");
+    assert_eq!(parsed.blocks[1].style.as_deref(), Some("style=Heading2"));
+
+    let item = &parsed.blocks[2];
+    assert_eq!(item.kind, "list-item");
+    let item_style = item.style.as_deref().expect("list style");
+    for tag in [
+        "list-level:1",
+        "num-id:7",
+        "run-style:Emphasis",
+        "vert-align:superscript",
+        "b",
+    ] {
+        assert!(
+            item_style.split(';').any(|part| part == tag),
+            "missing {tag} in {item_style}"
+        );
+    }
+
+    assert_eq!(parsed.blocks[3].style.as_deref(), Some("i"));
+}
+
+#[test]
+fn docx_ignores_tracked_deletions_and_property_snapshots() {
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pPrChange w:id="1" w:author="A"><w:pPr><w:jc w:val="center"/><w:spacing w:before="480"/></w:pPr></w:pPrChange></w:pPr>
+      <w:r><w:rPr><w:b/><w:rPrChange w:id="2" w:author="A"><w:rPr><w:i/><w:sz w:val="72"/></w:rPr></w:rPrChange></w:rPr><w:t xml:space="preserve">Hello </w:t></w:r>
+      <w:del w:id="3" w:author="A"><w:r><w:rPr><w:strike/></w:rPr><w:delText>removed </w:delText></w:r></w:del>
+      <w:ins w:id="4" w:author="A"><w:r><w:t>world</w:t></w:r></w:ins>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Moved </w:t></w:r>
+      <w:moveFrom w:id="5" w:author="A"><w:r><w:delText>old</w:delText></w:r></w:moveFrom>
+      <w:moveTo w:id="6" w:author="A"><w:r><w:t>new</w:t></w:r></w:moveTo>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = build_zip(&[("word/document.xml", document)]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_docx(&package, 100, 100).unwrap();
+    assert_eq!(parsed.blocks.len(), 2, "{:?}", parsed.blocks);
+    assert_eq!(parsed.blocks[0].text, "Hello world");
+    assert_eq!(parsed.blocks[0].style.as_deref(), Some("b"));
+    assert_eq!(parsed.blocks[1].text, "Moved new");
+    assert_eq!(parsed.blocks[1].style, None);
+}
+
+#[test]
+fn docx_nested_tables_and_textboxes_preserve_content() {
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p><w:r><w:t>Outer A</w:t></w:r></w:p>
+          <w:tbl>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>Nested 1</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>Nested 2</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+          <w:p><w:r><w:t>Outer B</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc><w:p><w:r><w:t>Right cell</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Before </w:t></w:r>
+      <w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Inside box</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r>
+      <w:r><w:t>After</w:t></w:r>
+    </w:p>
+    <w:p>
+      <mc:AlternateContent>
+        <mc:Choice Requires="wps"><w:r><w:t>Choice text</w:t></w:r></mc:Choice>
+        <mc:Fallback><w:r><w:t>Fallback text</w:t></w:r></mc:Fallback>
+      </mc:AlternateContent>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = build_zip(&[("word/document.xml", document)]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_docx(&package, 100, 100).unwrap();
+    assert_eq!(parsed.tables.len(), 1, "{:?}", parsed.tables);
+    assert_eq!(parsed.tables[0].path, "body/tbl[1]");
+    assert_eq!(
+        parsed.tables[0].rows,
+        vec![vec![
+            "Outer A\nNested 1\nNested 2\nOuter B".to_string(),
+            "Right cell".to_string()
+        ]]
+    );
+    let paragraphs: Vec<&str> = parsed
+        .blocks
+        .iter()
+        .filter(|block| block.kind == "paragraph")
+        .map(|block| block.text.as_str())
+        .collect();
+    assert_eq!(
+        paragraphs,
+        vec!["Before \nInside box\nAfter", "Choice text"]
+    );
+    assert!(
+        parsed
+            .blocks
+            .iter()
+            .all(|block| !block.text.contains("Fallback text"))
+    );
+}
+
+#[test]
+fn docx_note_parts_use_entry_scoped_paths_and_skip_separators() {
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body>
+</w:document>"#;
+    let footnotes = r#"<?xml version="1.0"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>Separator noise</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:t>Continuation noise</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="2"><w:p><w:r><w:t>First note</w:t></w:r></w:p><w:p><w:r><w:t>First note second</w:t></w:r></w:p></w:footnote>
+  <w:footnote w:id="5"><w:p><w:r><w:t>Second note</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    let endnotes = r#"<?xml version="1.0"?>
+<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:endnote w:id="3"><w:p><w:r><w:t>End note</w:t></w:r></w:p></w:endnote>
+</w:endnotes>"#;
+    let comments = r#"<?xml version="1.0"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="A"><w:p><w:r><w:t>Comment zero</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="4" w:author="A"><w:p><w:r><w:t>Comment four</w:t></w:r></w:p></w:comment>
+</w:comments>"#;
+    let bytes = build_zip(&[
+        ("word/document.xml", document),
+        ("word/footnotes.xml", footnotes),
+        ("word/endnotes.xml", endnotes),
+        ("word/comments.xml", comments),
+    ]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_docx(&package, 100, 100).unwrap();
+    let blocks: Vec<(&str, &str)> = parsed
+        .blocks
+        .iter()
+        .map(|block| (block.path.as_str(), block.text.as_str()))
+        .collect();
+    assert_eq!(
+        blocks,
+        vec![
+            ("body/p[1]", "Body"),
+            ("footnote[2]/p[1]", "First note"),
+            ("footnote[2]/p[2]", "First note second"),
+            ("footnote[5]/p[1]", "Second note"),
+            ("endnote[3]/p[1]", "End note"),
+            ("comment[0]/p[1]", "Comment zero"),
+            ("comment[4]/p[1]", "Comment four"),
+        ]
+    );
+}
+
+#[test]
+fn docx_ragged_table_rows_are_padded_for_comparison() {
+    let left = vec![ParsedTableRows {
+        path: "body/tbl[1]".to_string(),
+        rows: vec![
+            vec!["Name".to_string(), "Value".to_string()],
+            vec!["Merged only".to_string()],
+            vec!["Other".to_string(), "same".to_string()],
+        ],
+    }];
+    let right = vec![ParsedTableRows {
+        path: "body/tbl[1]".to_string(),
+        rows: vec![
+            vec!["Name".to_string(), "Value".to_string()],
+            vec!["Changed".to_string()],
+            vec!["Other".to_string(), "same".to_string()],
+        ],
+    }];
+    let diffs = compare_docx_tables(&left, &right, 100);
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert!(
+        !diffs[0].table.rows.is_empty(),
+        "the ragged-row change was dropped: {:?}",
+        diffs[0].table
+    );
+}
+
+#[test]
 fn reports_pptx_shape_font_metrics() {
     let slide = |size: &str| {
         format!(
