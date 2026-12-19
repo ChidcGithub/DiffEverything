@@ -114,6 +114,12 @@ pub fn create_folder_patch(
             (None, None) => {}
         }
     }
+    // Deletions run before additions/modifications so a directory can be
+    // replaced by a file (or vice versa) in the same patch.
+    operations.sort_by_key(|operation| match operation {
+        FolderPatchOperation::Delete { .. } => 0,
+        _ => 1,
+    });
 
     let manifest = FolderPatchManifest {
         format: PATCH_FORMAT.to_string(),
@@ -154,12 +160,8 @@ pub fn apply_folder_patch(
     max_entries: usize,
 ) -> Result<FolderPatchApplyStats> {
     let source = canonical_dir(source, "source")?;
-    let output = prepare_output(output)?;
-    if output == source || output.starts_with(&source) {
-        return Err(DiffError::Invalid(
-            "patch output must not be inside the source directory".to_string(),
-        ));
-    }
+    let output_target = validate_output_target(output, &source)?;
+    let output_preexisted = output_target.exists();
 
     let file = fs::File::open(patch_path)?;
     let mut archive = zip::ZipArchive::new(BufReader::new(file))
@@ -187,52 +189,95 @@ pub fn apply_folder_patch(
             manifest.format, manifest.version
         )));
     }
-
     if manifest.operations.len() > max_entries {
         return Err(DiffError::Invalid(format!(
             "folder patch has more than {max_entries} operations"
         )));
     }
+
+    let excludes = build_excludes(&[])?;
+    let source_files = collect_files(&source, &excludes, max_entries)?;
+    validate_folder_operations(&source_files, &manifest.operations)?;
+
+    let output = prepare_output(&output_target)?;
+    if output == source || output.starts_with(&source) {
+        if !output_preexisted {
+            let _ = fs::remove_dir(&output);
+        }
+        return Err(DiffError::Invalid(
+            "patch output must not be inside the source directory".to_string(),
+        ));
+    }
+    let staging_parent = output.parent().ok_or_else(|| {
+        DiffError::Invalid("folder patch output has no parent directory".to_string())
+    })?;
+    let staging = tempfile::Builder::new()
+        .prefix(".diff-everything-folder-patch-")
+        .tempdir_in(staging_parent)
+        .map_err(DiffError::Io)?;
+    let staging_path = staging.path().to_path_buf();
+    let result = apply_folder_patch_inner(
+        &source,
+        &source_files,
+        manifest,
+        &mut archive,
+        staging.path(),
+    );
+    let stats = match result {
+        Ok(stats) => stats,
+        Err(error) => {
+            if !output_preexisted {
+                let _ = fs::remove_dir(&output);
+            }
+            return Err(error);
+        }
+    };
+    fs::remove_dir(&output).map_err(DiffError::Io)?;
+    if let Err(error) = fs::rename(&staging_path, &output) {
+        let _ = fs::create_dir(&output);
+        return Err(DiffError::Io(error));
+    }
+    std::mem::forget(staging);
+    Ok(stats)
+}
+
+fn apply_folder_patch_inner(
+    source: &Path,
+    source_files: &std::collections::BTreeMap<String, PathBuf>,
+    manifest: FolderPatchManifest,
+    archive: &mut zip::ZipArchive<BufReader<fs::File>>,
+    staging: &Path,
+) -> Result<FolderPatchApplyStats> {
     let mut stats = FolderPatchApplyStats::default();
     let mut expanded = 0u64;
-    let excludes = build_excludes(&[])?;
-    for (relative, path) in collect_files(&source, &excludes, max_entries)? {
-        let destination = output.join(&relative);
+    for (relative, path) in source_files {
+        let destination = staging.join(relative);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&path, &destination)?;
+        fs::copy(path, &destination)?;
         stats.copied += 1;
     }
 
     for operation in manifest.operations {
         match operation {
             FolderPatchOperation::Delete { path } => {
-                if !safe_relative_path(&path) {
-                    return Err(DiffError::Invalid(format!(
-                        "unsafe path in folder patch: {path}"
-                    )));
-                }
-                let destination = output.join(&path);
+                let destination = staging.join(&path);
                 if destination.is_file() {
                     fs::remove_file(&destination)?;
+                    prune_empty_parents(staging, &destination);
                     stats.deleted += 1;
                 }
             }
             FolderPatchOperation::Add { path, entry } => {
-                if !safe_relative_path(&path) || !safe_archive_entry(&entry) {
-                    return Err(DiffError::Invalid(format!(
-                        "unsafe add operation in folder patch: {path}"
-                    )));
-                }
-                let data = read_archive_entry(&mut archive, &entry)?;
+                let data = read_archive_entry(archive, &entry)?;
                 expanded = expanded.saturating_add(data.len() as u64);
                 if expanded > MAX_PATCH_TOTAL_BYTES {
                     return Err(DiffError::Invalid(format!(
                         "folder patch expands beyond {MAX_PATCH_TOTAL_BYTES} bytes"
                     )));
                 }
-                write_output_file(&output, &path, &data)?;
+                write_output_file(staging, &path, &data)?;
                 stats.added += 1;
             }
             FolderPatchOperation::Modify {
@@ -241,13 +286,13 @@ pub fn apply_folder_patch(
                 source_size,
                 source_hash,
             } => {
-                if !safe_relative_path(&path) || !safe_archive_entry(&entry) {
-                    return Err(DiffError::Invalid(format!(
-                        "unsafe modify operation in folder patch: {path}"
-                    )));
-                }
-                let source_file = source.join(&path);
-                let old = fs::read(&source_file).map_err(|error| {
+                let source_file = source_files.get(&path).ok_or_else(|| {
+                    DiffError::Invalid(format!(
+                        "patch source {} is missing or not a regular file",
+                        source.join(&path).display()
+                    ))
+                })?;
+                let old = fs::read(source_file).map_err(|error| {
                     DiffError::Invalid(format!(
                         "patch source {} is missing: {error}",
                         source_file.display()
@@ -259,7 +304,7 @@ pub fn apply_folder_patch(
                         source_file.display()
                     )));
                 }
-                let patch = read_archive_entry(&mut archive, &entry)?;
+                let patch = read_archive_entry(archive, &entry)?;
                 expanded = expanded.saturating_add(patch.len() as u64);
                 if expanded > MAX_PATCH_TOTAL_BYTES {
                     return Err(DiffError::Invalid(format!(
@@ -267,12 +312,201 @@ pub fn apply_folder_patch(
                     )));
                 }
                 let new = apply_patch(&old, &patch)?;
-                write_output_file(&output, &path, &new)?;
+                expanded = expanded.saturating_add(new.len() as u64);
+                if expanded > MAX_PATCH_TOTAL_BYTES {
+                    return Err(DiffError::Invalid(format!(
+                        "folder patch expands beyond {MAX_PATCH_TOTAL_BYTES} bytes"
+                    )));
+                }
+                write_output_file(staging, &path, &new)?;
                 stats.modified += 1;
             }
         }
     }
     Ok(stats)
+}
+
+fn validate_folder_operations(
+    source_files: &std::collections::BTreeMap<String, PathBuf>,
+    operations: &[FolderPatchOperation],
+) -> Result<()> {
+    let mut current_files: BTreeSet<String> = source_files.keys().cloned().collect();
+    let mut seen_paths = BTreeSet::new();
+    for operation in operations {
+        match operation {
+            FolderPatchOperation::Delete { path } => {
+                if !safe_relative_path(path) {
+                    return Err(DiffError::Invalid(format!(
+                        "unsafe path in folder patch: {path}"
+                    )));
+                }
+                if !seen_paths.insert(path.clone()) {
+                    return Err(DiffError::Invalid(format!(
+                        "duplicate path in folder patch: {path}"
+                    )));
+                }
+                current_files.remove(path);
+            }
+            FolderPatchOperation::Add { path, entry } => {
+                if !safe_relative_path(path) || !safe_archive_entry(entry) {
+                    return Err(DiffError::Invalid(format!(
+                        "unsafe add operation in folder patch: {path}"
+                    )));
+                }
+                if !seen_paths.insert(path.clone()) {
+                    return Err(DiffError::Invalid(format!(
+                        "duplicate path in folder patch: {path}"
+                    )));
+                }
+                validate_file_destination(path, &current_files)?;
+                if current_files.contains(path) {
+                    return Err(DiffError::Invalid(format!(
+                        "add path already exists in patch source: {path}"
+                    )));
+                }
+                current_files.insert(path.clone());
+            }
+            FolderPatchOperation::Modify {
+                path,
+                entry,
+                source_size: _,
+                source_hash: _,
+            } => {
+                if !safe_relative_path(path) || !safe_archive_entry(entry) {
+                    return Err(DiffError::Invalid(format!(
+                        "unsafe modify operation in folder patch: {path}"
+                    )));
+                }
+                if !seen_paths.insert(path.clone()) {
+                    return Err(DiffError::Invalid(format!(
+                        "duplicate path in folder patch: {path}"
+                    )));
+                }
+                validate_file_destination(path, &current_files)?;
+                if !current_files.contains(path) {
+                    return Err(DiffError::Invalid(format!(
+                        "patch source {} is missing or not a regular file",
+                        path
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_file_destination(path: &str, current_files: &BTreeSet<String>) -> Result<()> {
+    for existing in current_files {
+        if existing != path
+            && existing.len() > path.len()
+            && existing.starts_with(path)
+            && existing.as_bytes().get(path.len()) == Some(&b'/')
+        {
+            return Err(DiffError::Invalid(format!(
+                "folder patch path conflicts with existing file: {path}"
+            )));
+        }
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let mut prefix = String::new();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if current_files.contains(&prefix) {
+            return Err(DiffError::Invalid(format!(
+                "folder patch path conflicts with parent file: {path}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_output_target(output: &Path, source: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(output) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(DiffError::Invalid(format!(
+                    "merge output must not be a symbolic link: {}",
+                    output.display()
+                )));
+            }
+            if !metadata.is_dir() {
+                return Err(DiffError::Invalid(format!(
+                    "merge output is not a directory: {}",
+                    output.display()
+                )));
+            }
+            if fs::read_dir(output)?.next().is_some() {
+                return Err(DiffError::Invalid(format!(
+                    "merge output directory must be empty: {}",
+                    output.display()
+                )));
+            }
+            let canonical = output
+                .canonicalize()
+                .map_err(|error| DiffError::Invalid(format!("merge output: {error}")))?;
+            if canonical == source || canonical.starts_with(source) {
+                return Err(DiffError::Invalid(
+                    "patch output must not be inside the source directory".to_string(),
+                ));
+            }
+            return Ok(canonical);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(DiffError::Invalid(format!(
+                "merge output {}: {error}",
+                output.display()
+            )));
+        }
+    }
+    let absolute = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(output)
+    };
+    let mut tail = Vec::new();
+    let mut cursor = absolute.as_path();
+    loop {
+        if cursor.exists() {
+            let mut resolved = cursor
+                .canonicalize()
+                .map_err(|error| DiffError::Invalid(format!("merge output: {error}")))?;
+            for component in tail.iter().rev() {
+                resolved.push(component);
+            }
+            if resolved == source || resolved.starts_with(source) {
+                return Err(DiffError::Invalid(
+                    "patch output must not be inside the source directory".to_string(),
+                ));
+            }
+            return Ok(resolved);
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => {
+                return Err(DiffError::Invalid(format!(
+                    "merge output: invalid path {}",
+                    output.display()
+                )));
+            }
+        }
+    }
+}
+
+fn prune_empty_parents(root: &Path, deleted: &Path) {
+    let mut current = deleted.parent();
+    while let Some(path) = current {
+        if path == root || fs::remove_dir(path).is_err() {
+            break;
+        }
+        current = path.parent();
+    }
 }
 
 fn canonical_dir(path: &Path, label: &str) -> Result<PathBuf> {
@@ -310,10 +544,7 @@ fn safe_relative_path(path: &str) -> bool {
     if first_bytes.len() >= 2 && first_bytes[1] == b':' && first_bytes[0].is_ascii_alphabetic() {
         return false;
     }
-    if first.is_empty() || first == "." || first == ".." {
-        return false;
-    }
-    if !parts.all(|part| !part.is_empty() && part != "." && part != "..") {
+    if !safe_path_component(first) || !parts.all(safe_path_component) {
         return false;
     }
     // Windows path components also carry prefixes/root markers that a plain
@@ -329,6 +560,30 @@ fn safe_relative_path(path: &str) -> bool {
         }
     }
     true
+}
+
+fn safe_path_component(component: &str) -> bool {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.chars().any(char::is_control)
+        || component.ends_with(' ')
+        || component.ends_with('.')
+    {
+        return false;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let bytes = upper.as_bytes();
+    !(bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3]))
 }
 
 fn safe_archive_entry(entry: &str) -> bool {

@@ -214,4 +214,232 @@ fn patch_roundtrip() {
     let patch = create_patch(old, new).unwrap();
     let restored = apply_patch(old, &patch).unwrap();
     assert_eq!(restored, new);
+
+    let empty = create_patch(b"old", b"").unwrap();
+    assert_eq!(apply_patch(b"old", &empty).unwrap(), b"");
+}
+
+fn bsdiff_record(mix_len: u64, copy_len: u64, seek: i64) -> Vec<u8> {
+    let mut record = Vec::new();
+    record.extend_from_slice(&mix_len.to_le_bytes());
+    record.extend_from_slice(&copy_len.to_le_bytes());
+    if seek < 0 {
+        let raw = seek.unsigned_abs() | (1u64 << 63);
+        record.extend_from_slice(&raw.to_le_bytes());
+    } else {
+        record.extend_from_slice(&(seek as u64).to_le_bytes());
+    }
+    record
+}
+
+#[test]
+fn bsdiff_rejects_malformed_records_and_bounds_output() {
+    assert_eq!(apply_patch(b"old", b"").unwrap(), b"");
+    assert!(apply_patch(b"old", &[0u8; 23]).is_err());
+    assert!(apply_patch(b"old", &bsdiff_record(5, 0, 0)).is_err());
+    let mut too_long_old = bsdiff_record(4, 0, 0);
+    too_long_old.extend_from_slice(&[0u8; 4]);
+    assert!(apply_patch(b"old", &too_long_old).is_err());
+    assert!(apply_patch(b"old", &bsdiff_record(0, 0, -1)).is_err());
+    let mut huge_record = bsdiff_record(u64::MAX, 1, 0);
+    huge_record.extend_from_slice(&[0u8; 4]);
+    assert!(apply_patch(b"old", &huge_record).is_err());
+}
+
+#[test]
+fn hdiff_rejects_varint_overflow_and_trailing_bytes() {
+    let overflow = [
+        0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+    ];
+    let mut position = 0;
+    assert!(read_hdiff_varint(&overflow, &mut position).is_err());
+
+    let mut encoded = Vec::new();
+    write_hdiff_varint(&mut encoded, usize::MAX);
+    let mut position = 0;
+    assert_eq!(
+        read_hdiff_varint(&encoded, &mut position).unwrap(),
+        usize::MAX
+    );
+
+    let mut patch = create_pure_hdiff(b"old", b"new");
+    patch.push(0);
+    assert!(!is_pure_hdiff(&patch));
+    assert!(apply_pure_hdiff(b"old", &patch).is_err());
+}
+
+#[test]
+fn hdiff_rejects_oversized_declarations() {
+    let mut oversized_new = b"HDIFF13&\0".to_vec();
+    write_hdiff_varint(&mut oversized_new, MAX_HDIFF_SIZE + 1);
+    write_hdiff_varint(&mut oversized_new, 0);
+    write_hdiff_varint(&mut oversized_new, 0);
+    for _ in 0..8 {
+        write_hdiff_varint(&mut oversized_new, 0);
+    }
+    assert!(apply_pure_hdiff(&[], &oversized_new).is_err());
+
+    let mut too_many_covers = b"HDIFF13&\0".to_vec();
+    write_hdiff_varint(&mut too_many_covers, 0);
+    write_hdiff_varint(&mut too_many_covers, 0);
+    write_hdiff_varint(&mut too_many_covers, 5);
+    for _ in 0..8 {
+        write_hdiff_varint(&mut too_many_covers, 0);
+    }
+    assert!(apply_pure_hdiff(&[], &too_many_covers).is_err());
+}
+
+#[test]
+fn directory_checksum_mismatches_and_corruption_are_rejected() {
+    let workspace = tempfile::tempdir().unwrap();
+    let old = workspace.path().join("old");
+    let new = workspace.path().join("new");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(old.join("keep.txt"), b"old").unwrap();
+    std::fs::write(new.join("keep.txt"), b"new").unwrap();
+    std::fs::write(old.join("same.txt"), b"same").unwrap();
+    std::fs::write(new.join("same.txt"), b"same").unwrap();
+    let patch = create_pure_dir_hdiff(&old, &new).unwrap();
+    let checksum_start = dir_patch_checksum_start(&patch);
+
+    for offset in [0usize, 8, 16, 24] {
+        let mut corrupted = patch.clone();
+        corrupted[checksum_start + offset] ^= 0x01;
+        let out = workspace.path().join(format!("out-checksum-{offset}"));
+        let error = apply_pure_dir_hdiff(&old, &corrupted, &out).unwrap_err();
+        assert!(
+            error.to_string().contains("checksum mismatch"),
+            "{offset}: {error}"
+        );
+        assert!(!out.exists(), "{offset}");
+    }
+
+    let mut corrupted_payload = patch.clone();
+    let last = corrupted_payload.len() - 1;
+    corrupted_payload[last] ^= 0x01;
+    let out = workspace.path().join("out-payload");
+    let error = apply_pure_dir_hdiff(&old, &corrupted_payload, &out).unwrap_err();
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn directory_patch_rejects_unsafe_or_conflicting_paths_without_output() {
+    let workspace = tempfile::tempdir().unwrap();
+    let old = workspace.path().join("old");
+    std::fs::create_dir_all(&old).unwrap();
+
+    let unsafe_patch = build_test_dir_patch(&["../evil"], &[1], &[3], b"abc");
+    let out = workspace.path().join("out-unsafe");
+    let error = apply_pure_dir_hdiff(&old, &unsafe_patch, &out).unwrap_err();
+    assert!(
+        error.to_string().contains("unsafe directory patch path"),
+        "{error}"
+    );
+    assert!(!out.exists());
+
+    let duplicate_patch = build_test_dir_patch(&["dup.txt", "dup.txt"], &[1], &[3], b"abc");
+    let out = workspace.path().join("out-duplicate");
+    let error = apply_pure_dir_hdiff(&old, &duplicate_patch, &out).unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate directory patch path"),
+        "{error}"
+    );
+    assert!(!out.exists());
+
+    let conflict_patch = build_test_dir_patch(&["a", "a/b"], &[1], &[2], b"ab");
+    let out = workspace.path().join("out-conflict");
+    let error = apply_pure_dir_hdiff(&old, &conflict_patch, &out).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting directory patch path"),
+        "{error}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn directory_patch_rejects_huge_path_counts_and_index_overflow() {
+    let mut position = 0;
+    assert!(read_c_strings(&[0u8], &mut position, usize::MAX, 1).is_err());
+
+    let mut increments = Vec::new();
+    write_hdiff_varint(&mut increments, 1);
+    write_hdiff_varint(&mut increments, usize::MAX);
+    let mut position = 0;
+    assert!(read_inc_list(&increments, &mut position, 2, 10).is_err());
+}
+
+fn dir_patch_checksum_start(patch: &[u8]) -> usize {
+    let mut position = b"HDIFF19".len();
+    assert_eq!(patch.get(position), Some(&b'&'));
+    position += 1;
+    let compress_end = patch[position..]
+        .iter()
+        .position(|byte| *byte == b'&')
+        .unwrap()
+        + position;
+    position = compress_end + 1;
+    let checksum_end = patch[position..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap()
+        + position;
+    position = checksum_end + 1;
+    for _ in 0..19 {
+        read_hdiff_varint(patch, &mut position).unwrap();
+    }
+    position
+}
+
+fn build_test_dir_patch(
+    new_paths: &[&str],
+    new_ref_list: &[usize],
+    new_ref_sizes: &[usize],
+    new_stream: &[u8],
+) -> Vec<u8> {
+    let new_path_sum_size = 1 + new_paths.iter().map(|path| path.len() + 1).sum::<usize>();
+    let mut head = vec![0u8, 0u8]; // old root and new root
+    for path in new_paths {
+        head.extend_from_slice(path.as_bytes());
+        head.push(0);
+    }
+    pack_hdiff_inc_list(&mut head, new_ref_list.iter().copied());
+    for size in new_ref_sizes {
+        write_hdiff_varint(&mut head, *size);
+    }
+    let hdiff = create_pure_hdiff(&[], new_stream);
+    let mut patch = b"HDIFF19&&fadler64\0".to_vec();
+    write_hdiff_varint(&mut patch, 1);
+    write_hdiff_varint(&mut patch, 1);
+    write_hdiff_varint(&mut patch, 1); // old root
+    write_hdiff_varint(&mut patch, 1);
+    write_hdiff_varint(&mut patch, new_paths.len() + 1);
+    write_hdiff_varint(&mut patch, new_path_sum_size);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, new_ref_list.len());
+    write_hdiff_varint(&mut patch, new_stream.len());
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, head.len());
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 8);
+    write_fadler64(&mut patch, &[]);
+    write_fadler64(&mut patch, new_stream);
+    write_fadler64(&mut patch, &[]);
+    let checksum_offset = patch.len();
+    patch.extend_from_slice(&[0u8; 8]);
+    let checksum_start = patch.len();
+    patch.extend_from_slice(&head);
+    patch.extend_from_slice(&hdiff);
+    let checksum = fadler64(&patch[checksum_start..]);
+    patch[checksum_offset..checksum_offset + 8].copy_from_slice(&checksum.to_le_bytes());
+    patch
 }

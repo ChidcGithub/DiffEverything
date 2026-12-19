@@ -2,6 +2,9 @@ use crate::error::{DiffError, Result};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+const MAX_HDIFF_SIZE: usize = 1024 * 1024 * 1024;
+const MAX_HDIFF_DIR_ENTRIES: usize = 1_000_000;
+
 pub fn create_patch(old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
     let mut patch = Vec::new();
     bsdiff::diff(old, new, &mut patch).map_err(DiffError::Io)?;
@@ -9,10 +12,91 @@ pub fn create_patch(old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn apply_patch(old: &[u8], patch: &[u8]) -> Result<Vec<u8>> {
+    let new_size = validate_bsdiff_patch(old.len(), patch)?;
     let mut output = Vec::new();
     let mut reader = patch;
-    bsdiff::patch(old, &mut reader, &mut output).map_err(DiffError::Io)?;
+    bsdiff::patch(old, &mut reader, &mut output)
+        .map_err(|error| DiffError::Invalid(format!("invalid bsdiff patch: {error}")))?;
+    if output.len() != new_size {
+        return Err(DiffError::Invalid(format!(
+            "bsdiff output size {} does not match patch records {new_size}",
+            output.len()
+        )));
+    }
     Ok(output)
+}
+
+fn validate_bsdiff_patch(old_len: usize, patch: &[u8]) -> Result<usize> {
+    let mut position = 0usize;
+    let mut old_position = 0usize;
+    let mut new_size = 0usize;
+    while position < patch.len() {
+        let record = patch
+            .get(position..position + 24)
+            .ok_or_else(|| DiffError::Invalid("truncated bsdiff control record".to_string()))?;
+        position += 24;
+        let mix_len = bsdiff_length(&record[0..8], "mix length")?;
+        let copy_len = bsdiff_length(&record[8..16], "literal length")?;
+        let seek = bsdiff_offset(&record[16..24])?;
+        let old_end = old_position
+            .checked_add(mix_len)
+            .ok_or_else(|| DiffError::Invalid("bsdiff old position overflow".to_string()))?;
+        if old_end > old_len {
+            return Err(DiffError::Invalid(
+                "bsdiff patch reads past the end of the old data".to_string(),
+            ));
+        }
+        let data_len = mix_len
+            .checked_add(copy_len)
+            .ok_or_else(|| DiffError::Invalid("bsdiff record size overflow".to_string()))?;
+        let next = position
+            .checked_add(data_len)
+            .ok_or_else(|| DiffError::Invalid("bsdiff record size overflow".to_string()))?;
+        if next > patch.len() {
+            return Err(DiffError::Invalid(
+                "bsdiff control record exceeds the patch file".to_string(),
+            ));
+        }
+        new_size = new_size
+            .checked_add(data_len)
+            .ok_or_else(|| DiffError::Invalid("bsdiff output size overflow".to_string()))?;
+        if new_size > MAX_HDIFF_SIZE {
+            return Err(DiffError::Invalid(format!(
+                "bsdiff output size {new_size} exceeds the {MAX_HDIFF_SIZE} byte limit"
+            )));
+        }
+        position = next;
+        let old_end = i64::try_from(old_end)
+            .map_err(|_| DiffError::Invalid("bsdiff old position overflow".to_string()))?;
+        let next_old = old_end
+            .checked_add(seek)
+            .ok_or_else(|| DiffError::Invalid("bsdiff seek overflow".to_string()))?;
+        old_position = usize::try_from(next_old).map_err(|_| {
+            DiffError::Invalid("bsdiff seek moved the old position out of range".to_string())
+        })?;
+    }
+    Ok(new_size)
+}
+
+fn bsdiff_length(bytes: &[u8], label: &str) -> Result<usize> {
+    let raw: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| DiffError::Invalid("truncated bsdiff control record".to_string()))?;
+    usize::try_from(u64::from_le_bytes(raw))
+        .map_err(|_| DiffError::Invalid(format!("bsdiff {label} does not fit in usize")))
+}
+
+fn bsdiff_offset(bytes: &[u8]) -> Result<i64> {
+    let raw: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| DiffError::Invalid("truncated bsdiff control record".to_string()))?;
+    let raw = u64::from_le_bytes(raw);
+    if raw & (1u64 << 63) == 0 {
+        i64::try_from(raw)
+            .map_err(|_| DiffError::Invalid("bsdiff seek value is too large".to_string()))
+    } else {
+        Ok(-((raw & !(1u64 << 63)) as i64))
+    }
 }
 
 /// Create a valid uncompressed HDIFF13 patch with a single cover for the
@@ -339,14 +423,34 @@ const FAST_ADLER64_TABLE: [u32; 256] = [
     0x9e290dc5, 0xdae6bc72, 0xb64afb06, 0x5198300d, 0x42d6d3f1, 0x08007323, 0x8cf682e4, 0xa1606c21,
 ];
 
-fn fadler64(data: &[u8]) -> u64 {
-    let mut adler = 1u32;
-    let mut sum = 0u32;
-    for byte in data {
-        adler = adler.wrapping_add(FAST_ADLER64_TABLE[usize::from(*byte)]);
-        sum = sum.wrapping_add(adler);
+struct Fadler64 {
+    adler: u32,
+    sum: u32,
+}
+
+impl Fadler64 {
+    fn new() -> Self {
+        Self { adler: 1, sum: 0 }
     }
-    (u64::from(sum) << 32) | u64::from(adler)
+
+    fn update(&mut self, data: &[u8]) {
+        for byte in data {
+            self.adler = self
+                .adler
+                .wrapping_add(FAST_ADLER64_TABLE[usize::from(*byte)]);
+            self.sum = self.sum.wrapping_add(self.adler);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        (u64::from(self.sum) << 32) | u64::from(self.adler)
+    }
+}
+
+fn fadler64(data: &[u8]) -> u64 {
+    let mut hasher = Fadler64::new();
+    hasher.update(data);
+    hasher.finish()
 }
 
 fn write_fadler64(out: &mut Vec<u8>, data: &[u8]) {
@@ -401,8 +505,16 @@ fn pack_hdiff_inc_list(out: &mut Vec<u8>, values: impl Iterator<Item = usize>) {
     }
 }
 
-/// Apply an HDIFF19 directory patch. Uncompressed and zstd-compressed heads
-/// are supported; checksums are skipped rather than verified.
+#[derive(Debug, Clone, Copy)]
+struct DirChecksums {
+    old_ref: u64,
+    new_ref: u64,
+    same_file: u64,
+    diff: u64,
+}
+
+/// Apply an HDIFF19 directory patch. Uncompressed and compressed heads are
+/// supported, and fadler64 checksums are verified when present.
 pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Result<()> {
     if !patch.starts_with(b"HDIFF19&") {
         return Err(DiffError::Invalid(
@@ -417,7 +529,7 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     }
     position += 1;
     let compress_type = read_type_until(patch, &mut position, b'&')?;
-    let _checksum_type = read_type_until(patch, &mut position, 0)?;
+    let checksum_type = read_type_until(patch, &mut position, 0)?;
 
     let old_is_dir = read_hdiff_varint(patch, &mut position)?;
     let new_is_dir = read_hdiff_varint(patch, &mut position)?;
@@ -426,8 +538,6 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
             "directory patch targets a non-directory path".to_string(),
         ));
     }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|error| DiffError::Invalid(format!("{}: {error}", out_dir.display())))?;
     let old_path_count = read_hdiff_varint(patch, &mut position)?;
     let old_path_sum_size = read_hdiff_varint(patch, &mut position)?;
     let new_path_count = read_hdiff_varint(patch, &mut position)?;
@@ -437,7 +547,7 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     let new_ref_count = read_hdiff_varint(patch, &mut position)?;
     let new_ref_size = read_hdiff_varint(patch, &mut position)?;
     let same_pair_count = read_hdiff_varint(patch, &mut position)?;
-    let _same_file_size = read_hdiff_varint(patch, &mut position)?;
+    let same_file_size = read_hdiff_varint(patch, &mut position)?;
     let execute_count = read_hdiff_varint(patch, &mut position)?;
     let private_reserved_size = read_hdiff_varint(patch, &mut position)?;
     let private_extern_size = read_hdiff_varint(patch, &mut position)?;
@@ -445,43 +555,126 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     let head_size = read_hdiff_varint(patch, &mut position)?;
     let head_compressed_size = read_hdiff_varint(patch, &mut position)?;
     let checksum_size = read_hdiff_varint(patch, &mut position)?;
+
+    let verify_fadler64 = match (checksum_type.as_str(), checksum_size) {
+        ("", 0) => false,
+        ("fadler64", 8) => true,
+        ("fadler64", size) => {
+            return Err(DiffError::Invalid(format!(
+                "directory patch fadler64 checksum size {size} is not 8"
+            )));
+        }
+        ("", size) => {
+            return Err(DiffError::Invalid(format!(
+                "directory patch checksum size {size} has no checksum type"
+            )));
+        }
+        (other, _) => {
+            return Err(DiffError::Invalid(format!(
+                "unsupported directory patch checksum type {other:?}"
+            )));
+        }
+    };
+    if head_size > MAX_HDIFF_SIZE {
+        return Err(DiffError::Invalid(format!(
+            "directory patch head size {head_size} exceeds the {MAX_HDIFF_SIZE} byte limit"
+        )));
+    }
+    if head_compressed_size > MAX_HDIFF_SIZE {
+        return Err(DiffError::Invalid(format!(
+            "directory patch compressed head size {head_compressed_size} exceeds the {MAX_HDIFF_SIZE} byte limit"
+        )));
+    }
+
     let checksum_bytes = checksum_size
         .checked_mul(4)
         .ok_or_else(|| DiffError::Invalid("directory patch checksum size overflow".to_string()))?;
-    position = position.checked_add(checksum_bytes).ok_or_else(|| {
+    let checksum_end = position.checked_add(checksum_bytes).ok_or_else(|| {
         DiffError::Invalid("directory patch checksum offset overflow".to_string())
     })?;
+    let checksum_slice = patch
+        .get(position..checksum_end)
+        .ok_or_else(|| DiffError::Invalid("truncated directory patch checksums".to_string()))?;
+    let checksums = if verify_fadler64 {
+        if checksum_slice.len() != 32 {
+            return Err(DiffError::Invalid(
+                "directory patch checksums are truncated".to_string(),
+            ));
+        }
+        Some(DirChecksums {
+            old_ref: read_fadler64_wire(&checksum_slice[0..8])?,
+            new_ref: read_fadler64_wire(&checksum_slice[8..16])?,
+            same_file: read_fadler64_wire(&checksum_slice[16..24])?,
+            diff: read_fadler64_wire(&checksum_slice[24..32])?,
+        })
+    } else {
+        None
+    };
+    let checksum_start = checksum_end;
+    if let Some(checksums) = checksums {
+        let diff_checksum = fadler64(&patch[checksum_start..]);
+        if diff_checksum != checksums.diff {
+            return Err(DiffError::Invalid(
+                "directory patch diff checksum mismatch".to_string(),
+            ));
+        }
+    }
+
     let head_wire_size = if head_compressed_size > 0 {
         head_compressed_size
     } else {
         head_size
     };
-    let head_end = position
+    let head_end = checksum_start
         .checked_add(head_wire_size)
         .ok_or_else(|| DiffError::Invalid("directory patch head is too large".to_string()))?;
     let head_wire = patch
-        .get(position..head_end)
+        .get(checksum_start..head_end)
         .ok_or_else(|| DiffError::Invalid("truncated directory patch head".to_string()))?;
-    let head_storage = if head_compressed_size > 0 {
+    let decoded_head = if head_compressed_size > 0 {
         let decompressed = decompress_hdiff_buffer(&compress_type, head_wire, head_size)?;
         if decompressed.len() != head_size {
             return Err(DiffError::Invalid(
                 "directory patch head size mismatch".to_string(),
             ));
         }
-        decompressed
+        Some(decompressed)
     } else {
-        head_wire.to_vec()
+        None
     };
-    let head = head_storage.as_slice();
-    position = head_end;
-    let hdiff_start = position
+    let head = decoded_head.as_deref().unwrap_or(head_wire);
+    let hdiff_start = head_end
         .checked_add(private_extern_size)
         .and_then(|value| value.checked_add(extern_size))
         .ok_or_else(|| DiffError::Invalid("directory patch offsets overflow".to_string()))?;
     let hdiff = patch
         .get(hdiff_start..)
         .ok_or_else(|| DiffError::Invalid("truncated directory patch data".to_string()))?;
+
+    if old_path_count > MAX_HDIFF_DIR_ENTRIES || new_path_count > MAX_HDIFF_DIR_ENTRIES {
+        return Err(DiffError::Invalid(format!(
+            "directory patch has more than {MAX_HDIFF_DIR_ENTRIES} path entries"
+        )));
+    }
+    if old_path_count > old_path_sum_size || new_path_count > new_path_sum_size {
+        return Err(DiffError::Invalid(
+            "directory patch path count exceeds path data".to_string(),
+        ));
+    }
+    if old_path_sum_size > head.len() || new_path_sum_size > head.len() {
+        return Err(DiffError::Invalid(
+            "directory patch path list exceeds head data".to_string(),
+        ));
+    }
+    if old_ref_count > old_path_count
+        || new_ref_count > new_path_count
+        || same_pair_count > new_path_count
+        || execute_count > new_path_count
+    {
+        return Err(DiffError::Invalid(
+            "directory patch list count exceeds path count".to_string(),
+        ));
+    }
 
     let mut head_position = 0usize;
     let old_paths = read_c_strings(head, &mut head_position, old_path_count, old_path_sum_size)?;
@@ -494,20 +687,111 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     }
     let same_pairs = read_same_pairs(head, &mut head_position, same_pair_count)?;
     let _execute_list = read_inc_list(head, &mut head_position, execute_count, new_path_count)?;
-    if head_position + private_reserved_size > head.len() {
+    let private_end = head_position
+        .checked_add(private_reserved_size)
+        .ok_or_else(|| DiffError::Invalid("directory patch private size overflow".to_string()))?;
+    if private_end > head.len() {
         return Err(DiffError::Invalid(
             "truncated directory patch private data".to_string(),
         ));
     }
 
-    let mut old_ref_stream = Vec::new();
+    let old_normalized = normalize_path_list(&old_paths, "old")?;
+    let new_normalized = normalize_path_list(&new_paths, "new")?;
+    validate_new_path_conflicts(&new_paths, &new_normalized)?;
+
+    let mut same_new_to_old = std::collections::BTreeMap::new();
+    for (new_index, old_index) in same_pairs {
+        if new_index == 0
+            || new_index >= new_path_count
+            || old_index == 0
+            || old_index >= old_path_count
+        {
+            return Err(DiffError::Invalid(
+                "same-file pair index out of range".to_string(),
+            ));
+        }
+        if new_normalized[new_index].is_none() || new_paths[new_index].ends_with('/') {
+            return Err(DiffError::Invalid(
+                "same-file pair targets a non-file new path".to_string(),
+            ));
+        }
+        if old_normalized[old_index].is_none() || old_paths[old_index].ends_with('/') {
+            return Err(DiffError::Invalid(
+                "same-file pair targets a non-file old path".to_string(),
+            ));
+        }
+        if same_new_to_old.insert(new_index, old_index).is_some() {
+            return Err(DiffError::Invalid(
+                "duplicate same-file pair for new path".to_string(),
+            ));
+        }
+    }
+
+    let mut old_ref_paths = Vec::with_capacity(old_ref_list.len());
     for index in old_ref_list {
-        let relative = old_paths
+        let Some(key) = old_normalized.get(index).and_then(|path| path.as_ref()) else {
+            return Err(DiffError::Invalid(
+                "old reference index out of range".to_string(),
+            ));
+        };
+        if old_paths
             .get(index)
-            .ok_or_else(|| DiffError::Invalid("old reference index out of range".to_string()))?;
-        let path = safe_join(old_dir, relative)?;
+            .is_none_or(|path| path.is_empty() || path.ends_with('/'))
+        {
+            return Err(DiffError::Invalid(
+                "old reference path is not a file".to_string(),
+            ));
+        }
+        old_ref_paths.push(join_normalized(old_dir, key));
+    }
+
+    let mut ref_offsets = std::collections::BTreeMap::new();
+    let mut offset = 0usize;
+    for (index, size) in new_ref_list.iter().zip(new_ref_sizes.iter()) {
+        if *index == 0 || *index >= new_path_count {
+            return Err(DiffError::Invalid(
+                "new reference index out of range".to_string(),
+            ));
+        }
+        if new_normalized[*index].is_none() || new_paths[*index].ends_with('/') {
+            return Err(DiffError::Invalid(
+                "new reference path is not a file".to_string(),
+            ));
+        }
+        if same_new_to_old.contains_key(index) {
+            return Err(DiffError::Invalid(
+                "new path is both a reference file and a same-file pair".to_string(),
+            ));
+        }
+        if ref_offsets.insert(*index, (offset, *size)).is_some() {
+            return Err(DiffError::Invalid(
+                "duplicate new reference index".to_string(),
+            ));
+        }
+        offset = offset
+            .checked_add(*size)
+            .ok_or_else(|| DiffError::Invalid("new reference size overflow".to_string()))?;
+    }
+    if offset != new_ref_size {
+        return Err(DiffError::Invalid(format!(
+            "new reference stream size mismatch: {offset} != {new_ref_size}"
+        )));
+    }
+
+    let mut old_ref_stream = Vec::new();
+    for path in old_ref_paths {
         let data = std::fs::read(&path)
             .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+        let new_len = old_ref_stream
+            .len()
+            .checked_add(data.len())
+            .ok_or_else(|| DiffError::Invalid("old reference stream size overflow".to_string()))?;
+        if new_len > old_ref_size {
+            return Err(DiffError::Invalid(format!(
+                "old reference stream size mismatch: {new_len} > {old_ref_size}"
+            )));
+        }
         old_ref_stream.extend_from_slice(&data);
     }
     if old_ref_stream.len() != old_ref_size {
@@ -523,59 +807,205 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
             new_ref_stream.len()
         )));
     }
-
-    let mut same_new_to_old = std::collections::BTreeMap::new();
-    for (new_index, old_index) in same_pairs {
-        if new_index >= new_path_count || old_index >= old_path_count {
+    if let Some(checksums) = checksums {
+        if fadler64(&old_ref_stream) != checksums.old_ref {
             return Err(DiffError::Invalid(
-                "same-file pair index out of range".to_string(),
+                "old reference stream checksum mismatch".to_string(),
             ));
         }
-        same_new_to_old.insert(new_index, old_index);
-    }
-    let mut ref_offsets = std::collections::BTreeMap::new();
-    let mut offset = 0usize;
-    for (index, size) in new_ref_list.iter().zip(new_ref_sizes.iter()) {
-        ref_offsets.insert(*index, (offset, *size));
-        offset += *size;
+        if fadler64(&new_ref_stream) != checksums.new_ref {
+            return Err(DiffError::Invalid(
+                "new reference stream checksum mismatch".to_string(),
+            ));
+        }
     }
 
-    for (index, relative) in new_paths.iter().enumerate() {
+    let mut same_hasher = Fadler64::new();
+    let mut same_total = 0usize;
+    for old_index in same_new_to_old.values() {
+        let key = old_normalized[*old_index]
+            .as_ref()
+            .ok_or_else(|| DiffError::Invalid("same-file old path is missing".to_string()))?;
+        let path = join_normalized(old_dir, key);
+        let data = std::fs::read(&path)
+            .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+        same_total = same_total
+            .checked_add(data.len())
+            .ok_or_else(|| DiffError::Invalid("same-file stream size overflow".to_string()))?;
+        same_hasher.update(&data);
+    }
+    if same_total != same_file_size {
+        return Err(DiffError::Invalid(format!(
+            "same-file stream size mismatch: {same_total} != {same_file_size}"
+        )));
+    }
+    if let Some(checksums) = checksums
+        && same_hasher.finish() != checksums.same_file
+    {
+        return Err(DiffError::Invalid(
+            "same-file stream checksum mismatch".to_string(),
+        ));
+    }
+
+    validate_empty_output_dir(out_dir)?;
+    let output_existed = out_dir.exists();
+    let result = (|| -> Result<()> {
+        std::fs::create_dir_all(out_dir)
+            .map_err(|error| DiffError::Invalid(format!("{}: {error}", out_dir.display())))?;
+        for (index, relative) in new_paths.iter().enumerate() {
+            if new_normalized[index].is_none() {
+                continue;
+            }
+            let path = safe_join(out_dir, relative)?;
+            if relative.ends_with('/') {
+                std::fs::create_dir_all(&path)
+                    .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    DiffError::Invalid(format!("{}: {error}", parent.display()))
+                })?;
+            }
+            if let Some(old_index) = same_new_to_old.get(&index) {
+                let old_key = old_normalized[*old_index].as_ref().ok_or_else(|| {
+                    DiffError::Invalid("same-file old path is missing".to_string())
+                })?;
+                let old_path = join_normalized(old_dir, old_key);
+                let data = std::fs::read(&old_path).map_err(|error| {
+                    DiffError::Invalid(format!("{}: {error}", old_path.display()))
+                })?;
+                std::fs::write(&path, data)
+                    .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+            } else if let Some((offset, size)) = ref_offsets.get(&index) {
+                let end = offset.checked_add(*size).ok_or_else(|| {
+                    DiffError::Invalid("new reference offset overflow".to_string())
+                })?;
+                let data = new_ref_stream.get(*offset..end).ok_or_else(|| {
+                    DiffError::Invalid("new reference stream is truncated".to_string())
+                })?;
+                std::fs::write(&path, data)
+                    .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+            } else {
+                std::fs::write(&path, [])
+                    .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        cleanup_output_dir(out_dir, output_existed);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn read_fadler64_wire(bytes: &[u8]) -> Result<u64> {
+    let raw: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| DiffError::Invalid("truncated fadler64 checksum".to_string()))?;
+    Ok(u64::from_le_bytes(raw))
+}
+
+fn normalize_path_list(paths: &[String], label: &str) -> Result<Vec<Option<String>>> {
+    let mut normalized = Vec::with_capacity(paths.len());
+    for relative in paths {
         if relative.is_empty() {
-            continue;
-        }
-        let path = safe_join(out_dir, relative)?;
-        if relative.ends_with('/') {
-            std::fs::create_dir_all(&path)
-                .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| DiffError::Invalid(format!("{}: {error}", parent.display())))?;
-        }
-        if let Some(old_index) = same_new_to_old.get(&index) {
-            let old_relative = old_paths.get(*old_index).ok_or_else(|| {
-                DiffError::Invalid("same-file old path index out of range".to_string())
-            })?;
-            let old_path = safe_join(old_dir, old_relative)?;
-            let data = std::fs::read(&old_path)
-                .map_err(|error| DiffError::Invalid(format!("{}: {error}", old_path.display())))?;
-            std::fs::write(&path, data)
-                .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
-        } else if let Some((offset, size)) = ref_offsets.get(&index) {
-            let end = offset.saturating_add(*size);
-            let data = new_ref_stream.get(*offset..end).ok_or_else(|| {
-                DiffError::Invalid("new reference stream is truncated".to_string())
-            })?;
-            std::fs::write(&path, data)
-                .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+            normalized.push(None);
         } else {
-            std::fs::write(&path, [])
-                .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+            let path = normalize_hdiff_path(relative).map_err(|error| {
+                DiffError::Invalid(format!("invalid {label} directory patch path: {error}"))
+            })?;
+            normalized.push(Some(path));
+        }
+    }
+    Ok(normalized)
+}
+
+fn validate_new_path_conflicts(
+    new_paths: &[String],
+    new_normalized: &[Option<String>],
+) -> Result<()> {
+    let mut kinds: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    for (index, relative) in new_paths.iter().enumerate() {
+        let Some(key) = &new_normalized[index] else {
+            continue;
+        };
+        if kinds.insert(key.clone(), relative.ends_with('/')).is_some() {
+            return Err(DiffError::Invalid(format!(
+                "duplicate directory patch path: {relative:?}"
+            )));
+        }
+    }
+    for key in kinds.keys() {
+        let parts: Vec<&str> = key.split('/').collect();
+        let mut prefix = String::new();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if let Some(is_dir) = kinds.get(&prefix)
+                && !*is_dir
+            {
+                return Err(DiffError::Invalid(format!(
+                    "conflicting directory patch path: {key:?}"
+                )));
+            }
         }
     }
     Ok(())
+}
+
+fn validate_empty_output_dir(out_dir: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(out_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(DiffError::Invalid(format!(
+                "{}: {error}",
+                out_dir.display()
+            )));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(DiffError::Invalid(format!(
+            "directory patch output must not be a symbolic link: {}",
+            out_dir.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(DiffError::Invalid(format!(
+            "directory patch output is not a directory: {}",
+            out_dir.display()
+        )));
+    }
+    let mut entries = std::fs::read_dir(out_dir)
+        .map_err(|error| DiffError::Invalid(format!("{}: {error}", out_dir.display())))?;
+    if entries.next().is_some() {
+        return Err(DiffError::Invalid(format!(
+            "directory patch output directory must be empty: {}",
+            out_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn cleanup_output_dir(out_dir: &Path, existed: bool) {
+    if !existed {
+        let _ = std::fs::remove_dir_all(out_dir);
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(out_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 fn read_type_until(bytes: &[u8], position: &mut usize, terminator: u8) -> Result<String> {
@@ -603,6 +1033,11 @@ fn read_c_strings(
     let block = bytes
         .get(start..end)
         .ok_or_else(|| DiffError::Invalid("truncated directory path list".to_string()))?;
+    if count > expected_size || count > MAX_HDIFF_DIR_ENTRIES {
+        return Err(DiffError::Invalid(
+            "directory path count exceeds path list size".to_string(),
+        ));
+    }
     *position = end;
     let mut names = Vec::with_capacity(count);
     let mut cursor = 0usize;
@@ -611,9 +1046,16 @@ fn read_c_strings(
             .iter()
             .position(|byte| *byte == 0)
             .ok_or_else(|| DiffError::Invalid("unterminated directory path".to_string()))?;
-        let name = String::from_utf8_lossy(&block[cursor..cursor + terminator]).into_owned();
+        let name = std::str::from_utf8(&block[cursor..cursor + terminator])
+            .map_err(|_| DiffError::Invalid("directory patch path is not valid UTF-8".to_string()))?
+            .to_owned();
         names.push(name);
         cursor += terminator + 1;
+    }
+    if cursor != block.len() {
+        return Err(DiffError::Invalid(
+            "directory patch path list size mismatch".to_string(),
+        ));
     }
     Ok(names)
 }
@@ -624,17 +1066,29 @@ fn read_inc_list(
     count: usize,
     limit: usize,
 ) -> Result<Vec<usize>> {
+    if count > limit {
+        return Err(DiffError::Invalid(
+            "directory path index out of range".to_string(),
+        ));
+    }
     let mut values = Vec::with_capacity(count);
-    let mut previous = usize::MAX;
+    let mut previous: Option<usize> = None;
     for _ in 0..count {
         let increment = read_hdiff_varint(bytes, position)?;
-        previous = previous.wrapping_add(1).wrapping_add(increment);
-        if previous >= limit {
+        let value = match previous {
+            None => increment,
+            Some(previous) => previous
+                .checked_add(1)
+                .and_then(|value| value.checked_add(increment))
+                .ok_or_else(|| DiffError::Invalid("directory path index overflow".to_string()))?,
+        };
+        if value >= limit {
             return Err(DiffError::Invalid(
                 "directory path index out of range".to_string(),
             ));
         }
-        values.push(previous);
+        values.push(value);
+        previous = Some(value);
     }
     Ok(values)
 }
@@ -645,37 +1099,106 @@ fn read_same_pairs(
     count: usize,
 ) -> Result<Vec<(usize, usize)>> {
     let mut pairs = Vec::with_capacity(count);
-    let mut previous_new = usize::MAX;
-    let mut previous_old = usize::MAX;
+    let mut previous_new: Option<usize> = None;
+    let mut previous_old: Option<usize> = None;
     for _ in 0..count {
         let increment_new = read_hdiff_varint(bytes, position)?;
-        previous_new = previous_new.wrapping_add(1).wrapping_add(increment_new);
-        let (increment_old, sign) = read_hdiff_tagged(bytes, position, 1)?;
-        previous_old = if sign == 0 {
-            previous_old.wrapping_add(1).wrapping_add(increment_old)
-        } else {
-            previous_old.wrapping_add(1).wrapping_sub(increment_old)
+        let new_index = match previous_new {
+            None => increment_new,
+            Some(previous) => previous
+                .checked_add(1)
+                .and_then(|value| value.checked_add(increment_new))
+                .ok_or_else(|| DiffError::Invalid("same-file index overflow".to_string()))?,
         };
-        pairs.push((previous_new, previous_old));
+        let (increment_old, sign) = read_hdiff_tagged(bytes, position, 1)?;
+        let old_index = match previous_old {
+            None => {
+                if sign != 0 {
+                    return Err(DiffError::Invalid(
+                        "invalid first same-file old index".to_string(),
+                    ));
+                }
+                increment_old
+            }
+            Some(previous) => {
+                let base = previous
+                    .checked_add(1)
+                    .ok_or_else(|| DiffError::Invalid("same-file index overflow".to_string()))?;
+                if sign == 0 {
+                    base.checked_add(increment_old)
+                } else {
+                    base.checked_sub(increment_old)
+                }
+                .ok_or_else(|| DiffError::Invalid("same-file index overflow".to_string()))?
+            }
+        };
+        pairs.push((new_index, old_index));
+        previous_new = Some(new_index);
+        previous_old = Some(old_index);
     }
     Ok(pairs)
 }
 
-fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
-    let relative = relative.replace('\\', "/");
-    let mut path = PathBuf::from(root);
-    for component in relative.split('/') {
-        if component.is_empty() || component == "." {
-            continue;
-        }
-        if component == ".." || component.contains(':') {
+fn is_windows_reserved_name(component: &str) -> bool {
+    if component.ends_with(' ') || component.ends_with('.') {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3])
+}
+
+fn normalize_hdiff_path(relative: &str) -> Result<String> {
+    let normalized = relative.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return Err(DiffError::Invalid(format!(
+            "unsafe directory patch path: {relative:?}"
+        )));
+    }
+    let trimmed = normalized.strip_suffix('/').unwrap_or(&normalized);
+    if trimmed.is_empty() {
+        return Err(DiffError::Invalid(format!(
+            "unsafe directory patch path: {relative:?}"
+        )));
+    }
+    let mut parts = Vec::new();
+    for component in trimmed.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains(':')
+            || component.chars().any(char::is_control)
+            || is_windows_reserved_name(component)
+        {
             return Err(DiffError::Invalid(format!(
                 "unsafe directory patch path: {relative:?}"
             )));
         }
+        parts.push(component);
+    }
+    Ok(parts.join("/"))
+}
+
+fn join_normalized(root: &Path, normalized: &str) -> PathBuf {
+    let mut path = PathBuf::from(root);
+    for component in normalized.split('/') {
         path.push(component);
     }
-    Ok(path)
+    path
+}
+
+fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
+    let normalized = normalize_hdiff_path(relative)?;
+    Ok(join_normalized(root, &normalized))
 }
 
 fn write_hdiff_varint(out: &mut Vec<u8>, value: usize) {
@@ -758,7 +1281,6 @@ fn parse_hdiff(patch: &[u8]) -> Result<HdiffBuffers> {
     let compressed_new_data_diff_size = read_hdiff_varint(patch, &mut position)?;
     // These sizes drive allocations. A 512-byte patch must not be able to
     // declare a multi-gigabyte output or decoder buffer.
-    const MAX_HDIFF_SIZE: usize = 1024 * 1024 * 1024;
     for (label, size) in [
         ("new size", new_size),
         ("cover", cover_size),
@@ -812,6 +1334,16 @@ fn parse_hdiff(patch: &[u8]) -> Result<HdiffBuffers> {
         compressed_new_data_diff_size,
         new_data_diff_size,
     )?;
+    if position != patch.len() {
+        return Err(DiffError::Invalid(
+            "HDIFF13 patch has trailing data".to_string(),
+        ));
+    }
+    if cover_count > cover_buf.len() / 3 {
+        return Err(DiffError::Invalid(
+            "HDIFF13 cover count exceeds cover data".to_string(),
+        ));
+    }
     Ok(HdiffBuffers {
         new_size,
         old_size,
@@ -927,15 +1459,20 @@ fn read_hdiff_tagged(bytes: &[u8], position: &mut usize, tag_bits: u32) -> Resul
     };
     let mut value = (first as u64) & value_mask;
     let mut continuation = first as u64 & continuation_mask != 0;
+    let mut bytes_read = 1usize;
     while continuation {
+        if bytes_read >= 10 {
+            return Err(DiffError::Invalid("HDIFF13 integer too large".to_string()));
+        }
         let byte = *bytes
             .get(*position)
             .ok_or_else(|| DiffError::Invalid("truncated HDIFF13 integer".to_string()))?;
         *position += 1;
+        bytes_read += 1;
         value = value
-            .checked_shl(7)
-            .ok_or_else(|| DiffError::Invalid("HDIFF13 integer too large".to_string()))?
-            | (byte as u64 & 0x7f);
+            .checked_mul(128)
+            .and_then(|value| value.checked_add(u64::from(byte & 0x7f)))
+            .ok_or_else(|| DiffError::Invalid("HDIFF13 integer too large".to_string()))?;
         continuation = byte & 0x80 != 0;
     }
     usize::try_from(value)
