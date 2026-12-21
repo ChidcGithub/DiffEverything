@@ -41,6 +41,18 @@ pub struct DecompileOptions {
     /// DEX-to-Java path, which headless APK runs may use on their own.
     #[serde(default = "default_true")]
     pub allow_native: bool,
+    /// Embedded DEX-to-Java comparison. Kept separate from `allow_native` so
+    /// `--no-native-disasm` can keep DEX semantic comparison (and
+    /// `--no-dex-decompile` can still disassemble native libraries).
+    #[serde(default = "default_true")]
+    pub allow_dex: bool,
+    /// Show generated DEX classes (`R$*`, synthetic classes) in full instead of
+    /// folding them into a compact summary.
+    #[serde(default)]
+    pub include_dex_generated: bool,
+    /// Exclude generated DEX classes from the comparison entirely.
+    #[serde(default)]
+    pub ignore_dex_generated: bool,
 }
 
 fn default_true() -> bool {
@@ -57,6 +69,9 @@ impl Default for DecompileOptions {
             objdump: None,
             max_lines: default_decompile_max_lines(),
             allow_native: true,
+            allow_dex: true,
+            include_dex_generated: false,
+            ignore_dex_generated: false,
         }
     }
 }
@@ -806,6 +821,20 @@ impl DiffEngine {
         &self.options
     }
 
+    /// True when a structured/change cap was lowered purely for concise display.
+    fn structured_cap_is_display_only(&self) -> bool {
+        self.options
+            .concise_limit
+            .is_some_and(|limit| limit < self.options.max_json_changes)
+    }
+
+    /// True when the hunk/token/tree cap was lowered purely for concise display.
+    fn hunk_cap_is_display_only(&self) -> bool {
+        self.options
+            .concise_limit
+            .is_some_and(|limit| limit <= self.options.max_hunks)
+    }
+
     pub fn compare(&self, left: &Path, right: &Path) -> Result<DiffReport> {
         let started = Instant::now();
         let _mapping = self.proguard_mapping()?;
@@ -875,7 +904,11 @@ impl DiffEngine {
                 self.options.max_hunks,
             );
             disassembly.max_lines = options.max_lines;
-            match crate::disassembly::compare_paths(left, right, &disassembly) {
+            let decompiled = crate::panic_guard::catch_silent(|| {
+                crate::disassembly::compare_paths(left, right, &disassembly)
+            })
+            .unwrap_or_else(|()| Err("native disassembly panicked".to_string()));
+            match decompiled {
                 Ok(decompiled) => report.decompiled = Some(decompiled),
                 Err(error) => report
                     .warnings
@@ -1295,23 +1328,28 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        Some(DiffNode::new(
-            label,
-            status,
-            DiffBody::Tokens(TokenDiff {
-                language: result.language,
-                added_tokens: result.added_tokens,
-                removed_tokens: result.removed_tokens,
-                chunks: result
-                    .chunks
-                    .into_iter()
-                    .map(|chunk| TokenChunk {
-                        tag: chunk.tag,
-                        text: chunk.text,
-                    })
-                    .collect(),
-                truncated: result.truncated,
-            }),
+        let detail_truncated = result.truncated && !self.hunk_cap_is_display_only();
+        Some(mark_truncation(
+            DiffNode::new(
+                label,
+                status,
+                DiffBody::Tokens(TokenDiff {
+                    language: result.language,
+                    added_tokens: result.added_tokens,
+                    removed_tokens: result.removed_tokens,
+                    chunks: result
+                        .chunks
+                        .into_iter()
+                        .map(|chunk| TokenChunk {
+                            tag: chunk.tag,
+                            text: chunk.text,
+                        })
+                        .collect(),
+                    truncated: result.truncated,
+                }),
+            ),
+            false,
+            detail_truncated,
         ))
     }
 
@@ -1454,7 +1492,12 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        Some(DiffNode::new(label, status, DiffBody::Structured(diff)))
+        let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+        Some(mark_truncation(
+            DiffNode::new(label, status, DiffBody::Structured(diff)),
+            false,
+            detail_truncated,
+        ))
     }
 
     fn compare_pdf_ocr(
@@ -1595,27 +1638,32 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        Some(DiffNode::new(
-            label,
-            status,
-            DiffBody::Tree(TreeDiff {
-                language: result.language,
-                added_nodes: result.added_nodes,
-                removed_nodes: result.removed_nodes,
-                modified_nodes: result.modified_nodes,
-                moved_nodes: result.moved_nodes,
-                chunks: result
-                    .chunks
-                    .into_iter()
-                    .map(|chunk| TreeChunk {
-                        tag: chunk.tag,
-                        path: chunk.path,
-                        text: chunk.text,
-                        depth: chunk.depth,
-                    })
-                    .collect(),
-                truncated: result.truncated,
-            }),
+        let detail_truncated = result.truncated && !self.hunk_cap_is_display_only();
+        Some(mark_truncation(
+            DiffNode::new(
+                label,
+                status,
+                DiffBody::Tree(TreeDiff {
+                    language: result.language,
+                    added_nodes: result.added_nodes,
+                    removed_nodes: result.removed_nodes,
+                    modified_nodes: result.modified_nodes,
+                    moved_nodes: result.moved_nodes,
+                    chunks: result
+                        .chunks
+                        .into_iter()
+                        .map(|chunk| TreeChunk {
+                            tag: chunk.tag,
+                            path: chunk.path,
+                            text: chunk.text,
+                            depth: chunk.depth,
+                        })
+                        .collect(),
+                    truncated: result.truncated,
+                }),
+            ),
+            false,
+            detail_truncated,
         ))
     }
 
@@ -1684,7 +1732,12 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        DiffNode::new(label, status, DiffBody::Text(diff))
+        let detail_truncated = diff.truncated && !self.hunk_cap_is_display_only();
+        mark_truncation(
+            DiffNode::new(label, status, DiffBody::Text(diff)),
+            false,
+            detail_truncated,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1734,7 +1787,12 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Structured(diff))
+                let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                mark_truncation(
+                    DiffNode::new(label, status, DiffBody::Structured(diff)),
+                    false,
+                    detail_truncated,
+                )
             }
             (left_result, right_result) => {
                 let reason = left_result
@@ -1771,7 +1829,12 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Structured(diff))
+                let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                mark_truncation(
+                    DiffNode::new(label, status, DiffBody::Structured(diff)),
+                    false,
+                    detail_truncated,
+                )
             }
             (left_result, right_result) => {
                 let reason = left_result
@@ -1826,7 +1889,12 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Structured(diff))
+                let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                mark_truncation(
+                    DiffNode::new(label, status, DiffBody::Structured(diff)),
+                    false,
+                    detail_truncated,
+                )
             }
             (left_result, right_result) => {
                 let reason = left_result
@@ -1843,9 +1911,16 @@ impl DiffEngine {
     }
 
     fn compare_dex_bytes(&self, label: &str, left: &[u8], right: &[u8], ctx: &mut Ctx) -> DiffNode {
-        if self.options.decompile.is_none() {
+        let Some(decompile) = &self.options.decompile else {
             ctx.warn(format!(
                 "{}: DEX decompilation requires --detail full or explicit decompile options; falling back to binary",
+                display_label(label)
+            ));
+            return self.compare_binary_bytes(label, left, right, ctx);
+        };
+        if !decompile.allow_dex {
+            ctx.warn(format!(
+                "{}: DEX decompilation is disabled; falling back to binary",
                 display_label(label)
             ));
             return self.compare_binary_bytes(label, left, right, ctx);
@@ -1860,14 +1935,25 @@ impl DiffEngine {
                 None
             }
         };
-        match crate::diff::dex::compare_dex(
-            left,
-            right,
-            self.options.context,
-            self.options.max_hunks,
-            mapping.as_deref(),
-        ) {
-            Ok(diff) => {
+        let generated = if decompile.ignore_dex_generated {
+            crate::diff::dex::DexGeneratedClasses::Ignore
+        } else if decompile.include_dex_generated {
+            crate::diff::dex::DexGeneratedClasses::Include
+        } else {
+            crate::diff::dex::DexGeneratedClasses::Fold
+        };
+        let result = crate::panic_guard::catch_silent(|| {
+            crate::diff::dex::compare_dex_with_options(
+                left,
+                right,
+                self.options.context,
+                self.options.max_hunks,
+                mapping.as_deref(),
+                crate::diff::dex::DexCompareOptions { generated },
+            )
+        });
+        match result {
+            Ok(Ok(diff)) => {
                 ctx.summary.lines_added += diff.added_lines;
                 ctx.summary.lines_removed += diff.removed_lines;
                 let status = if diff.added_lines == 0 && diff.removed_lines == 0 {
@@ -1875,11 +1961,20 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Text(diff))
+                let detail_truncated = diff.truncated;
+                let node = DiffNode::new(label, status, DiffBody::Text(diff));
+                mark_truncation(node, false, detail_truncated)
             }
-            Err(reason) => {
+            Ok(Err(reason)) => {
                 ctx.warn(format!(
                     "{}: DEX decompilation failed ({reason}); falling back to binary",
+                    display_label(label)
+                ));
+                self.compare_binary_bytes(label, left, right, ctx)
+            }
+            Err(()) => {
+                ctx.warn(format!(
+                    "{}: DEX decompilation panicked; falling back to binary",
                     display_label(label)
                 ));
                 self.compare_binary_bytes(label, left, right, ctx)
@@ -1908,7 +2003,12 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Structured(diff))
+                let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                mark_truncation(
+                    DiffNode::new(label, status, DiffBody::Structured(diff)),
+                    false,
+                    detail_truncated,
+                )
             }
             (left_result, right_result) => {
                 let reason = left_result
@@ -1946,7 +2046,12 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Notebook(diff))
+                let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                mark_truncation(
+                    DiffNode::new(label, status, DiffBody::Notebook(diff)),
+                    false,
+                    detail_truncated,
+                )
             }
             Err(error) => {
                 ctx.warn(format!(
@@ -2058,7 +2163,8 @@ impl DiffEngine {
                     ));
                 }
 
-                let truncated = diff.input_truncated || (diff.truncated && !display_only);
+                let input_truncated = diff.input_truncated;
+                let detail_truncated = diff.truncated && !display_only;
                 let status = if diff.rows.is_empty()
                     && diff.columns_added.is_empty()
                     && diff.columns_removed.is_empty()
@@ -2068,9 +2174,10 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                complete_unless(
+                mark_truncation(
                     DiffNode::new(label, status, DiffBody::Table(diff)),
-                    truncated,
+                    input_truncated,
+                    detail_truncated,
                 )
             }
             Err(error) => {
@@ -2135,7 +2242,8 @@ impl DiffEngine {
                         self.options.max_workbook_cells
                     ));
                 }
-                let truncated = diff.input_truncated || (diff.truncated && !display_only);
+                let input_truncated = diff.input_truncated;
+                let detail_truncated = diff.truncated && !display_only;
                 let hidden_changed = diff.sheets.iter().any(|sheet| {
                     sheet.left_hidden != sheet.right_hidden
                         || !sheet.rows_moved.is_empty()
@@ -2161,9 +2269,10 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                complete_unless(
+                mark_truncation(
                     DiffNode::new(label, status, DiffBody::Workbook(diff)),
-                    truncated,
+                    input_truncated,
+                    detail_truncated,
                 )
             }
             Err(error) => {
@@ -2210,9 +2319,10 @@ impl DiffEngine {
                     }
                     let status = document_status(&diff);
                     let truncated = diff.input_truncated || diff.truncated;
-                    return complete_unless(
+                    return mark_truncation(
                         DiffNode::new(label, status, DiffBody::Document(diff)),
                         truncated,
+                        false,
                     );
                 }
                 Err(error) => {
@@ -2604,7 +2714,12 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                DiffNode::new(label, status, DiffBody::Image(diff))
+                let detail_truncated = diff.regions_truncated;
+                mark_truncation(
+                    DiffNode::new(label, status, DiffBody::Image(diff)),
+                    false,
+                    detail_truncated,
+                )
             }
             _ => {
                 ctx.warn(format!(
@@ -2636,10 +2751,11 @@ impl DiffEngine {
                 } else {
                     DiffStatus::Different
                 };
-                let truncated = diff.truncated;
-                Ok(complete_unless(
+                let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                Ok(mark_truncation(
                     DiffNode::new(label, status, DiffBody::Structured(diff)),
-                    truncated,
+                    false,
+                    detail_truncated,
                 ))
             }
             (left_result, right_result) => {
@@ -2670,7 +2786,12 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        DiffNode::new(label, status, DiffBody::Binary(diff))
+        let detail_truncated = diff.truncated;
+        mark_truncation(
+            DiffNode::new(label, status, DiffBody::Binary(diff)),
+            false,
+            detail_truncated,
+        )
     }
 
     fn compare_entry_sets<F>(
@@ -4610,7 +4731,11 @@ impl DiffEngine {
                 self.options.max_hunks,
             );
             disassembly.max_lines = options.max_lines;
-            match crate::disassembly::compare_bytes(left_data, right_data, &disassembly) {
+            let decompiled = crate::panic_guard::catch_silent(|| {
+                crate::disassembly::compare_bytes(left_data, right_data, &disassembly)
+            })
+            .unwrap_or_else(|()| Err("native disassembly panicked".to_string()));
+            match decompiled {
                 Ok(decompiled) => node = node.with_decompiled(decompiled),
                 Err(error) => ctx.warn(format!("{key}: decompilation failed ({error})")),
             }
@@ -6008,6 +6133,18 @@ fn budget_error_node(label: &str, error: &str, ctx: &mut Ctx) -> Option<DiffNode
 fn complete_unless(node: DiffNode, truncated: bool) -> DiffNode {
     if truncated {
         node.with_completeness(ComparisonCompleteness::Truncated)
+    } else {
+        node
+    }
+}
+
+/// Marks input-skipped truncation (which affects the verdict and exit code 3)
+/// separately from detail-only truncation (all input compared, detail capped).
+fn mark_truncation(node: DiffNode, input_truncated: bool, detail_truncated: bool) -> DiffNode {
+    if input_truncated {
+        node.with_completeness(ComparisonCompleteness::Truncated)
+    } else if detail_truncated {
+        node.with_completeness(ComparisonCompleteness::DetailTruncated)
     } else {
         node
     }

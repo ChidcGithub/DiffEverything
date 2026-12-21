@@ -1,6 +1,7 @@
 use crate::model::*;
 use crate::render::{
-    changed_entries, display_node_label, human_size, marker_for, summary_parts, truncate_chars,
+    changed_entries, display_node_label, human_size, input_truncation_details, marker_for,
+    summary_parts_for, truncate_chars,
 };
 use std::fmt::Write;
 
@@ -164,10 +165,15 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
             esc(&report.verdict_text())
         );
     }
-    if !report.is_complete() {
+    if report.completeness.is_input_truncated() {
         let _ = writeln!(
             out,
-            r#"<div class="verdict">TRUNCATED (part of the input was skipped by limits)</div>"#
+            r#"<div class="verdict">TRUNCATED (part of the input was skipped by limits; counts cover only compared entries)</div>"#
+        );
+    } else if report.completeness.is_detail_truncated() {
+        let _ = writeln!(
+            out,
+            r#"<div class="verdict" style="background:#fff9e8;border-color:#ecd9a5;color:#8a5a00">DETAIL TRUNCATED (all input was compared; some report detail was capped by limits)</div>"#
         );
     }
 
@@ -194,11 +200,22 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
     );
 
     out.push_str("<div class=\"summary\">");
-    for part in summary_parts(&report.summary) {
+    for part in summary_parts_for(report) {
         let _ = write!(out, "<span class=\"pill\">{}</span>", esc(&part));
     }
     let _ = write!(out, "<span class=\"pill\">{} ms</span>", report.elapsed_ms);
     out.push_str("</div>\n");
+    if report.completeness.is_input_truncated() && !input_truncation_details(report).is_empty() {
+        out.push_str("<div class=\"note warn\">\n");
+        for detail in input_truncation_details(report) {
+            let _ = writeln!(
+                out,
+                "<p class=\"note warn\">{}</p>",
+                esc(&truncate_chars(&detail, 500))
+            );
+        }
+        out.push_str("</div>\n");
+    }
 
     if summary_only {
         let entries = changed_entries(&report.root);

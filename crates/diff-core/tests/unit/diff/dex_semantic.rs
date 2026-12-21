@@ -62,6 +62,7 @@ fn semantic_class(descriptor: &str, structure_key: &str) -> ClassSemantics {
         mapped: false,
         obfuscated: false,
         access_flags: 0,
+        synthetic: false,
         superclass: None,
         interfaces: Vec::new(),
         structure_key: structure_key.to_string(),
@@ -221,6 +222,7 @@ fn snapshots_mark_unmapped_names_obfuscated() {
         mapped: false,
         obfuscated: true,
         access_flags: 0,
+        synthetic: false,
         superclass: None,
         interfaces: Vec::new(),
         structure_key: String::new(),
@@ -232,6 +234,18 @@ fn snapshots_mark_unmapped_names_obfuscated() {
     };
     let snapshot = class.snapshot("La;");
     assert!(snapshot.contains("[obfuscated]"), "{snapshot}");
+}
+
+#[test]
+fn class_synthetic_flag_marks_generated_classes() {
+    let (bytes, mut dex) = parsed_fixture("dex/test1.dex");
+    let index = class_def_index(&dex, "Lcom/example/BuildConfig;");
+    dex.class_defs[index].access_flags |= SYNTHETIC_FLAG;
+    let model = DexSemanticModel::build_from_dex(&dex, &bytes, None).unwrap();
+    let class = model.classes.get("Lcom/example/BuildConfig;").unwrap();
+    assert!(class.synthetic);
+    assert!(class.is_generated_class());
+    assert!(!class.is_resource_class());
 }
 
 #[test]

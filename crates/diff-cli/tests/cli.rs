@@ -38,6 +38,16 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn fix_dex_checksum(bytes: &mut [u8]) {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for byte in &bytes[12..] {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    bytes[8..12].copy_from_slice(&((b << 16) | a).to_le_bytes());
+}
+
 #[test]
 fn head_last_and_filter_select_text_content() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,6 +231,141 @@ fn full_detail_no_decompile_skips_code_decompilation() {
     let text = stdout(&output);
     assert!(!text.contains("dex-java"), "{text}");
     assert!(!text.contains("decompiled code"), "{text}");
+}
+
+#[test]
+fn split_decompile_flags_preserve_the_other_language_path() {
+    // Disabling native disassembly keeps the embedded DEX comparison.
+    let dex_only = run_str(&[
+        fixture("apk/code-old.apk").to_str().unwrap(),
+        fixture("apk/code-new.apk").to_str().unwrap(),
+        "--detail",
+        "full",
+        "--no-native-disasm",
+        "--no-color",
+    ]);
+    assert_eq!(dex_only.status.code(), Some(1), "{}", stderr(&dex_only));
+    let dex_text = stdout(&dex_only);
+    assert!(dex_text.contains("classes.dex dex-java"), "{dex_text}");
+
+    // Disabling DEX decompilation keeps native disassembly.
+    let native_only = run_str(&[
+        fixture("apk/native-old.apk").to_str().unwrap(),
+        fixture("apk/native-new.apk").to_str().unwrap(),
+        "--detail",
+        "full",
+        "--no-dex-decompile",
+        "-y",
+        "--no-color",
+    ]);
+    assert_eq!(
+        native_only.status.code(),
+        Some(1),
+        "{}",
+        stderr(&native_only)
+    );
+    let native_text = stdout(&native_only);
+    assert!(
+        native_text.contains("decompiled code (embedded)"),
+        "{native_text}"
+    );
+    assert!(
+        native_text.contains("Disassembly of section .text:"),
+        "{native_text}"
+    );
+    assert!(!native_text.contains("dex-java"), "{native_text}");
+
+    // Disabling DEX decompilation on a DEX-changing APK falls back to binary.
+    let dex_disabled = run_str(&[
+        fixture("apk/code-old.apk").to_str().unwrap(),
+        fixture("apk/code-new.apk").to_str().unwrap(),
+        "--detail",
+        "full",
+        "--no-dex-decompile",
+        "-y",
+        "--no-color",
+    ]);
+    assert_eq!(
+        dex_disabled.status.code(),
+        Some(1),
+        "{}",
+        stderr(&dex_disabled)
+    );
+    let disabled_text = stdout(&dex_disabled);
+    assert!(!disabled_text.contains("dex-java"), "{disabled_text}");
+    assert!(disabled_text.contains("classes.dex"), "{disabled_text}");
+}
+
+#[test]
+fn dex_generated_class_flags_control_resource_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_path = dir.path().join("old.dex");
+    let new_path = dir.path().join("new.dex");
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let mut right = left.clone();
+    let pattern = 0x7f04_0000u32.to_le_bytes();
+    let position = right
+        .windows(pattern.len())
+        .position(|window| window == pattern)
+        .expect("R$string static value");
+    right[position..position + 4].copy_from_slice(&0x7e04_0000u32.to_le_bytes());
+    fix_dex_checksum(&mut right);
+    std::fs::write(&old_path, &left).unwrap();
+    std::fs::write(&new_path, &right).unwrap();
+
+    let folded = run_str(&[
+        old_path.to_str().unwrap(),
+        new_path.to_str().unwrap(),
+        "--detail",
+        "full",
+        "-y",
+        "--no-color",
+    ]);
+    assert_eq!(folded.status.code(), Some(1), "{}", stderr(&folded));
+    let folded_text = stdout(&folded);
+    assert!(
+        folded_text.contains("folded generated changes"),
+        "{folded_text}"
+    );
+    assert!(
+        !folded_text.contains("class Lcom/example/R$string;"),
+        "{folded_text}"
+    );
+
+    let included = run_str(&[
+        old_path.to_str().unwrap(),
+        new_path.to_str().unwrap(),
+        "--detail",
+        "full",
+        "-y",
+        "--include-dex-generated",
+        "--no-color",
+    ]);
+    assert_eq!(included.status.code(), Some(1), "{}", stderr(&included));
+    let included_text = stdout(&included);
+    assert!(
+        included_text.contains("class Lcom/example/R$string;"),
+        "{included_text}"
+    );
+
+    let ignored = run_str(&[
+        old_path.to_str().unwrap(),
+        new_path.to_str().unwrap(),
+        "--detail",
+        "full",
+        "-y",
+        "--ignore-dex-generated",
+        "--no-color",
+    ]);
+    assert_eq!(ignored.status.code(), Some(0), "{}", stderr(&ignored));
+
+    let conflict = run_str(&[
+        old_path.to_str().unwrap(),
+        new_path.to_str().unwrap(),
+        "--include-dex-generated",
+        "--ignore-dex-generated",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
 }
 
 #[test]
@@ -739,10 +884,27 @@ fn exit_code_3_when_equal_but_truncated() {
         "--no-progress",
     ]);
     assert_eq!(truncated.status.code(), Some(3), "{}", stderr(&truncated));
+    let truncated_text = stdout(&truncated);
+    assert!(truncated_text.contains("TRUNCATED"), "{truncated_text}");
     assert!(
-        stdout(&truncated).contains("TRUNCATED"),
-        "{}",
-        stdout(&truncated)
+        truncated_text.contains("input truncated by limits; skipped input is not counted"),
+        "{truncated_text}"
+    );
+    let summary_at = truncated_text.find("summary:").expect("summary line");
+    let completeness_at = truncated_text
+        .find("completeness:")
+        .expect("completeness line");
+    assert!(
+        completeness_at > summary_at,
+        "completeness notice should sit next to the summary: {truncated_text}"
+    );
+    assert!(
+        truncated_text.contains("input: "),
+        "limit reason should be shown near the summary: {truncated_text}"
+    );
+    assert!(
+        truncated_text.contains("input truncated by limits"),
+        "{truncated_text}"
     );
 
     let json = stdout(&run_str(&[
@@ -771,6 +933,50 @@ fn exit_code_3_when_equal_but_truncated() {
         "{}",
         stdout(&complete)
     );
+}
+
+#[test]
+fn detail_truncation_is_labeled_separately_from_skipped_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.csv");
+    let right = dir.path().join("right.csv");
+    std::fs::write(&left, "id,name\n1,Alice\n2,Bob\n3,Carol\n").unwrap();
+    std::fs::write(&right, "id,name\n1,Alicia\n2,Robert\n3,Caroline\n").unwrap();
+
+    let ansi = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--detail",
+        "full",
+        "--max-table-rows",
+        "1",
+        "--no-color",
+        "--no-progress",
+    ]);
+    assert_eq!(ansi.status.code(), Some(1), "{}", stderr(&ansi));
+    let text = stdout(&ansi);
+    assert!(text.contains("DETAIL TRUNCATED"), "{text}");
+    assert!(text.contains("all input was compared"), "{text}");
+    assert!(
+        !text.contains("part of the input was skipped by limits"),
+        "{text}"
+    );
+
+    let json = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--detail",
+        "full",
+        "--max-table-rows",
+        "1",
+        "--format",
+        "json",
+        "--no-color",
+        "--no-progress",
+    ]);
+    assert_eq!(json.status.code(), Some(1), "{}", stderr(&json));
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["completeness"], "detail_truncated", "{report:#}");
 }
 
 #[test]
@@ -824,7 +1030,7 @@ fn json_output_is_machine_readable() {
     assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], "2.0");
-    assert_eq!(value["version"], "2.0.0-indev1219 (Cyprus)");
+    assert_eq!(value["version"], "2.0.0-indev1221 (Cyprus)");
     assert_eq!(value["status"], "different");
     assert_eq!(value["root"]["body"]["type"], "structured");
     assert_eq!(value["summary"]["structured_changes"], 5);
@@ -2427,7 +2633,7 @@ fn version_reports_codename_and_build_info() {
     assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
     let text = stdout(&long);
     for field in [
-        "2.0.0-indev1219 (Cyprus)",
+        "2.0.0-indev1221 (Cyprus)",
         "Commit:",
         "Build:",
         "Built:",
@@ -2445,7 +2651,7 @@ fn version_reports_codename_and_build_info() {
     let text = stdout(&short);
     assert!(
         text.trim()
-            .starts_with("diff-everything 2.0.0-indev1219 (Cyprus) built "),
+            .starts_with("diff-everything 2.0.0-indev1221 (Cyprus) built "),
         "{text}"
     );
     assert!(text.trim().ends_with(" UTC"), "{text}");

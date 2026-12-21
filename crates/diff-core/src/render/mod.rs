@@ -4,7 +4,7 @@ pub mod json;
 pub mod markdown;
 pub mod unified;
 
-use crate::model::{DiffBody, DiffNode, Summary};
+use crate::model::{ComparisonCompleteness, DiffBody, DiffNode, DiffReport, Summary};
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy)]
@@ -160,6 +160,71 @@ pub fn summary_parts(summary: &Summary) -> Vec<String> {
         ));
     }
     parts
+}
+
+/// Summary counters plus a concise completeness qualifier, so a partial
+/// comparison cannot be mistaken for a complete "files compared" count.
+pub fn summary_parts_for(report: &DiffReport) -> Vec<String> {
+    let mut parts = summary_parts(&report.summary);
+    match report.completeness {
+        ComparisonCompleteness::Complete => {}
+        ComparisonCompleteness::Truncated => {
+            parts.push("input truncated by limits; skipped input is not counted".to_string());
+        }
+        ComparisonCompleteness::DetailTruncated => {
+            parts.push("report detail truncated; all input was compared".to_string());
+        }
+    }
+    parts
+}
+
+/// Warnings that explain which input limit omitted entries. Used next to the
+/// summary as well as in the full warnings list.
+pub fn input_truncation_warnings(report: &DiffReport) -> Vec<&str> {
+    if !report.completeness.is_input_truncated() {
+        return Vec::new();
+    }
+    report
+        .warnings
+        .iter()
+        .filter(|warning| is_input_limit_warning(warning))
+        .map(String::as_str)
+        .collect()
+}
+
+/// A short reason list shown directly under the summary when input was skipped.
+pub fn input_truncation_details(report: &DiffReport) -> Vec<String> {
+    input_truncation_warnings(report)
+        .into_iter()
+        .take(3)
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_input_limit_warning(warning: &str) -> bool {
+    let lower = warning.to_ascii_lowercase();
+    [
+        "entry limit",
+        "limit (",
+        "limit reached",
+        "budget exhausted",
+        "not scanned",
+        "not compared",
+        "were skipped",
+        "was skipped",
+        "too large",
+        "larger than",
+        "page limit",
+        "row cap",
+        "depth limit",
+        "could not be compared",
+        "parts could not",
+        "scan stopped",
+        "only the first",
+        "archive has ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Changed leaf paths, with a diff-style marker: `+` added, `-` removed,

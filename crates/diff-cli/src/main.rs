@@ -5,7 +5,6 @@ use clap::builder::styling::{AnsiColor, Styles};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use diff_core::engine::{DiffMode, UNLIMITED_FILE_BYTES};
-use diff_core::model::ComparisonCompleteness;
 use diff_core::packers::detect_packers;
 use diff_core::progress::ProgressHandle;
 use diff_core::render::{self, RenderOptions};
@@ -72,7 +71,7 @@ Examples:
   diff-everything repo-a repo-b --git-history --detail full
 
 Exit codes: 0 same, 1 differences or merge conflicts, 2 runtime error,
-3 equal but the comparison was truncated by a limit.
+3 equal but part of the input was skipped by limits (detail-only report caps do not change the exit code).
 Use --style rich for the decorated terminal layout; --style plain keeps the compact layout.
 Unambiguous long options may be abbreviated: --d f = --detail full,
 --sum = --summary-only, --verd = --verdict. Detail also accepts c/concise
@@ -527,9 +526,33 @@ struct Cli {
     #[arg(help_heading = "Approvals & decompilation", short = 'y', long)]
     yes: bool,
 
-    /// Keep full detail but skip code decompilation (faster binary comparison)
+    /// Keep full detail but skip all code decompilation (same as --no-dex-decompile --no-native-disasm)
     #[arg(help_heading = "Approvals & decompilation", long)]
     no_decompile: bool,
+
+    /// Skip embedded DEX-to-Java decompilation while keeping native disassembly
+    #[arg(help_heading = "Approvals & decompilation", long)]
+    no_dex_decompile: bool,
+
+    /// Skip native executable/shared-library disassembly while keeping DEX comparison
+    #[arg(help_heading = "Approvals & decompilation", long)]
+    no_native_disasm: bool,
+
+    /// Show generated R$*/synthetic DEX classes in full instead of folding them
+    #[arg(
+        help_heading = "Approvals & decompilation",
+        long,
+        conflicts_with = "ignore_dex_generated"
+    )]
+    include_dex_generated: bool,
+
+    /// Ignore generated R$*/synthetic DEX classes completely (not counted as changes)
+    #[arg(
+        help_heading = "Approvals & decompilation",
+        long,
+        conflicts_with = "include_dex_generated"
+    )]
+    ignore_dex_generated: bool,
 
     /// Optional external objdump path; default uses embedded pure-Rust decoders
     #[arg(help_heading = "Approvals & decompilation", long, value_name = "FILE")]
@@ -1577,10 +1600,12 @@ fn run() -> Result<i32> {
 
 fn exit_code(report: &DiffReport) -> i32 {
     if report.status == DiffStatus::Equal {
-        // An equal verdict is only conclusive when everything was compared;
-        // a truncated comparison reports "indeterminate" so scripts and CI
-        // cannot mistake "equal among the compared part" for "identical".
-        if report.completeness == ComparisonCompleteness::Truncated {
+        // An equal verdict is only conclusive when the input was fully
+        // compared; input-skipped truncation exits 3 so scripts and CI cannot
+        // mistake "equal among the compared part" for "identical". Detail-only
+        // truncation (all input compared, report rendered with fewer rows/hunks)
+        // remains a conclusive equal verdict and exits 0.
+        if report.completeness.is_input_truncated() {
             3
         } else {
             0
@@ -1797,8 +1822,7 @@ fn resolve_decompile_options(
     right: &Path,
     detail_full: bool,
 ) -> Result<Option<diff_core::engine::DecompileOptions>> {
-    if cli.no_decompile
-        || !detail_full
+    if !detail_full
         || cli.pdf_visual
         || cli.sync.is_some()
         || cli.base.is_some()
@@ -1811,7 +1835,11 @@ fn resolve_decompile_options(
 
     let left_presence = code_presence(diff_core::detect::detect_file(left), left);
     let right_presence = code_presence(diff_core::detect::detect_file(right), right);
-    if !left_presence.has_code() && !right_presence.has_code() {
+    let dex_present = left_presence.dex || right_presence.dex;
+    let native_present = left_presence.native || right_presence.native;
+    let want_dex = dex_present && !cli.no_decompile && !cli.no_dex_decompile;
+    let want_native = native_present && !cli.no_decompile && !cli.no_native_disasm;
+    if !want_dex && !want_native {
         return Ok(None);
     }
 
@@ -1820,7 +1848,7 @@ fn resolve_decompile_options(
         Some(path) => anyhow::bail!("objdump not found at {}", path.display()),
         None => None,
     };
-    let builtin_dex = tool.is_none() && (left_presence.dex || right_presence.dex);
+    let builtin_dex = tool.is_none() && want_dex;
     // Interactive sessions always get the approval prompt. Headless
     // DEX/APK runs may use the embedded DEX->Java decompiler directly,
     // because --detail full already expresses the request and there is no
@@ -1832,12 +1860,18 @@ fn resolve_decompile_options(
     } else {
         confirm_decompile(left, right, tool.as_deref(), cli.yes)?
     };
-    let allow = auto_dex || approved;
-    let allow_native = approved;
-    Ok(allow.then_some(diff_core::engine::DecompileOptions {
+    let allow_dex = want_dex && (auto_dex || approved);
+    let allow_native = want_native && approved;
+    if !allow_dex && !allow_native {
+        return Ok(None);
+    }
+    Ok(Some(diff_core::engine::DecompileOptions {
         objdump: tool,
         max_lines: 20_000,
         allow_native,
+        allow_dex,
+        include_dex_generated: cli.include_dex_generated,
+        ignore_dex_generated: cli.ignore_dex_generated,
     }))
 }
 

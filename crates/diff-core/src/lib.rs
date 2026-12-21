@@ -14,6 +14,7 @@ pub mod merge;
 pub mod model;
 pub mod ocr;
 pub mod packers;
+pub(crate) mod panic_guard;
 pub mod patch;
 pub mod pdf_visual;
 pub mod progress;

@@ -124,6 +124,25 @@ fn switches_arm_decoder_to_thumb_for_thumb_function_symbols() {
     assert!(!output.contains(".word"), "{output}");
 }
 
+#[test]
+fn arm_nonconforming_ldrd_becomes_raw_word_without_panicking() {
+    // ARM LDRD (immediate) with Rt=15: yaxpeax-arm 0.5.0 allowed this
+    // nonconforming encoding and then panicked in Reg::from_u8(16).
+    let mut text = Vec::new();
+    text.extend_from_slice(&0xe1cf_00d0u32.to_le_bytes());
+    text.extend_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // bx lr
+    let bytes = build_elf32(40, &text, 0x1_0000, &[("arm_fn", 0x1_0000, 2)]);
+    let output = disassemble_bytes(&bytes).unwrap();
+    assert!(output.contains("<arm_fn>:"), "{output}");
+    assert!(output.contains(".word 0xe1cf00d0"), "{output}");
+    assert!(output.contains("bx lr"), "{output}");
+}
+
+#[test]
+fn decoder_panic_is_contained() {
+    assert!(catch_embedded_decode_panic(|| panic!("simulated decoder panic")).is_none());
+}
+
 fn fixture(relative: &str) -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop();

@@ -41,10 +41,16 @@ envelope.
 | `elapsed_ms` | integer | Wall time |
 | `completely_different` | boolean | True when the root ratio exceeds 0.99 |
 | `difference_ratio` | number \| null | Measured fraction of changed content when the format has a reliable total |
-| `completeness` | enum | `complete` or `truncated` (limits omitted input) |
+| `completeness` | enum | `complete`; `truncated` (a limit skipped part of the input; equal verdict exits `3`); or `detail_truncated` (all input was compared, but a report-detail cap omitted rendered rows/cells/hunks/changes; exit codes are unchanged) |
 | `expanded_bytes` | integer | Unpacked bytes charged against the expanded-bytes budget |
 | `decompiled` | object | Optional top-level decompilation/disassembly diff |
 | `changed_paths` | object[] | Present in name-only/summary JSON (`{ marker, path }`) |
+
+`ComparisonCompleteness` merge precedence is `truncated` > `detail_truncated` >
+`complete`. Only `truncated` means the verdict may not cover all input; ANSI,
+Markdown, HTML and unified reports place an input-truncation notice and the
+first limit warning next to the summary so a partial count cannot be mistaken
+for a complete comparison.
 
 ## Rust API stability
 

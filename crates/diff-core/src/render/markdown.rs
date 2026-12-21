@@ -1,7 +1,7 @@
 use crate::model::*;
 use crate::render::{
-    changed_entries, display_node_label, display_path, display_title, human_size, summary_parts,
-    truncate_chars,
+    changed_entries, display_node_label, display_path, display_title, human_size,
+    input_truncation_details, summary_parts_for, truncate_chars,
 };
 use std::fmt::Write;
 
@@ -62,10 +62,15 @@ fn render_impl(report: &DiffReport, summary_only: bool, show_verdict: bool) -> S
         human_size(report.right.size)
     );
     let _ = writeln!(out, "| Status | **{}** |", report.status.label());
-    if !report.is_complete() {
+    if report.completeness.is_input_truncated() {
         let _ = writeln!(
             out,
-            "| Completeness | **TRUNCATED** (part of the input was skipped by limits) |"
+            "| Completeness | **TRUNCATED** (part of the input was skipped by limits; counts cover only compared entries) |"
+        );
+    } else if report.completeness.is_detail_truncated() {
+        let _ = writeln!(
+            out,
+            "| Completeness | **DETAIL TRUNCATED** (all input was compared; some report detail was capped by limits) |"
         );
     }
     if show_verdict || report.completely_different {
@@ -75,8 +80,15 @@ fn render_impl(report: &DiffReport, summary_only: bool, show_verdict: bool) -> S
     let _ = writeln!(
         out,
         "\n**Summary:** {}\n",
-        summary_parts(&report.summary).join(" | ")
+        summary_parts_for(report).join(" | ")
     );
+    if report.completeness.is_input_truncated() && !input_truncation_details(report).is_empty() {
+        let _ = writeln!(out, "**Input truncated:**\n");
+        for detail in input_truncation_details(report) {
+            let _ = writeln!(out, "- {}", truncate_chars(&detail, 500));
+        }
+        let _ = writeln!(out);
+    }
 
     if summary_only {
         let entries = changed_entries(&report.root);

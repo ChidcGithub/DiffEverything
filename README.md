@@ -1,6 +1,6 @@
 # DiffEverything
 
-**Current release: 2.0.0-indev1219 (Cyprus)**
+**Current release: 2.0.0-indev1221 (Cyprus)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
@@ -231,7 +231,7 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 2.0.0-indev1219 (Cyprus) built 2026-12-19 02:16:09 UTC
+diff-everything 2.0.0-indev1221 (Cyprus) built 2026-12-19 02:16:09 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Built:      <build-time>
@@ -249,7 +249,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 - XLSX/XLS/ODS compare sheet order, renames, hidden sheets/rows/columns, merged ranges, defined names, drawing/chart references, conditional-formatting rules and cached cell values. `--compare-formulas` adds formula text; row insertion/deletion is aligned so later rows do not become thousands of shifted cell changes.
 - CSV/TSV uses keyed alignment when `--key` is present and LCS row alignment otherwise. Duplicate keys are reported as `key#2` instead of being overwritten; encoding/BOM detection, `--ignore-columns` and `--numeric-tolerance` are supported.
 - HTML reports include side-by-side tables for changed document blocks, slide titles/notes and workbook cells, in addition to the compact change list.
-- Any parser failure falls back to the previous text or binary comparison and emits a warning. Document, slide, table and workbook limits propagate to `TRUNCATED` and exit code `3` when the comparison is equal but incomplete.
+- Any parser failure falls back to the previous text or binary comparison and emits a warning. Limits that skip input (document blocks, slides, archive entries, directory scans, depth, budget) mark `TRUNCATED` and exit code `3` when the comparison is equal but incomplete. Caps that only omit rendered report detail (changed table rows, workbook cells, structured changes, DEX class bodies, hunks) mark `DETAIL TRUNCATED`; the input was fully compared and exit codes are unchanged.
 - To keep the CLI small, document and slide item limits share the existing `--max-entries` / `--no-entry-limit` / `--no-limits` controls instead of adding separate flags.
 
 ## CLI Options
@@ -320,14 +320,18 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | `--ocr` / `--tesseract <FILE>` / `--tessdata <DIR>` / `--ocr-language <LANG>` | Image/PDF OCR and tool configuration |
 | **Decompilation and external tools** | |
 | `-y, --yes` | Accept external decompilation, large-download (>100 MiB) and packed-application prompts; built-in DEX decompilation uses `--detail full` and prompts only when interactive |
-| `--no-decompile` | Keep `--detail full` but skip DEX/native code decompilation; useful for fast binary APK comparisons |
+| `--no-decompile` | Keep `--detail full` but skip all DEX/native code decompilation; same as `--no-dex-decompile --no-native-disasm` |
+| `--no-dex-decompile` | Keep native disassembly and comparison but skip embedded DEX-to-Java decompilation (DEX entries fall back to binary) |
+| `--no-native-disasm` | Keep DEX semantic comparison but skip native `.so`/executable disassembly |
+| `--include-dex-generated` | Show generated `R$*` resource holders and synthetic DEX classes in full (default: folded into a compact summary) |
+| `--ignore-dex-generated` | Exclude generated `R$*`/synthetic DEX classes from the comparison entirely (not counted as changes) |
 | `--mapping <FILE>` | ProGuard/R8 `mapping.txt`; restores APK/DEX class, method and field names and marks unmapped obfuscated names `[obfuscated]` |
 | `--objdump <FILE>` | Optional external llvm-objdump/objdump; embedded pure-Rust disassemblers are the default |
 | `--external-tool <PROGRAM>` / `--external-arg <ARG>` | Delegate comparison to an external program; LEFT/RIGHT are appended |
 
 Filtering affects display only; it does not change comparison status, exit codes or summary counts. `--head` / `--last` mark truncated output with `(truncated)`.
 
-Exit codes: `0` same, `1` differences or merge conflicts, `2` runtime error, `3` indeterminate (nothing differed among the compared part, but a limit omitted part of the input, so equality is not proven).
+Exit codes: `0` same, `1` differences or merge conflicts, `2` runtime error, `3` indeterminate (nothing differed among the compared part, but a limit omitted part of the input, so equality is not proven). Detail-only report truncation (`DETAIL TRUNCATED`) does not change exit codes. ANSI, Markdown, HTML and unified reports place the input-truncation notice and limit reason next to the summary.
 
 ## Architecture
 
@@ -391,7 +395,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 2.0.0-indev1219 (Cyprus)
+DiffEverything 2.0.0-indev1221 (Cyprus)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
@@ -415,7 +419,7 @@ elapsed  7 ms
 ## 2.0 Behavior Contracts: Decompilation and Linked Inputs
 
 - Local file/folder comparison is offline: it performs no network access and no security scan.
-- `--detail full` is the code-decompilation opt-in for APK/DEX and executable/shared-library inputs. With an interactive terminal it asks for approval (`Allow decompiled code comparison? [y/N]`); `-y`/`--yes` approves in advance. Non-interactive native disassembly without `-y` is skipped. When stdin is not a terminal, APK/DEX runs may authorize **only the embedded DEX-to-Java decompiler** automatically because `--detail full` already requested it; native disassembly still requires `-y` or interactive approval. `--no-decompile` keeps full detail and skips all decompilation. Explicit `--detail concise`/numeric detail clears any decompile options loaded from a session.
+- `--detail full` is the code-decompilation opt-in for APK/DEX and executable/shared-library inputs. With an interactive terminal it asks for approval (`Allow decompiled code comparison? [y/N]`); `-y`/`--yes` approves in advance. Non-interactive native disassembly without `-y` is skipped. When stdin is not a terminal, APK/DEX runs may authorize **only the embedded DEX-to-Java decompiler** automatically because `--detail full` already requested it; native disassembly still requires `-y` or interactive approval. Split opt-outs: `--no-native-disasm` keeps DEX semantic comparison while skipping native disassembly, `--no-dex-decompile` keeps native disassembly while skipping DEX decompilation, and `--no-decompile` skips both. Generated `R$*` resource and synthetic DEX classes are folded into a compact summary by default; use `--include-dex-generated` to expand them or `--ignore-dex-generated` to exclude them entirely. Embedded per-instruction decoding and the surrounding disassembly/DEX passes isolate panics: nonconforming ARM instructions fall back to `.hword`/`.word` and an unexpected disassembly panic degrades to the binary comparison with a warning instead of aborting the run. Explicit `--detail concise`/numeric detail clears any decompile options loaded from a session.
 - Linked inputs (HTTP(S) files, Git repository URLs) are downloaded into a temporary directory and scanned by default with the local Kaspersky installation when available; `--no-security-scan` turns that off. A missing Kaspersky installation only warns and the comparison continues. Downloads with a declared size above 100 MiB ask for confirmation; `-y` accepts and non-interactive runs without `-y` fail. URL credentials are redacted from reports and error messages.
 - These defaults are unchanged from 1.3.x but are documented as explicit 2.0 contracts so scripts can rely on them.
 
@@ -439,12 +443,12 @@ elapsed  7 ms
 - ZIP comparison scans the central directory once, keeps only entry metadata, pre-checks unpacked sizes, reads payloads on demand, and materialises changed pairs in bounded 32 MiB batches. On the 10k-entry / 82 MB ZIP case this cuts peak RSS by 89% and is about 1.66× faster. Uncompressed TAR, CPIO and AR/DEB use the same catalog-plus-byte-range approach; 10k-entry TAR drops peak RSS by 48% and is 1.36× faster. Compressed TAR, 7z, RPM, CAB, ISO and XAR still materialise entries.
 - Single large-file comparisons show a byte progress bar with a live spinner while the parser runs; for archives progress uses two lines: the top line keeps the APK/file bar next to the entry-count bar, and the bottom line shows the actively unpacked entry with its own byte bar while ZIP data is decompressed. The spinner is driven by a background ticker, so a long PDF/DEX/document parse does not look frozen.
 - Binary diffs detect a common prefix followed by a one-sided tail and collapse it into one summary such as `left has 2,000,000 extra byte(s) at 0x00562140 (all 0xff)` instead of printing thousands of `--` hex rows.
-- Full-detail APK comparison can spend most of its time in embedded DEX-to-Java decompilation and native disassembly. Use `--no-decompile` to keep the full report but compare those entries as binaries; the approval prompt shows the same choice interactively.
-- `--detail concise` is enforced while comparing, not only after the full report is built: text hunks, table rows, workbook cells, document blocks and slides stop at the display cap (default 10, configurable with `--detail <N>`). The cap is display-only; it does not change `completeness` or turn an equal comparison into exit code `3`.
+- Full-detail APK comparison can spend most of its time in embedded DEX-to-Java decompilation and native disassembly. Use `--no-native-disasm` to keep DEX semantic comparison, `--no-dex-decompile` to keep native disassembly, or `--no-decompile` to skip both and compare those entries as binaries.
+- `--detail concise` is enforced while comparing, not only after the full report is built: text hunks, table rows, workbook cells, document blocks and slides stop at the display cap (default 10, configurable with `--detail <N>`). The cap is display-only; it does not change `completeness` (neither `Truncated` nor `DetailTruncated`) or turn an equal comparison into exit code `3`.
 - `cargo build --release` is the only optimized profile: `opt-level = 3`, thin LTO, four codegen units and symbol stripping. Thin LTO keeps the binary close to a fat-LTO build while building roughly three times faster, and `cargo test --release` shares the same dependency artifacts, so the tested and the shipped binary come from one profile.
 - `crates/diff-core/tests/integration.rs` is the single integration-test target; the six case modules are included from `tests/cases/` and no longer produce six separate link steps.
 - Unit tests live outside `src/` in `tests/unit/<source path>.rs`; each source file mounts them with `#[cfg(test)] #[path]`, keeping private access without test code in the source files.
-- Every comparison carries a shared `ResourceBudget`: archive readers and decompressors charge the bytes they unpack atomically, so rayon workers cannot race past the cap, and the budget latches when spent. Containers that omitted entries (archive entry caps, directory scan stop, depth limit, budget exhaustion) propagate a `ComparisonCompleteness` of `Truncated` up the `DiffNode` tree into `DiffReport.completeness`; the CLI then exits `3` instead of `0` when nothing differed but the input was not fully compared.
+- Every comparison carries a shared `ResourceBudget`: archive readers and decompressors charge the bytes they unpack atomically, so rayon workers cannot race past the cap, and the budget latches when spent. Containers that omitted entries (archive entry caps, directory scan stop, depth limit, budget exhaustion) propagate `ComparisonCompleteness::Truncated` (input skipped) up the `DiffNode` tree into `DiffReport.completeness`; the CLI then exits `3` instead of `0` when nothing differed but the input was not fully compared. Report-detail caps (changed table rows, workbook cells, structured changes, DEX class bodies/one-sided class sets, hunks, binary rows) propagate `ComparisonCompleteness::DetailTruncated` instead: all input was compared, the verdict covers it, and exit codes are unchanged. Summary counters carry a partial-comparison qualifier and the input-truncation notice with the first limit reasons appears next to the summary in every renderer.
 - The scheduler bounds the parallel work set instead of only the thread count: every file task acquires its footprint (left + right size) from an in-flight gate (`--max-inflight-bytes`, default 256 MiB) before its contents are read. Leaf tasks release it when the node is built; container tasks release it before expanding nested entries, so a parent archive can never wait for children that need capacity the parent holds. A task larger than the budget is clamped and runs alone, and finished entry results are aggregated chunk by chunk.
 - Office/OpenDocument ZIP parts are charged to the same expanded-byte budget used by archives: DOCX/PPTX/ODT/ODP XML and media reads, XLSX metadata/preflight and declared shared strings consume the budget, and exhaustion yields a truncated document node instead of an unbudgeted fallback. XLSX worksheets are preflighted from the actual cell bounding box before Calamine's dense allocation; a sheet using `A1` and `XFD1048576` is skipped safely and marked truncated. `max_workbook_cells` is shared across all sheets, 7z counts skipped entries toward its cap and marks the comparison incomplete, and `DirectoryDiff.truncated` mirrors the merged scan/comparison state.
 - Format comparison is dispatched through a parser registry: every `FileKind` maps to a `FormatParser` (text, structured, notebook, sqlite, executable, dex, font, table, image, compression, archive, document, workbook, binary). Parsers charge unpacked bytes through the shared context, so a new format plugs in without touching the dispatcher or the resource model.
@@ -463,7 +467,8 @@ elapsed  7 ms
 - HTTP(S) file links, embedded Windows aria2 and WebDAV/SFTP/SMB remote inputs require the `linked-input`/`remote` features and are included in the `full` variant. `minimal`/`standard` are local-only and report a clear error for URL inputs. Local Git history via `--git-history` and `git` still works in every variant.
 - Tree-sitter token/tree/graph modes only cover grammars compiled into the binary: `standard` includes Rust, Python, JavaScript, C, Go, Java and Lua; `full` includes all 13 languages. Other languages fall back to text diff with a warning. `pdf-fallback` (the extra `pdf-extract` pass after the built-in `lopdf` page extractor) is included only in `full`.
 - Animated/multi-frame images (GIF/APNG/WebP) are decoded by their first frame; frame-by-frame comparison and image decode pixel budgets require a shared-model/resource-budget extension. Font `width_metrics.unicode_advances` lists every mapped codepoint, so very large CJK fonts can produce substantial structured-diff detail even though `--detail concise` caps the number of reported changes.
-- Structured-diff truncation (`StructuredDiff.truncated`) is not currently propagated into `DiffNode.completeness`; a structured comparison hitting `--max-json-changes` reports truncation inside the body rather than exit code 3. PDF page size/rotation metadata is keyed by absolute page index, so inserting a page with different geometry can shift those metadata entries; content-aligned PDF geometry metadata is a follow-up. DEX annotation diagnostics (`parse_errors`/`invariant_violations`) are not yet surfaced as detailed warnings.
+- Structured-diff truncation (`StructuredDiff.truncated`) propagates as `ComparisonCompleteness::DetailTruncated` in full detail (it never changes status or exit code); concise display caps stay display-only. PDF page size/rotation metadata is keyed by absolute page index, so inserting a page with different geometry can shift those metadata entries; content-aligned PDF geometry metadata is a follow-up. DEX annotation diagnostics (`parse_errors`/`invariant_violations`) are not yet surfaced as detailed warnings.
+- Embedded native disassembly is panic-isolated per instruction (nonconforming encodings become raw `.hword`/`.word` lines) and at the comparison boundary (an unexpected panic degrades that file to the binary comparison with a warning). Without symbols, ARM/Thumb mode inference and big-endian/RISC-V/PowerPC decoders remain follow-ups.
 - WebDAV / HTTP(S) / SFTP / SMB support file input; WebDAV / SFTP / SMB recursive directories.
 - aria2 is embedded only in Windows builds. The executable is stored zstd-compressed in the binary and extracted to the temporary directory on first use; Linux and macOS use `aria2c` from PATH when present and otherwise fall back to the built-in HTTP downloader.
 - Git history requires `git` on PATH. Remote histories are capped at 2,000 commits per side, and refs/commit metadata are compared rather than every commit patch.

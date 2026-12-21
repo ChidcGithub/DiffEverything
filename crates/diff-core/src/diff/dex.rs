@@ -1,7 +1,8 @@
-use crate::diff::dex_semantic::DexSemanticModel;
+use crate::diff::dex_semantic::{ClassSemantics, DexSemanticModel};
 use crate::diff::mapping::ProguardMapping;
 use crate::diff::text;
 use crate::model::TextDiff;
+use crate::panic_guard::catch_silent;
 use droidsaw_dex::DexFile;
 use droidsaw_dex::classes::{TypeToClassDefMap, decompile_class_ext_with_census};
 use droidsaw_dex::ids::ClassDefItem;
@@ -9,7 +10,25 @@ use droidsaw_dex::r8_inversion::{TrampolineCensus, build_trampoline_census};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+
+/// How generated DEX classes (`R$*` resource holders, synthetic classes and
+/// synthetic lambda/trampoline classes) are handled in the class report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DexGeneratedClasses {
+    /// Default: keep comparing them (so a generated-only change still reports
+    /// DIFFERENT) but collapse their source/semantic detail into a short note.
+    #[default]
+    Fold,
+    /// Render generated classes exactly like ordinary classes.
+    Include,
+    /// Exclude generated classes from the comparison entirely.
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DexCompareOptions {
+    pub generated: DexGeneratedClasses,
+}
 
 /// Per-DEX decompiler state shared by parallel class decompilation.
 ///
@@ -37,7 +56,7 @@ impl DecompileContext {
         class_def: &ClassDefItem,
         descriptor: &str,
     ) -> String {
-        catch_unwind(AssertUnwindSafe(|| {
+        catch_silent(|| {
             decompile_class_ext_with_census(
                 dex,
                 bytes,
@@ -46,7 +65,7 @@ impl DecompileContext {
                 Some(&self.type_to_class_def),
                 Some(&self.census),
             )
-        }))
+        })
         .unwrap_or_else(|_| format!("// decompilation panicked for {descriptor}\n"))
     }
 }
@@ -117,6 +136,25 @@ const FULL_SOURCE_CLASS_LIMIT: usize = 64;
 const MAX_LISTED_CLASSES: usize = 200;
 const MAX_CHANGED_CLASSES: usize = 100;
 
+/// Compare two DEX files at class granularity with the default class report
+/// (generated `R$*`/synthetic classes folded into a compact summary).
+pub fn compare_dex(
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+    context: usize,
+    max_hunks: usize,
+    mapping: Option<&ProguardMapping>,
+) -> Result<TextDiff, String> {
+    compare_dex_with_options(
+        left_bytes,
+        right_bytes,
+        context,
+        max_hunks,
+        mapping,
+        DexCompareOptions::default(),
+    )
+}
+
 /// Compare two DEX files at class granularity.
 ///
 /// Decompiling every class and running a line diff over both full listings is
@@ -127,16 +165,19 @@ const MAX_CHANGED_CLASSES: usize = 100;
 ///   compared as Java source;
 /// - lists descriptors for large one-sided class sets instead of decompiling
 ///   thousands of added/removed classes;
-/// - caps the number of changed classes included in the text report.
+/// - caps the number of changed classes included in the text report;
+/// - by default folds generated resource/synthetic classes so resource ID churn
+///   does not bury application code changes.
 ///
 /// Every actual class-level change is still summarized. For small APKs, full
 /// source is kept for one-sided classes as before.
-pub fn compare_dex(
+pub fn compare_dex_with_options(
     left_bytes: &[u8],
     right_bytes: &[u8],
     context: usize,
     max_hunks: usize,
     mapping: Option<&ProguardMapping>,
+    options: DexCompareOptions,
 ) -> Result<TextDiff, String> {
     let left_dex =
         DexFile::parse(left_bytes, None).map_err(|error| format!("DEX parse (left): {error:?}"))?;
@@ -144,8 +185,24 @@ pub fn compare_dex(
         .map_err(|error| format!("DEX parse (right): {error:?}"))?;
     let left_model = DexSemanticModel::build_from_dex(&left_dex, left_bytes, mapping)?;
     let right_model = DexSemanticModel::build_from_dex(&right_dex, right_bytes, mapping)?;
-    let left_classes = class_indices(&left_dex, mapping, &left_model);
-    let right_classes = class_indices(&right_dex, mapping, &right_model);
+    let mut left_classes = class_indices(&left_dex, mapping, &left_model);
+    let mut right_classes = class_indices(&right_dex, mapping, &right_model);
+
+    let (ignored_left, ignored_right) = if options.generated == DexGeneratedClasses::Ignore {
+        let ignored_left = left_classes
+            .keys()
+            .filter(|key| class_is_generated(&left_model, key))
+            .count();
+        let ignored_right = right_classes
+            .keys()
+            .filter(|key| class_is_generated(&right_model, key))
+            .count();
+        left_classes.retain(|key, _| !class_is_generated(&left_model, key));
+        right_classes.retain(|key, _| !class_is_generated(&right_model, key));
+        (ignored_left, ignored_right)
+    } else {
+        (0, 0)
+    };
 
     let mut pairs: Vec<DexClassPair> = left_classes
         .iter()
@@ -190,17 +247,17 @@ pub fn compare_dex(
     }
     pairs.sort_by(|left, right| left.left_key.cmp(&right.left_key));
 
-    let only_left: Vec<String> = left_classes
+    let only_left_all: Vec<String> = left_classes
         .keys()
         .filter(|key| !paired_left.contains(*key))
         .cloned()
         .collect();
-    let only_right: Vec<String> = right_classes
+    let only_right_all: Vec<String> = right_classes
         .keys()
         .filter(|key| !paired_right.contains(*key))
         .cloned()
         .collect();
-    let changed: Vec<DexClassPair> = pairs
+    let changed_all: Vec<DexClassPair> = pairs
         .iter()
         .filter(|pair| {
             let left = left_model.classes.get(&pair.left_key);
@@ -212,6 +269,42 @@ pub fn compare_dex(
         })
         .cloned()
         .collect();
+
+    let fold = options.generated == DexGeneratedClasses::Fold;
+    let (changed_folded, changed, only_left_folded, only_left, only_right_folded, only_right) =
+        if fold {
+            let (changed_folded, changed): (Vec<_>, Vec<_>) =
+                changed_all.into_iter().partition(|pair| {
+                    class_is_generated(&left_model, &pair.left_key)
+                        || class_is_generated(&right_model, &pair.right_key)
+                });
+            let (only_left_folded, only_left): (Vec<_>, Vec<_>) = only_left_all
+                .into_iter()
+                .partition(|key| class_is_generated(&left_model, key));
+            let (only_right_folded, only_right): (Vec<_>, Vec<_>) = only_right_all
+                .into_iter()
+                .partition(|key| class_is_generated(&right_model, key));
+            (
+                changed_folded,
+                changed,
+                only_left_folded,
+                only_left,
+                only_right_folded,
+                only_right,
+            )
+        } else {
+            (
+                Vec::new(),
+                changed_all,
+                Vec::new(),
+                only_left_all,
+                Vec::new(),
+                only_right_all,
+            )
+        };
+    let changed_total = changed.len() + changed_folded.len();
+    let only_left_total = only_left.len() + only_left_folded.len();
+    let only_right_total = only_right.len() + only_right_folded.len();
 
     let left_full_source = only_left.len() <= FULL_SOURCE_CLASS_LIMIT;
     let right_full_source = only_right.len() <= FULL_SOURCE_CLASS_LIMIT;
@@ -242,20 +335,48 @@ pub fn compare_dex(
 
     let left_sources = decompile_indices(&left_dex, left_bytes, &left_jobs);
     let right_sources = decompile_indices(&right_dex, right_bytes, &right_jobs);
-    let total = left_classes.len() + only_right.len();
+    let total = left_classes.len() + only_right_total;
     let mut summary = format!(
         "// DEX class summary: total={} common={} changed={} only-left={} only-right={}\n\
          // unchanged classes are omitted from this report\n",
         total,
         pairs.len(),
-        changed.len(),
-        only_left.len(),
-        only_right.len()
+        changed_total,
+        only_left_total,
+        only_right_total
     );
     if !left_full_source || !right_full_source {
         summary.push_str(
             "// large one-sided class sets are listed by descriptor; class bodies are omitted\n",
         );
+    }
+    if options.generated == DexGeneratedClasses::Ignore && (ignored_left + ignored_right > 0) {
+        summary.push_str(&format!(
+            "// generated classes ignored: left={ignored_left} right={ignored_right}\n"
+        ));
+    }
+    if fold
+        && changed_total + only_left_total + only_right_total > 0
+        && (!changed_folded.is_empty()
+            || !only_left_folded.is_empty()
+            || !only_right_folded.is_empty())
+    {
+        let (mut resource, mut synthetic) = (0usize, 0usize);
+        for pair in &changed_folded {
+            add_generated_kind(&left_model, &pair.left_key, &mut resource, &mut synthetic);
+        }
+        for key in &only_left_folded {
+            add_generated_kind(&left_model, key, &mut resource, &mut synthetic);
+        }
+        for key in &only_right_folded {
+            add_generated_kind(&right_model, key, &mut resource, &mut synthetic);
+        }
+        summary.push_str(&format!(
+            "// generated classes summarized: changed={} only-left={} only-right={} (resource={resource}, synthetic={synthetic}); pass --include-dex-generated to expand\n",
+            changed_folded.len(),
+            only_left_folded.len(),
+            only_right_folded.len(),
+        ));
     }
     let mut left_view = summary.clone();
     let mut right_view = summary;
@@ -294,6 +415,28 @@ pub fn compare_dex(
             }
         }
     }
+    if !only_left_folded.is_empty() {
+        let header = format!(
+            "// generated classes only in left: {}\n",
+            only_left_folded.len()
+        );
+        left_view.push_str(&header);
+        right_view.push_str(&header);
+        for key in only_left_folded.iter().take(MAX_LISTED_CLASSES) {
+            if let Some(class) = left_classes.get(key) {
+                left_view.push_str("// ");
+                left_view.push_str(&class_label(&class.descriptor, mapping));
+                left_view.push_str(" [generated]\n");
+            }
+        }
+        if only_left_folded.len() > MAX_LISTED_CLASSES {
+            let note = format!(
+                "// ... {} more generated only-left classes\n",
+                only_left_folded.len() - MAX_LISTED_CLASSES
+            );
+            left_view.push_str(&note);
+        }
+    }
 
     if !only_right.is_empty() {
         let header = format!("// classes only in right: {}\n", only_right.len());
@@ -328,6 +471,43 @@ pub fn compare_dex(
                 right_view.push_str(&note);
             }
         }
+    }
+    if !only_right_folded.is_empty() {
+        let header = format!(
+            "// generated classes only in right: {}\n",
+            only_right_folded.len()
+        );
+        left_view.push_str(&header);
+        right_view.push_str(&header);
+        for key in only_right_folded.iter().take(MAX_LISTED_CLASSES) {
+            if let Some(class) = right_classes.get(key) {
+                right_view.push_str("// ");
+                right_view.push_str(&class_label(&class.descriptor, mapping));
+                right_view.push_str(" [generated]\n");
+            }
+        }
+        if only_right_folded.len() > MAX_LISTED_CLASSES {
+            let note = format!(
+                "// ... {} more generated only-right classes\n",
+                only_right_folded.len() - MAX_LISTED_CLASSES
+            );
+            right_view.push_str(&note);
+        }
+    }
+
+    if !changed_folded.is_empty() {
+        let (mut resource, mut synthetic) = (0usize, 0usize);
+        for pair in &changed_folded {
+            add_generated_kind(&left_model, &pair.left_key, &mut resource, &mut synthetic);
+        }
+        left_view.push_str(&format!(
+            "// folded generated changes (left): {} (resource={resource}, synthetic={synthetic}; use --include-dex-generated to show details)\n",
+            changed_folded.len()
+        ));
+        right_view.push_str(&format!(
+            "// folded generated changes (right): {} (resource={resource}, synthetic={synthetic}; use --include-dex-generated to show details)\n",
+            changed_folded.len()
+        ));
     }
 
     if !changed.is_empty() {
@@ -386,12 +566,40 @@ pub fn compare_dex(
         }
     }
 
+    let detail_truncated = changed.len() > MAX_CHANGED_CLASSES
+        || !left_full_source
+        || !right_full_source
+        || only_left_folded.len() > MAX_LISTED_CLASSES
+        || only_right_folded.len() > MAX_LISTED_CLASSES;
     let mut diff =
         text::compare_text_options(&left_view, &right_view, context, max_hunks, false, false);
+    diff.truncated |= detail_truncated;
     diff.format = "dex-java".to_string();
     diff.encoding_left = "utf-8".to_string();
     diff.encoding_right = "utf-8".to_string();
     Ok(diff)
+}
+
+fn class_is_generated(model: &DexSemanticModel, key: &str) -> bool {
+    model
+        .classes
+        .get(key)
+        .is_some_and(ClassSemantics::is_generated_class)
+}
+
+fn add_generated_kind(
+    model: &DexSemanticModel,
+    key: &str,
+    resource: &mut usize,
+    synthetic: &mut usize,
+) {
+    if let Some(class) = model.classes.get(key) {
+        if class.is_resource_class() {
+            *resource += 1;
+        } else {
+            *synthetic += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

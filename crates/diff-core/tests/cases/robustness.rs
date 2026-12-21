@@ -453,7 +453,7 @@ fn directory_scan_at_the_exact_entry_limit_is_complete() {
 }
 
 #[test]
-fn table_change_limit_marks_the_comparison_incomplete() {
+fn table_change_limit_is_detail_truncation_not_input_skipping() {
     let dir = tempdir().unwrap();
     let left = dir.path().join("left.csv");
     let right = dir.path().join("right.csv");
@@ -464,7 +464,8 @@ fn table_change_limit_marks_the_comparison_incomplete() {
     };
     let report = DiffEngine::new(options).compare(&left, &right).unwrap();
     assert_eq!(report.status, DiffStatus::Different);
-    assert_eq!(report.completeness, ComparisonCompleteness::Truncated);
+    assert_eq!(report.completeness, ComparisonCompleteness::DetailTruncated);
+    assert!(report.covers_all_input());
     assert!(
         report
             .warnings

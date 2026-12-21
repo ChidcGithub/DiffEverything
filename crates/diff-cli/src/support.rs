@@ -420,10 +420,13 @@ const FORMATS: &[FormatInfo] = &[
             "Native function boundaries, symbols, call graph and basic-block hashes",
             "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
             "Large one-sided class sets summarized by descriptor",
+            "Generated R$*/synthetic DEX classes folded by default; `--include-dex-generated` / `--ignore-dex-generated` control them",
+            "Panic-safe embedded native disassembly with raw-word fallback",
             "Packed/APK-shell detection with legal confirmation",
         ],
         notes: &[
             "Full DEX/native detail uses the decompilation prompt; `-y` accepts.",
+            "Split opt-outs: `--no-dex-decompile`, `--no-native-disasm` (or `--no-decompile` for both).",
             "Unmapped obfuscated names are kept and marked `[obfuscated]`.",
         ],
     },
@@ -562,7 +565,10 @@ const FORMATS: &[FormatInfo] = &[
             "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
             "Optional Java source decompilation in full mode",
         ],
-        notes: &["Unmapped obfuscated names are kept and marked `[obfuscated]`."],
+        notes: &[
+            "Unmapped obfuscated names are kept and marked `[obfuscated]`.",
+            "Generated R$*/synthetic classes are folded by default; use `--include-dex-generated` or `--ignore-dex-generated`.",
+        ],
     },
     FormatInfo {
         name: "git-index",

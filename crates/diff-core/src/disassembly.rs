@@ -1,6 +1,7 @@
 use crate::diff::native_semantic;
 use crate::diff::text;
 use crate::model::DecompilationDiff;
+use crate::panic_guard::catch_silent;
 use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -38,6 +39,17 @@ pub fn compare_paths(
     right: &Path,
     options: &DisassemblyOptions,
 ) -> Result<DecompilationDiff, String> {
+    match catch_silent(|| compare_paths_inner(left, right, options)) {
+        Ok(result) => result,
+        Err(()) => Err("native disassembly panicked; comparison degraded".to_string()),
+    }
+}
+
+fn compare_paths_inner(
+    left: &Path,
+    right: &Path,
+    options: &DisassemblyOptions,
+) -> Result<DecompilationDiff, String> {
     let left_output = if let Some(tool) = &options.tool {
         disassemble_external(tool, left)?
     } else {
@@ -57,13 +69,24 @@ pub fn compare_bytes(
     right: &[u8],
     options: &DisassemblyOptions,
 ) -> Result<DecompilationDiff, String> {
+    match catch_silent(|| compare_bytes_inner(left, right, options)) {
+        Ok(result) => result,
+        Err(()) => Err("native disassembly panicked; comparison degraded".to_string()),
+    }
+}
+
+fn compare_bytes_inner(
+    left: &[u8],
+    right: &[u8],
+    options: &DisassemblyOptions,
+) -> Result<DecompilationDiff, String> {
     if options.tool.is_some() {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let left_path = directory.path().join("left.bin");
         let right_path = directory.path().join("right.bin");
         std::fs::write(&left_path, left).map_err(|error| error.to_string())?;
         std::fs::write(&right_path, right).map_err(|error| error.to_string())?;
-        return compare_paths(&left_path, &right_path, options);
+        return compare_paths_inner(&left_path, &right_path, options);
     }
     let left_output = disassemble_bytes(left)?;
     let right_output = disassemble_bytes(right)?;
@@ -169,6 +192,13 @@ fn emit_unknown(output: &mut String, address: u64, bytes: &[u8]) {
     }
 }
 
+/// Run an embedded decoder/display operation without letting a decoder panic
+/// abort the whole comparison. Some third-party instruction decoders panic on
+/// nonconforming encodings; those bytes are emitted as raw data instead.
+fn catch_embedded_decode_panic<T>(decode: impl FnOnce() -> T) -> Option<T> {
+    catch_silent(decode).ok()
+}
+
 macro_rules! decode_section {
     ($decoder:expr, $data:expr, $address:expr, $symbols:expr, $output:expr, $step:expr) => {{
         let decoder = $decoder;
@@ -179,21 +209,28 @@ macro_rules! decode_section {
             if let Some(name) = $symbols.get(&address) {
                 let _ = writeln!($output, "<{name}>:");
             }
-            let mut reader = U8Reader::new(&data[offset..]);
-            match decoder.decode(&mut reader) {
-                Ok(instruction) => {
-                    let consumed =
-                        <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
-                    if consumed == 0 {
-                        break;
+            let decoded = catch_embedded_decode_panic(|| {
+                let mut reader = U8Reader::new(&data[offset..]);
+                match decoder.decode(&mut reader) {
+                    Ok(instruction) => {
+                        let consumed =
+                            <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
+                        if consumed == 0 {
+                            Ok(None)
+                        } else {
+                            Ok(Some((consumed, instruction.to_string())))
+                        }
                     }
+                    Err(error) => Err(error.data_exhausted()),
+                }
+            });
+            match decoded {
+                Some(Ok(Some((consumed, instruction)))) => {
                     let _ = writeln!($output, "{address:x}: {instruction}");
                     offset += consumed;
                 }
-                Err(error) => {
-                    if error.data_exhausted() {
-                        break;
-                    }
+                Some(Ok(None)) | Some(Err(true)) => break,
+                Some(Err(false)) | None => {
                     let skip = ($step).min(data.len() - offset);
                     emit_unknown(&mut $output, address, &data[offset..offset + skip]);
                     offset += skip;
@@ -206,6 +243,11 @@ macro_rules! decode_section {
 macro_rules! decode_arm_section {
     ($data:expr, $address:expr, $symbols:expr, $modes:expr, $output:expr) => {{
         let mut decoder = <yaxpeax_arm::armv7::ARMv7 as yaxpeax_arch::Arch>::Decoder::default();
+        // Default ARMv7 decoding allows nonconforming encodings that can reach
+        // invalid register operands inside yaxpeax-arm (e.g. LDRD with Rt=15
+        // constructs Rt+1=16 and panics). Require conforming encodings so such
+        // words fall back to raw .word/.hword output.
+        decoder.set_allow_nonconforming(false);
         let data: &[u8] = $data;
         let mut offset = 0usize;
         while offset < data.len() {
@@ -216,21 +258,28 @@ macro_rules! decode_arm_section {
             if let Some(name) = $symbols.get(&address) {
                 let _ = writeln!($output, "<{name}>:");
             }
-            let mut reader = U8Reader::new(&data[offset..]);
-            match decoder.decode(&mut reader) {
-                Ok(instruction) => {
-                    let consumed =
-                        <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
-                    if consumed == 0 {
-                        break;
+            let decoded = catch_embedded_decode_panic(|| {
+                let mut reader = U8Reader::new(&data[offset..]);
+                match decoder.decode(&mut reader) {
+                    Ok(instruction) => {
+                        let consumed =
+                            <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
+                        if consumed == 0 {
+                            Ok(None)
+                        } else {
+                            Ok(Some((consumed, instruction.to_string())))
+                        }
                     }
+                    Err(error) => Err(error.data_exhausted()),
+                }
+            });
+            match decoded {
+                Some(Ok(Some((consumed, instruction)))) => {
                     let _ = writeln!($output, "{address:x}: {instruction}");
                     offset += consumed;
                 }
-                Err(error) => {
-                    if error.data_exhausted() {
-                        break;
-                    }
+                Some(Ok(None)) | Some(Err(true)) => break,
+                Some(Err(false)) | None => {
                     let step = if decoder.in_thumb_mode() { 2 } else { 4 };
                     let skip = step.min(data.len() - offset);
                     emit_unknown(&mut $output, address, &data[offset..offset + skip]);
@@ -248,6 +297,13 @@ macro_rules! decode_arm_section {
 /// removes addresses so layout shifts do not dominate the diff. Fat Mach-O
 /// images emit every supported architecture slice in file order.
 pub fn disassemble_bytes(bytes: &[u8]) -> Result<String, String> {
+    match catch_silent(|| disassemble_bytes_inner(bytes)) {
+        Ok(result) => result,
+        Err(()) => Err("embedded disassembler panicked; comparison degraded".to_string()),
+    }
+}
+
+fn disassemble_bytes_inner(bytes: &[u8]) -> Result<String, String> {
     if let Some(slices) = fat_macho_slices(bytes) {
         let slices = slices?;
         return disassemble_fat_slices(&slices);

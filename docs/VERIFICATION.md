@@ -6,6 +6,31 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Release Verification (v2.0.0-indev1221 - Cyprus)
+
+DiffEverything 2.0.0-indev1221 hardens `--detail full`, split decompilation controls, completeness semantics and DEX report noise:
+
+- Native embedded disassembly is panic-safe: ARM decoding rejects nonconforming encodings, each decode/format step and the outer disassembly/DEX boundary are isolated with thread-local panic-output suppression, and malformed instructions fall back to `.hword`/`.word` raw data (regression: `arm_nonconforming_ldrd_becomes_raw_word_without_panicking`, `decoder_panic_is_contained`, `panic_guard::tests::catches_panics_and_restores_the_hook_flag`).
+- `--no-dex-decompile` and `--no-native-disasm` split the old `--no-decompile` opt-out (which remains the shorthand for both); `DecompileOptions::allow_dex` keeps headless/interactive approval behavior per pipeline (`split_decompile_flags_preserve_the_other_language_path`).
+- `ComparisonCompleteness` distinguishes input-skipped `Truncated` (exit code `3` for equal verdicts) from report-detail `DetailTruncated` (all input compared, exit codes unchanged); JSON uses `"detail_truncated"`. Table/workbook/structured/ARSC/DEX/text/token/tree/binary detail caps propagate `DetailTruncated`, concise caps stay display-only, summaries carry a partial qualifier, and input-limit reasons render next to the summary (`table_change_limit_is_detail_truncation_not_input_skipping`, `exit_code_3_when_equal_but_truncated`, `detail_truncation_is_labeled_separately_from_skipped_input`).
+- Generated DEX `R`/`R$*` resource holders, `ACC_SYNTHETIC` classes and synthetic lambda/trampoline patterns are folded into a compact summary by default; `--include-dex-generated` expands them and `--ignore-dex-generated` excludes them entirely (`folds_resource_classes_by_default_and_can_expand_or_ignore_them`, `classifies_resource_and_synthetic_classes`, `class_synthetic_flag_marks_generated_classes`, `dex_generated_class_flags_control_resource_noise`).
+- Report schema remains `schema_version: "2.0"`; the additive `detail_truncated` completeness value is reflected in `docs/REPORT-SCHEMA.md` and `docs/diff-report-v2.schema.json`. README/ARCHITECTURE/FEATURE-MATRIX and `--support` describe the new switches and behavior.
+
+Local verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked --no-default-features                        passed: 728 tests
+cargo test --workspace --locked                                              passed: 769 tests
+cargo test --workspace --locked --all-features                               passed: 789 tests
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1221 (Cyprus)
+```
+
+Release notes are in `docs/releases/v2.0.0-indev1221.md`; the tag-triggered release workflow builds the same `minimal`/`standard`/`full` × Windows/Linux/macOS matrix as `v2.0.0-indev1219`.
+
 ## Release Verification (v2.0.0-indev1219 - Cyprus)
 
 DiffEverything 2.0.0-indev1219 splits heavy optional dependencies behind Cargo features and publishes multiple feature combinations:

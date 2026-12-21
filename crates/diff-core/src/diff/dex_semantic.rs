@@ -73,6 +73,8 @@ pub struct ClassSemantics {
     pub mapped: bool,
     pub obfuscated: bool,
     pub access_flags: u32,
+    /// ACC_SYNTHETIC on the class definition (compiler/R8-generated class).
+    pub synthetic: bool,
     pub superclass: Option<String>,
     pub interfaces: Vec<String>,
     pub structure_key: String,
@@ -317,6 +319,7 @@ impl DexSemanticModel {
                 mapped: class_name.mapped,
                 obfuscated: class_name.obfuscated,
                 access_flags: class_def.access_flags,
+                synthetic: class_def.access_flags & SYNTHETIC_FLAG != 0,
                 superclass,
                 interfaces,
                 structure_key,
@@ -718,6 +721,22 @@ pub(crate) fn enclosing_key(identity: &EnclosingIdentity) -> String {
 }
 
 impl ClassSemantics {
+    /// Android resource holder classes (`R`, `R$id`, `R$string`, ...). Their
+    /// fields are generated integer IDs that change on almost every rebuild.
+    pub fn is_resource_class(&self) -> bool {
+        is_resource_name(&self.descriptor) || (self.mapped && is_resource_name(&self.display))
+    }
+
+    /// Compiler/R8/Kotlin-generated classes that are rarely useful in a review
+    /// diff: resource holders, ACC_SYNTHETIC classes, and synthetic lambda /
+    /// trampoline name patterns.
+    pub fn is_generated_class(&self) -> bool {
+        self.is_resource_class()
+            || self.synthetic
+            || is_generated_class_name(&self.descriptor)
+            || (self.mapped && is_generated_class_name(&self.display))
+    }
+
     pub fn equivalent(&self, other: &Self) -> bool {
         if self.access_flags != other.access_flags
             || self.superclass != other.superclass
@@ -1480,6 +1499,24 @@ fn state_label(mapped: bool, obfuscated: bool) -> &'static str {
 /// per-method ordinal are enough to recognize the same implementation.
 pub(crate) fn lambda_key(outer: &str, method: &str, ordinal: usize, bootstrap: &str) -> String {
     format!("lambda:{outer}:{method}:{ordinal}:{bootstrap}")
+}
+
+fn is_resource_name(name: &str) -> bool {
+    let trimmed = name
+        .trim_start_matches('L')
+        .trim_end_matches(';')
+        .trim_end_matches('/');
+    let simple = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    simple == "R" || simple.starts_with("R$")
+}
+
+pub(crate) fn is_generated_class_name(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('L').trim_end_matches(';');
+    trimmed.contains("$$ExternalSynthetic")
+        || trimmed.contains("$$Lambda$")
+        || trimmed.contains("$$ExternalSyntheticLambda")
+        || trimmed.ends_with("$-CC")
+        || trimmed.contains("/$$")
 }
 
 fn structure_key(

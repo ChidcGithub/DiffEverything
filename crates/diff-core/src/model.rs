@@ -289,10 +289,18 @@ impl DiffStatus {
 /// Whether a comparison examined everything it was asked to compare.
 ///
 /// `status` says what was found; `completeness` says how much of the input
-/// that verdict covers. An `Equal` node with `Truncated` completeness only
-/// means that nothing differed among the entries, bytes or levels that were
-/// actually compared, because a limit (entry cap, depth, directory scan or
-/// resource budget) omitted the rest.
+/// that verdict covers.
+///
+/// - [`ComparisonCompleteness::Complete`]: all input was compared and all
+///   report detail is present.
+/// - [`ComparisonCompleteness::Truncated`]: a limit omitted part of the
+///   *input* (entry cap, depth, directory scan, resource budget, page/block
+///   cap). An `Equal` status then only covers the compared part and the CLI
+///   exits `3` so scripts cannot mistake it for identical input.
+/// - [`ComparisonCompleteness::DetailTruncated`]: all input was compared, but
+///   a report-detail limit (changed rows/cells, structured changes, hunks,
+///   binary rows, omitted one-sided/class bodies) capped what is rendered.
+///   The verdict still covers the whole input and an `Equal` report exits `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -300,26 +308,45 @@ pub enum ComparisonCompleteness {
     #[default]
     Complete,
     Truncated,
+    DetailTruncated,
 }
 
 impl ComparisonCompleteness {
+    /// True only when the input and report detail are both complete.
     pub fn is_complete(self) -> bool {
         matches!(self, Self::Complete)
+    }
+
+    /// True when all input was compared (report detail may still be capped).
+    pub fn covers_all_input(self) -> bool {
+        !matches!(self, Self::Truncated)
+    }
+
+    pub fn is_input_truncated(self) -> bool {
+        matches!(self, Self::Truncated)
+    }
+
+    pub fn is_detail_truncated(self) -> bool {
+        matches!(self, Self::DetailTruncated)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Complete => "COMPLETE",
             Self::Truncated => "TRUNCATED",
+            Self::DetailTruncated => "DETAIL TRUNCATED",
         }
     }
 
     /// Collapses a parent's completeness from its own and a child's value.
+    /// Input truncation dominates detail-only truncation.
     pub fn merge(self, other: Self) -> Self {
-        if self.is_complete() && other.is_complete() {
+        if self.is_input_truncated() || other.is_input_truncated() {
+            Self::Truncated
+        } else if self.is_complete() && other.is_complete() {
             Self::Complete
         } else {
-            Self::Truncated
+            Self::DetailTruncated
         }
     }
 }
@@ -426,8 +453,9 @@ pub struct DiffReport {
     /// ratios; structured formats without a reliable total leave this unset.
     #[serde(default)]
     pub difference_ratio: Option<f64>,
-    /// `Truncated` when any limit omitted part of the input; an `Equal` status
-    /// then only covers what was compared.
+    /// `Truncated` when any limit omitted part of the input (an `Equal` status
+    /// then only covers what was compared); `DetailTruncated` when all input
+    /// was compared but report detail was capped.
     #[serde(default)]
     pub completeness: ComparisonCompleteness,
     /// Total bytes of unpacked data (archive entries, decompressed streams)
@@ -483,6 +511,12 @@ impl DiffReport {
 
     pub fn is_complete(&self) -> bool {
         self.completeness.is_complete()
+    }
+
+    /// True when every input entry/page/block was compared, even if the report
+    /// capping (detail-only truncation) omitted some rendered changes.
+    pub fn covers_all_input(&self) -> bool {
+        self.completeness.covers_all_input()
     }
 
     /// Machine-readable verdict key used by JSON and renderers.
@@ -544,7 +578,8 @@ pub struct DiffNode {
     pub status: DiffStatus,
     pub body: DiffBody,
     /// `Truncated` when a limit omitted part of this node's input (entries
-    /// skipped, depth reached, directory not scanned, budget exhausted).
+    /// skipped, depth reached, directory not scanned, budget exhausted);
+    /// `DetailTruncated` when only rendered report detail was capped.
     #[serde(default)]
     pub completeness: ComparisonCompleteness,
     #[serde(default, skip_serializing_if = "Option::is_none")]

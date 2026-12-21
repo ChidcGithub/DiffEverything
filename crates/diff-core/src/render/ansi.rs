@@ -1,7 +1,7 @@
 use crate::model::*;
 use crate::render::{
-    RenderOptions, display_path, human_size, marker_for, sanitize_controls, summary_parts,
-    truncate_chars,
+    RenderOptions, display_path, human_size, input_truncation_details, marker_for,
+    sanitize_controls, summary_parts_for, truncate_chars,
 };
 use std::fmt::Write;
 
@@ -108,21 +108,26 @@ fn render_plain_header(report: &DiffReport, options: &RenderOptions, out: &mut S
         "status : {}",
         paint_status(report.status, options.color)
     );
-    if !report.is_complete() {
-        let _ = writeln!(
-            out,
-            "completeness: {} (part of the input was skipped by limits; see warnings)",
-            paint("TRUNCATED", BOLD_YELLOW, options.color)
-        );
-    }
     if report.completely_different || options.show_verdict {
         let _ = writeln!(out, "verdict: {}", paint_verdict(report, options.color));
     }
-    let _ = writeln!(
-        out,
-        "summary: {}",
-        summary_parts(&report.summary).join(" | ")
-    );
+    let _ = writeln!(out, "summary: {}", summary_parts_for(report).join(" | "));
+    if report.completeness.is_input_truncated() {
+        let _ = writeln!(
+            out,
+            "completeness: {} (part of the input was skipped by limits; counts cover only compared entries)",
+            paint("TRUNCATED", BOLD_YELLOW, options.color)
+        );
+        for detail in input_truncation_details(report) {
+            let _ = writeln!(out, "  input: {}", truncate_chars(&detail, 500));
+        }
+    } else if report.completeness.is_detail_truncated() {
+        let _ = writeln!(
+            out,
+            "completeness: {} (all input was compared; some report detail was capped by limits)",
+            paint("DETAIL TRUNCATED", YELLOW, options.color)
+        );
+    }
     let _ = writeln!(out, "elapsed: {} ms", report.elapsed_ms);
 }
 
@@ -152,18 +157,6 @@ fn render_rich_header(report: &DiffReport, options: &RenderOptions, out: &mut St
         field_label("status", options),
         status_badge(report.status, options)
     );
-    if !report.is_complete() {
-        let _ = writeln!(
-            out,
-            "{} {}",
-            field_label("completeness", options),
-            paint(
-                "TRUNCATED (part of the input was skipped by limits)",
-                BOLD_YELLOW,
-                options.color
-            )
-        );
-    }
     if report.completely_different || options.show_verdict {
         let _ = writeln!(
             out,
@@ -172,13 +165,44 @@ fn render_rich_header(report: &DiffReport, options: &RenderOptions, out: &mut St
             paint_verdict(report, options.color)
         );
     }
-    let summary = summary_parts(&report.summary).join(" | ");
+    let summary = summary_parts_for(report).join(" | ");
     let _ = writeln!(
         out,
         "{} {}",
         field_label("summary", options),
         paint(&summary, DIM, options.color)
     );
+    if report.completeness.is_input_truncated() {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            field_label("completeness", options),
+            paint(
+                "TRUNCATED (part of the input was skipped by limits; counts cover only compared entries)",
+                BOLD_YELLOW,
+                options.color
+            )
+        );
+        for detail in input_truncation_details(report) {
+            let _ = writeln!(
+                out,
+                "         {} {}",
+                paint("!", BOLD_YELLOW, options.color),
+                truncate_chars(&detail, 500)
+            );
+        }
+    } else if report.completeness.is_detail_truncated() {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            field_label("completeness", options),
+            paint(
+                "DETAIL TRUNCATED (all input was compared; some report detail was capped by limits)",
+                YELLOW,
+                options.color
+            )
+        );
+    }
     let _ = writeln!(
         out,
         "{} {}",

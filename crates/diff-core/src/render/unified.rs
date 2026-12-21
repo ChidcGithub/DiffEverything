@@ -1,6 +1,7 @@
 use crate::model::*;
 use crate::render::{
-    changed_entries, display_node_label, display_path, sanitize_controls, summary_parts,
+    changed_entries, display_node_label, display_path, input_truncation_details, sanitize_controls,
+    summary_parts_for,
 };
 use std::fmt::Write;
 
@@ -8,6 +9,20 @@ use std::fmt::Write;
 /// machine-friendly note so the format remains usable in pipelines.
 pub fn render(report: &DiffReport) -> String {
     let mut out = String::new();
+    if report.completeness.is_input_truncated() {
+        let _ = writeln!(
+            out,
+            "# input truncated: part of the input was skipped by limits; counts cover only compared entries"
+        );
+        for detail in input_truncation_details(report) {
+            let _ = writeln!(out, "# input: {}", sanitize_controls(&detail));
+        }
+    } else if report.completeness.is_detail_truncated() {
+        let _ = writeln!(
+            out,
+            "# detail truncated: all input was compared; some report detail was capped by limits"
+        );
+    }
     render_node(&report.root, report, &mut out);
     if let Some(decompiled) = &report.decompiled {
         let _ = writeln!(out, "--- {} (decompiled)", report.left.path);
@@ -82,8 +97,13 @@ pub fn render_summary(report: &DiffReport) -> String {
     let _ = writeln!(
         out,
         "# {}",
-        sanitize_controls(&summary_parts(&report.summary).join(" | "))
+        sanitize_controls(&summary_parts_for(report).join(" | "))
     );
+    if report.completeness.is_input_truncated() {
+        for detail in input_truncation_details(report) {
+            let _ = writeln!(out, "# input: {}", sanitize_controls(&detail));
+        }
+    }
     let entries = changed_entries(&report.root);
     if !entries.is_empty() {
         let _ = writeln!(out, "# changed paths:");

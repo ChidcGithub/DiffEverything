@@ -134,6 +134,94 @@ fn compares_apk_dex_without_noise_for_debug_names() {
     assert!(text.contains("class Lc/k/BuildConfig;"), "{text}");
 }
 
+fn diff_text(diff: &TextDiff) -> String {
+    diff.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn folds_resource_classes_by_default_and_can_expand_or_ignore_them() {
+    let left = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let mut right = left.clone();
+    // Change only R$string's static resource ID (0x7f040000 -> 0x7e040000).
+    let pattern = 0x7f04_0000u32.to_le_bytes();
+    let position = right
+        .windows(pattern.len())
+        .position(|window| window == pattern)
+        .expect("R$string static value");
+    right[position..position + 4].copy_from_slice(&0x7e04_0000u32.to_le_bytes());
+    fix_dex_checksum(&mut right);
+
+    let folded = compare_dex(&left, &right, 400, 200, None).unwrap();
+    let text = diff_text(&folded);
+    assert!(text.contains("generated classes summarized"), "{text}");
+    assert!(text.contains("folded generated changes"), "{text}");
+    assert!(text.contains("DEX class summary"), "{text}");
+    assert!(!text.contains("class Lcom/example/R$string;"), "{text}");
+
+    let included = compare_dex_with_options(
+        &left,
+        &right,
+        400,
+        200,
+        None,
+        DexCompareOptions {
+            generated: DexGeneratedClasses::Include,
+        },
+    )
+    .unwrap();
+    let included_text = diff_text(&included);
+    assert!(
+        included_text.contains("class Lcom/example/R$string;"),
+        "{included_text}"
+    );
+    assert!(
+        !included_text.contains("folded generated changes"),
+        "{included_text}"
+    );
+
+    let ignored = compare_dex_with_options(
+        &left,
+        &right,
+        400,
+        200,
+        None,
+        DexCompareOptions {
+            generated: DexGeneratedClasses::Ignore,
+        },
+    )
+    .unwrap();
+    assert_eq!(ignored.added_lines, 0, "{:?}", ignored.hunks);
+    assert_eq!(ignored.removed_lines, 0, "{:?}", ignored.hunks);
+    let ignored_text = diff_text(&ignored);
+    assert!(ignored_text.is_empty(), "{ignored_text}");
+}
+
+#[test]
+fn classifies_resource_and_synthetic_classes() {
+    let bytes = std::fs::read(fixture("dex/test1.dex")).unwrap();
+    let model = DexSemanticModel::build(&bytes, None).unwrap();
+    let resource = model.classes.get("Lcom/example/R$string;").unwrap();
+    assert!(resource.is_resource_class());
+    assert!(resource.is_generated_class());
+    let build_config = model.classes.get("Lcom/example/BuildConfig;").unwrap();
+    assert!(!build_config.is_resource_class());
+    assert!(!build_config.is_generated_class());
+    assert!(crate::diff::dex_semantic::is_generated_class_name(
+        "Lcom/example/Foo$$ExternalSyntheticLambda0;"
+    ));
+    assert!(crate::diff::dex_semantic::is_generated_class_name(
+        "Lcom/example/Foo$$Lambda$1;"
+    ));
+    assert!(!crate::diff::dex_semantic::is_generated_class_name(
+        "Lcom/example/Foo;"
+    ));
+}
+
 #[test]
 fn compares_dex_with_semantic_method_view() {
     let left = std::fs::read(fixture("dex/test1.dex")).unwrap();

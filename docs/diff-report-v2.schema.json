@@ -78,7 +78,8 @@
       "maximum": 1
     },
     "completeness": {
-      "enum": ["complete", "truncated"]
+      "enum": ["complete", "truncated", "detail_truncated"],
+      "description": "`complete`: all input compared and detail rendering complete. `truncated`: a limit skipped part of the input; an equal verdict exits 3. `detail_truncated`: all input compared, but a report-detail limit capped rendered changes; the verdict still covers the whole input."
     },
     "expanded_bytes": {
       "type": "integer",
@@ -143,7 +144,8 @@
           "enum": ["equal", "different", "unsupported", "error"]
         },
         "completeness": {
-          "enum": ["complete", "truncated"]
+          "enum": ["complete", "truncated", "detail_truncated"],
+          "description": "`truncated`: this node's input was partially skipped. `detail_truncated`: all input was compared but rendered detail was capped. Input truncation dominates detail truncation when merged upward."
         },
         "decompiled": {
           "type": "object"
