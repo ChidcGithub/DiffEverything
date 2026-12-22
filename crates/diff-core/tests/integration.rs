@@ -70,5 +70,8 @@ mod rar_filesystems;
 #[path = "cases/rocksdb_sstable.rs"]
 mod rocksdb_sstable;
 
+#[path = "cases/windows_artifacts.rs"]
+mod windows_artifacts;
+
 #[path = "cases/xps_visio.rs"]
 mod xps_visio;

@@ -142,6 +142,9 @@ pub enum FileKind {
     FlatBuffers,
     Certificate,
     Pdb,
+    Regf,
+    Lnk,
+    Evtx,
     Unknown,
 }
 
@@ -269,6 +272,9 @@ impl FileKind {
             Self::FlatBuffers => "flatbuffers",
             Self::Certificate => "certificate",
             Self::Pdb => "pdb",
+            Self::Regf => "regf",
+            Self::Lnk => "lnk",
+            Self::Evtx => "evtx",
             Self::Unknown => "unknown",
         }
     }
@@ -354,6 +360,9 @@ impl FileKind {
                 | Self::Tflite
                 | Self::FlatBuffers
                 | Self::Certificate
+                | Self::Regf
+                | Self::Lnk
+                | Self::Evtx
                 | Self::Rar
                 | Self::Fat
                 | Self::Ntfs

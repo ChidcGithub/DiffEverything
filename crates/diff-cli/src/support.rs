@@ -1327,6 +1327,53 @@ const FORMATS: &[FormatInfo] = &[
         notes: &["PEM chains compare as an ordered certificate array; malformed input falls back."],
     },
     FormatInfo {
+        name: "regf",
+        category: "Other formats",
+        aliases: &["regf", "hive", "registry-hive"],
+        summary: "Windows Registry hive files (REGF).",
+        features: &[
+            "Base-block sequence/version/timestamp/file-name/checksum validation",
+            "hive-bin and cell bounds checks with iterative key-tree traversal",
+            "NK/VK/SK records, full key paths, typed values (string/multi-sz/dword/qword/binary SHA-256)",
+            "Depth, key, value and byte caps with cycle detection",
+        ],
+        notes: &[
+            "Text `.reg` exports remain plain text; `.hiv` files with non-REGF content fall back safely.",
+            "Big-data (`db`) cells and transaction logs are not decoded.",
+        ],
+    },
+    FormatInfo {
+        name: "lnk",
+        category: "Other formats",
+        aliases: &["lnk", "shell-link", "shortcut"],
+        summary: "Windows Shell Link (.lnk) shortcut files.",
+        features: &[
+            "ShellLinkHeader flags, attributes, FILETIME timestamps, icon, show command and hotkey",
+            "LinkTargetIDList item summaries and digest; LinkInfo volume/network/local/UNC paths",
+            "StringData (Unicode/ANSI) and bounded ExtraData block summaries (Tracker/Console/Environment/Shim/KnownFolder/PropertyStore/etc.)",
+        ],
+        notes: &[
+            "Requires the `.lnk` extension with a valid header size/CLSID; malformed input falls back to binary.",
+            "Serialized PropertyStore payloads and ID-list item bodies are hashed rather than fully decoded.",
+        ],
+    },
+    FormatInfo {
+        name: "evtx",
+        category: "Other formats",
+        aliases: &["evtx", "event-log", "winevt"],
+        summary: "Windows XML Event Log (EVTX) files.",
+        features: &[
+            "File header, chunk headers, record counts and CRC-32 checks",
+            "Bounded BinXML template/substitution decoding for event fields",
+            "Provider, EventID, Level, Task, Opcode, Keywords, TimeCreated, Computer, Channel, EventData and UserData extraction",
+            "Per-event record id, FILETIME and BinXML SHA-256 digest with chunk/record caps",
+        ],
+        notes: &[
+            "Nested BinXML substitutions and full XML namespace/message rendering are not reproduced; arrays are flattened.",
+            "Malformed or truncated structural input falls back to binary comparison.",
+        ],
+    },
+    FormatInfo {
         name: "ssh-key",
         category: "Other formats",
         aliases: &["pub", "openssh", "ssh-key"],

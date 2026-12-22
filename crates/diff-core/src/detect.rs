@@ -144,6 +144,15 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if crate::diff::tflite::looks_like_tflite(bytes) {
         return FileKind::Tflite;
     }
+    if crate::diff::lnk::is_lnk_header(bytes) {
+        return FileKind::Lnk;
+    }
+    if crate::diff::regf::is_regf_header(bytes) {
+        return FileKind::Regf;
+    }
+    if crate::diff::evtx::is_evtx_header(bytes) {
+        return FileKind::Evtx;
+    }
 
     if is_png(bytes)
         || is_jpeg(bytes)
@@ -680,6 +689,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "fbs" | "fb" | "flatbuffer" => FileKind::FlatBuffers,
         "pem" | "crt" | "cer" | "der" => FileKind::Certificate,
         "pdb" => FileKind::Pdb,
+        "evtx" => FileKind::Evtx,
         "lzma" => FileKind::Lzma,
         "sz" | "snappy" => FileKind::Snappy,
         "ipynb" => FileKind::Notebook,
