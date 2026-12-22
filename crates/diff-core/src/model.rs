@@ -90,6 +90,9 @@ pub enum FileKind {
     Fat,
     Ntfs,
     Hfs,
+    Udf,
+    Exfat,
+    AndroidLp,
     Wim,
     Vhd,
     Vhdx,
@@ -210,6 +213,9 @@ impl FileKind {
             Self::Fat => "fat",
             Self::Ntfs => "ntfs",
             Self::Hfs => "hfs",
+            Self::Udf => "udf",
+            Self::Exfat => "exfat",
+            Self::AndroidLp => "android-lp",
             Self::Wim => "wim",
             Self::Vhd => "vhd",
             Self::Vhdx => "vhdx",
@@ -339,6 +345,9 @@ impl FileKind {
                 | Self::Ntfs
                 | Self::Hfs
                 | Self::Pdb
+                | Self::Udf
+                | Self::Exfat
+                | Self::AndroidLp
         )
     }
 

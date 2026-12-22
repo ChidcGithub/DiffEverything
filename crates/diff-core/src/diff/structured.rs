@@ -91,6 +91,9 @@ pub fn format_label(kind: FileKind) -> &'static str {
         FileKind::Fat => "fat",
         FileKind::Ntfs => "ntfs",
         FileKind::Hfs => "hfs",
+        FileKind::Udf => "udf",
+        FileKind::Exfat => "exfat",
+        FileKind::AndroidLp => "android-lp",
         _ => "structured",
     }
 }
@@ -445,6 +448,9 @@ pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Val
         FileKind::Fat => crate::diff::filesystems::parse_fat(bytes),
         FileKind::Ntfs => crate::diff::filesystems::parse_ntfs(bytes),
         FileKind::Hfs => crate::diff::filesystems::parse_hfs(bytes),
+        FileKind::Udf => crate::diff::udf::parse_udf(bytes),
+        FileKind::Exfat => crate::diff::exfat::parse_exfat(bytes),
+        FileKind::AndroidLp => crate::diff::android_lp::parse_android_lp(bytes),
         _ => Err(format!("{} is not a structured format", kind.label())),
     }
 }

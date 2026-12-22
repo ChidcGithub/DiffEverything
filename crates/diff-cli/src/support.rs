@@ -840,6 +840,52 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "udf",
+        category: "Archives and packages",
+        aliases: &["udf", "ecma-167"],
+        summary: "UDF / ECMA-167 filesystem images (bounded metadata).",
+        features: &[
+            "Volume Recognition Sequence (BEA01/NSR02/NSR03/TEA01) and Anchor Volume Descriptor Pointer validation",
+            "Primary, Partition, Logical Volume, Implementation Use, Unallocated Space and Terminating descriptors with tag identifier/checksum/location checks",
+            "Volume set/volume/logical volume identifiers, logical block size, partition starts/lengths, domain and implementation IDs, timestamps",
+            "Bounded File Set Descriptor, root File Entry and File Identifier Descriptor root directory entries with extent caps and cycle detection",
+        ],
+        notes: &[
+            "Metadata-only: does not extract file payloads or recurse into subdirectories.",
+            "Image SHA-256 prevents payload-only false equality; malformed or truncated descriptors fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "exfat",
+        category: "Archives and packages",
+        aliases: &["exfat"],
+        summary: "exFAT filesystem images (bounded metadata).",
+        features: &[
+            "Boot sector/BPB validation: OEM identifier, 55AA signature, shifts, volume geometry, serial, revision and flags",
+            "Bounded active-FAT allocation summary (free/used/EOF/bad/reserved, invalid links, cycle detection)",
+            "Root directory entry sets: file/directory, stream extension (name length, valid data length, first cluster, flags), UTF-16LE names, attributes, timestamps, set checksums and digests",
+        ],
+        notes: &[
+            "Metadata-only: does not extract file payloads, decode the up-case table or recurse into subdirectories.",
+            "Caps FAT/root scans; malformed boots or truncated chains are reported or fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "android-lp",
+        category: "Disk images",
+        aliases: &["android-lp", "lp", "super", "super.img"],
+        summary: "Android dynamic partition (liblp) metadata / super images.",
+        features: &[
+            "Geometry at offsets 4096/8192 with magic, struct size and SHA-256 checksum validation",
+            "Primary/backup metadata slots, version 1.0/1.2 headers, header/table SHA-256 checksums and descriptor offsets",
+            "Partition, extent (linear/zero), group and block-device tables with entry-size, range and reference validation",
+        ],
+        notes: &[
+            "Metadata-level parser: partition payloads are not read or mapped.",
+            "Malformed geometry/headers/tables fall back to binary comparison.",
+        ],
+    },
+    FormatInfo {
         name: "wim",
         category: "Disk images",
         aliases: &["wim", "esd", "swm", "esf"],

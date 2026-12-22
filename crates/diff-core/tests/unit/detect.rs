@@ -308,6 +308,89 @@ fn detects_disk_image_container_formats() {
 }
 
 #[test]
+fn detects_udf_exfat_and_android_lp_magic_and_extensions() {
+    // exFAT boot sector: OEM + 55AA + sane BPB, detected without extension.
+    let mut exfat = vec![0u8; 512];
+    exfat[0] = 0xeb;
+    exfat[1] = 0x76;
+    exfat[2] = 0x90;
+    exfat[3..11].copy_from_slice(b"EXFAT   ");
+    exfat[72..80].copy_from_slice(&64u64.to_le_bytes());
+    exfat[80..84].copy_from_slice(&24u32.to_le_bytes());
+    exfat[84..88].copy_from_slice(&1u32.to_le_bytes());
+    exfat[88..92].copy_from_slice(&25u32.to_le_bytes());
+    exfat[92..96].copy_from_slice(&16u32.to_le_bytes());
+    exfat[96..100].copy_from_slice(&2u32.to_le_bytes());
+    exfat[104..106].copy_from_slice(&0x0100u16.to_le_bytes());
+    exfat[108] = 9;
+    exfat[109] = 1;
+    exfat[110] = 1;
+    exfat[112] = 0xff;
+    exfat[510..512].copy_from_slice(&0xaa55u16.to_le_bytes());
+    assert_eq!(detect_bytes("unknown", &exfat), FileKind::Exfat);
+    assert_eq!(detect_bytes("disk.exfat", &exfat), FileKind::Exfat);
+    assert_eq!(
+        detect_bytes("disk.exfat", b"not an exfat boot"),
+        FileKind::Exfat
+    );
+    let mut bad_exfat = exfat.clone();
+    bad_exfat[3..11].copy_from_slice(b"NOTEXFAT");
+    assert_eq!(detect_bytes("blob", &bad_exfat), FileKind::Binary);
+
+    // UDF Volume Recognition Sequence at sector 16 (2048-byte blocks).
+    let mut udf = vec![0u8; 19 * 2048];
+    for (sector, ident) in [
+        (16usize, b"BEA01"),
+        (17usize, b"NSR02"),
+        (18usize, b"TEA01"),
+    ] {
+        let base = sector * 2048;
+        udf[base + 1..base + 6].copy_from_slice(ident);
+        udf[base + 6] = 1;
+    }
+    assert_eq!(detect_bytes("unknown", &udf), FileKind::Udf);
+    assert_eq!(detect_bytes("disc.udf", &udf), FileKind::Udf);
+    assert_eq!(detect_bytes("disc.udf", b"not a udf image"), FileKind::Udf);
+    let mut incomplete_vrs = vec![0u8; 19 * 2048];
+    incomplete_vrs[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"BEA01");
+    assert_eq!(detect_bytes("blob", &incomplete_vrs), FileKind::Binary);
+
+    // Android LP geometry at offset 4096 (little-endian magic + SHA-256).
+    use sha2::Digest as _;
+    let mut lp = vec![0u8; 4096 + 128];
+    let geometry = &mut lp[4096..4096 + 52];
+    geometry[0..4].copy_from_slice(&0x616c_4467u32.to_le_bytes());
+    geometry[4..8].copy_from_slice(&52u32.to_le_bytes());
+    geometry[40..44].copy_from_slice(&4096u32.to_le_bytes());
+    geometry[44..48].copy_from_slice(&1u32.to_le_bytes());
+    geometry[48..52].copy_from_slice(&4096u32.to_le_bytes());
+    let digest = sha2::Sha256::digest(&*geometry);
+    geometry[8..40].copy_from_slice(&digest);
+    assert_eq!(detect_bytes("unknown", &lp), FileKind::AndroidLp);
+    assert_eq!(
+        detect_bytes("disk.lp", b"not lp metadata"),
+        FileKind::AndroidLp
+    );
+    assert_eq!(
+        detect_bytes("super.img", b"not lp metadata"),
+        FileKind::AndroidLp
+    );
+    assert_eq!(
+        detect_bytes("old.super.img", b"not lp metadata"),
+        FileKind::AndroidLp
+    );
+    let mut bad_lp_geometry = lp.clone();
+    bad_lp_geometry[4096 + 8] ^= 0xff;
+    assert_eq!(detect_bytes("blob", &bad_lp_geometry), FileKind::Binary);
+
+    // Detection ordering does not shadow Android sparse or FAT magic.
+    assert_eq!(
+        detect_bytes("system.img", &[0x3a, 0xff, 0x26, 0xed]),
+        FileKind::AndroidSparse
+    );
+}
+
+#[test]
 fn detects_ext4_magic_beyond_512_byte_header() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("disk-image");

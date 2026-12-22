@@ -58,6 +58,9 @@ mod pdb;
 #[path = "cases/robustness.rs"]
 mod robustness;
 
+#[path = "cases/udf_exfat_android_lp.rs"]
+mod udf_exfat_android_lp;
+
 #[path = "cases/rar_filesystems.rs"]
 mod rar_filesystems;
 

@@ -3,8 +3,10 @@ use crate::model::FileKind;
 use std::path::Path;
 
 /// Enough leading bytes for every header magic checked in `detect_bytes`,
-/// including the ext4 superblock magic at offset 1080.
-const DETECT_HEADER_BYTES: usize = 4096;
+/// including the ext4 superblock at offset 1080, the Android LP geometry at
+/// offsets 4096/8192, metadata at 12288 and the UDF Volume Recognition
+/// Sequence starting at sector 16 (32768).
+const DETECT_HEADER_BYTES: usize = 64 * 1024;
 
 /// Detect the broad file kind. Container/document extensions are checked
 /// before magic bytes (e.g. .docx/.xlsx are ZIP files underneath).
@@ -24,7 +26,7 @@ pub fn detect_file(path: &Path) -> FileKind {
         return kind;
     }
 
-    let mut header = [0u8; DETECT_HEADER_BYTES];
+    let mut header = vec![0u8; DETECT_HEADER_BYTES];
     let read = std::fs::File::open(path)
         .map(|mut file| read_header(&mut file, &mut header))
         .unwrap_or(0);
@@ -55,7 +57,7 @@ pub(crate) fn extension_kind(name: &str) -> Option<FileKind> {
 }
 
 /// Detect a file kind from its name and the leading bytes already read by the
-/// engine. Uses the same 4 KiB header window as [`detect_file`] so detection is
+/// engine. Uses the same 64 KiB header window as [`detect_file`] so detection is
 /// identical without opening the file a second time.
 pub(crate) fn detect_header_bytes(name: &str, bytes: &[u8]) -> FileKind {
     let header = &bytes[..bytes.len().min(DETECT_HEADER_BYTES)];
@@ -146,6 +148,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if bytes.starts_with(&[0x3a, 0xff, 0x26, 0xed]) {
         return FileKind::AndroidSparse;
+    }
+    if crate::diff::android_lp::is_android_lp_volume(bytes) {
+        return FileKind::AndroidLp;
     }
     if bytes.len() >= 1028 && bytes[1024..1028] == [0xe2, 0xe1, 0xf5, 0xe0] {
         return FileKind::Erofs;
@@ -295,6 +300,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.len() >= 1082 && bytes[1080..1082] == [0x53, 0xEF] {
         return FileKind::Ext4;
     }
+    if crate::diff::exfat::is_exfat_boot(bytes) {
+        return FileKind::Exfat;
+    }
     if crate::diff::filesystems::is_fat_boot(bytes, &lower) {
         return FileKind::Fat;
     }
@@ -303,6 +311,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if crate::diff::filesystems::is_hfs_volume(bytes) {
         return FileKind::Hfs;
+    }
+    if crate::diff::udf::is_udf_volume(bytes) {
+        return FileKind::Udf;
     }
     if bytes.starts_with(&[0x1F, 0x8B]) {
         return FileKind::Gzip;
@@ -567,6 +578,9 @@ fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
 
 fn kind_from_name(name: &str) -> Option<FileKind> {
     let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".super.img") || lower == "super.img" {
+        return Some(FileKind::AndroidLp);
+    }
     if lower.ends_with(".tar.gz")
         || lower.ends_with(".tgz")
         || lower.ends_with(".tar.bz2")
@@ -676,6 +690,9 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "fat" | "ima" => FileKind::Fat,
         "ntfs" => FileKind::Ntfs,
         "hfs" | "hfsx" | "hfsplus" => FileKind::Hfs,
+        "udf" => FileKind::Udf,
+        "exfat" => FileKind::Exfat,
+        "lp" => FileKind::AndroidLp,
         "tar" | "tgz" => FileKind::Tar,
         "deb" => FileKind::Deb,
         "rpm" => FileKind::Rpm,

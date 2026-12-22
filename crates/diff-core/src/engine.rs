@@ -7425,6 +7425,9 @@ impl FormatParser for StructuredParser {
             FileKind::Fat,
             FileKind::Ntfs,
             FileKind::Hfs,
+            FileKind::Udf,
+            FileKind::Exfat,
+            FileKind::AndroidLp,
             FileKind::Wim,
             FileKind::Vhd,
             FileKind::Vhdx,
@@ -9134,6 +9137,9 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::Fat
         | FileKind::Ntfs
         | FileKind::Hfs
+        | FileKind::Udf
+        | FileKind::Exfat
+        | FileKind::AndroidLp
         | FileKind::Wim
         | FileKind::Vhd
         | FileKind::Vhdx
