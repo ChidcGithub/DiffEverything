@@ -19,6 +19,9 @@ macro_rules! options {
     (@value $field:ident) => { $field };
 }
 
+#[path = "cases/ai_model_formats.rs"]
+mod ai_model_formats;
+
 #[path = "cases/bytecode_dotnet.rs"]
 mod bytecode_dotnet;
 

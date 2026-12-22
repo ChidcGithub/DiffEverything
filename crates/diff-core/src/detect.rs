@@ -129,11 +129,20 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if lower.ends_with(".class") {
         return FileKind::JavaClass;
     }
+    // TensorFlow Lite files are binary FlatBuffers (never ZIP archives);
+    // keep the extension authoritative even for truncated/malformed inputs.
+    if lower.ends_with(".tflite") {
+        return FileKind::Tflite;
+    }
 
     if let Some(kind) = kind_from_name(&lower)
         && is_container_extension(kind)
     {
         return kind;
+    }
+
+    if crate::diff::tflite::looks_like_tflite(bytes) {
+        return FileKind::Tflite;
     }
 
     if is_png(bytes)
@@ -292,6 +301,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
         return detect_cfb_kind(bytes);
     }
     if is_zip(bytes) {
+        if crate::diff::pytorch::looks_like_pytorch_zip(bytes) || is_pytorch_extension(&lower) {
+            return FileKind::PyTorch;
+        }
         return FileKind::Zip;
     }
     if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
@@ -663,6 +675,9 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "safetensors" => FileKind::Safetensors,
         "gguf" => FileKind::Gguf,
         "onnx" => FileKind::Onnx,
+        "pt" | "pth" | "ckpt" => FileKind::PyTorch,
+        "tflite" => FileKind::Tflite,
+        "fbs" | "fb" | "flatbuffer" => FileKind::FlatBuffers,
         "pem" | "crt" | "cer" | "der" => FileKind::Certificate,
         "pdb" => FileKind::Pdb,
         "lzma" => FileKind::Lzma,
@@ -777,6 +792,10 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
 
 fn is_snappy_framed(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\xff\x06\x00\x00sNaPpY")
+}
+
+fn is_pytorch_extension(lower_name: &str) -> bool {
+    lower_name.ends_with(".pt") || lower_name.ends_with(".pth") || lower_name.ends_with(".ckpt")
 }
 
 fn is_pem_certificate(bytes: &[u8]) -> bool {

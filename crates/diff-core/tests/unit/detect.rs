@@ -898,3 +898,59 @@ fn detects_xps_oxps_and_visio_packages_but_not_generic_zip() {
         FileKind::Zip
     );
 }
+
+#[test]
+fn detects_pytorch_tflite_and_flatbuffers_formats() {
+    let fake_zip = |entry: &str| {
+        let mut bytes = vec![0u8; 30];
+        bytes[0..4].copy_from_slice(b"PK\x03\x04");
+        bytes[26..28].copy_from_slice(&(entry.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(entry.as_bytes());
+        bytes
+    };
+
+    let pytorch = fake_zip("archive/data.pkl");
+    assert_eq!(detect_bytes("model.pt", &pytorch), FileKind::PyTorch);
+    assert_eq!(detect_bytes("model.pth", &pytorch), FileKind::PyTorch);
+    assert_eq!(detect_bytes("model.ckpt", &pytorch), FileKind::PyTorch);
+    assert_eq!(detect_bytes("checkpoint", &pytorch), FileKind::PyTorch);
+    assert_eq!(detect_bytes("unknown", &pytorch), FileKind::PyTorch);
+
+    let plain_zip = fake_zip("readme.txt");
+    assert_eq!(detect_bytes("unknown", &plain_zip), FileKind::Zip);
+    assert_eq!(detect_bytes("model.pt", &plain_zip), FileKind::PyTorch);
+    assert_eq!(detect_bytes("model.pth", &plain_zip), FileKind::PyTorch);
+    assert_eq!(detect_bytes("model.ckpt", &plain_zip), FileKind::PyTorch);
+    assert_eq!(detect_bytes("archive.zip", &plain_zip), FileKind::Zip);
+    assert_eq!(
+        detect_bytes("model.pt", b"non-zip payload"),
+        FileKind::PyTorch
+    );
+
+    let tflite_header = b"\x10\x00\x00\x00TFL3rest";
+    assert_eq!(detect_bytes("unknown", tflite_header), FileKind::Tflite);
+    assert_eq!(
+        detect_bytes("model.tflite", tflite_header),
+        FileKind::Tflite
+    );
+    assert_eq!(
+        detect_bytes("model.tflite", b"not a flatbuffer"),
+        FileKind::Tflite
+    );
+    // TFLite is binary FlatBuffers, never ZIP, even with a ZIP-like payload.
+    assert_eq!(
+        detect_bytes("model.tflite", b"PK\x03\x04archive/data.pkl"),
+        FileKind::Tflite
+    );
+
+    for name in ["schema.fbs", "model.fb", "model.flatbuffer"] {
+        assert_eq!(
+            detect_bytes(name, b"table T { a: int; }"),
+            FileKind::FlatBuffers
+        );
+    }
+    assert_eq!(
+        detect_bytes("unknown", b"\x10\x00\x00\x00TFL3rest"),
+        FileKind::Tflite
+    );
+}

@@ -1160,6 +1160,56 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "pytorch",
+        category: "AI and model files",
+        aliases: &["pytorch", "pt", "pth", "ckpt", "torch"],
+        summary: "ZIP-based PyTorch checkpoints (.pt, .pth, .ckpt).",
+        features: &[
+            "Bounded ZIP directory validation with entry count/size caps and streaming SHA-256 digests",
+            "No-execution bounded pickle virtual machine for protocol 0-5 metadata containers",
+            "Tensor metadata extraction for _rebuild_tensor/_rebuild_tensor_v2/_rebuild_tensor_v3 and parameter wrappers (dtype, shape, stride, offset, requires_grad)",
+            "Storage key mapping to archive/data/<key> or <prefix>/data/<key> entries with size/SHA-256 and archive version/byteorder metadata",
+        ],
+        notes: &[
+            "Pickle reducers are never executed; arbitrary Python objects are reconstructed symbolically and only tensors/storage persistent IDs are interpreted.",
+            "Non-ZIP/legacy torch streams, malformed archives and out-of-band pickle buffers fall back to binary diff.",
+            "Tensor payload values are hashed, not decoded into numeric statistics.",
+        ],
+    },
+    FormatInfo {
+        name: "tflite",
+        category: "AI and model files",
+        aliases: &["tflite", "tensorflow-lite", "tfl3"],
+        summary: "TensorFlow Lite FlatBuffers models.",
+        features: &[
+            "Bounded checked FlatBuffers reader with vtable/table/vector/string validation",
+            "Model version, description, operator codes and subgraph inputs/outputs/operators/tensors",
+            "Tensor names, shapes, types, buffer indices, is_variable and quantization parameters",
+            "Buffer byte lengths and SHA-256 digests hashed in place without copying payloads",
+            "Metadata and signature definition summaries",
+        ],
+        notes: &[
+            "Detected by the TFL3 file identifier at offset 4 (and .tflite extension fallback); models are binary FlatBuffers, not ZIP archives.",
+            "Malformed offsets/vectors/strings fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "flatbuffers",
+        category: "Serialized data",
+        aliases: &["flatbuffers", "fbs", "fb", "flatbuffer"],
+        summary: "FlatBuffers schema (.fbs) and generic binary (.fb/.flatbuffer) files.",
+        features: &[
+            "Bounded schema text parser for namespace, include, attribute, enum, union, struct and table declarations",
+            "Field types, vectors, fixed arrays, defaults, attributes, root_type, file_identifier and file_extension in deterministic structured output",
+            "Generic binary structural validation: root offset, vtable/table size bounds, optional printable file_identifier, bounded table probe depth and whole-buffer SHA-256",
+        ],
+        notes: &[
+            "Arbitrary FlatBuffers binaries have no magic number; detection uses .fb/.flatbuffer extensions while TFL3 stays TFLite.",
+            "Generic binary validation is structural only (schema_decoded: false) and does not claim schema-aware field decoding.",
+            "Malformed schemas/binaries fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
         name: "java-class",
         category: "Other formats",
         aliases: &["class", "java-class", "jvm"],

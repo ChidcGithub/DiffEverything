@@ -135,6 +135,11 @@ pub enum FileKind {
     Safetensors,
     Gguf,
     Onnx,
+    #[serde(rename = "pytorch")]
+    PyTorch,
+    Tflite,
+    #[serde(rename = "flatbuffers")]
+    FlatBuffers,
     Certificate,
     Pdb,
     Unknown,
@@ -259,6 +264,9 @@ impl FileKind {
             Self::Safetensors => "safetensors",
             Self::Gguf => "gguf",
             Self::Onnx => "onnx",
+            Self::PyTorch => "pytorch",
+            Self::Tflite => "tflite",
+            Self::FlatBuffers => "flatbuffers",
             Self::Certificate => "certificate",
             Self::Pdb => "pdb",
             Self::Unknown => "unknown",
@@ -342,6 +350,9 @@ impl FileKind {
                 | Self::Safetensors
                 | Self::Gguf
                 | Self::Onnx
+                | Self::PyTorch
+                | Self::Tflite
+                | Self::FlatBuffers
                 | Self::Certificate
                 | Self::Rar
                 | Self::Fat

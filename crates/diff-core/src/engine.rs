@@ -7447,6 +7447,9 @@ impl FormatParser for StructuredParser {
             FileKind::Safetensors,
             FileKind::Gguf,
             FileKind::Onnx,
+            FileKind::PyTorch,
+            FileKind::Tflite,
+            FileKind::FlatBuffers,
             FileKind::Certificate,
             FileKind::Pdb,
         ]
@@ -9134,6 +9137,9 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::Safetensors
         | FileKind::Gguf
         | FileKind::Onnx
+        | FileKind::PyTorch
+        | FileKind::Tflite
+        | FileKind::FlatBuffers
         | FileKind::Rar
         | FileKind::Fat
         | FileKind::Ntfs
