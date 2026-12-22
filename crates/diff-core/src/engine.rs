@@ -2627,11 +2627,21 @@ impl DiffEngine {
                 )
             }
             (left_result, right_result) => {
+                let both_failed = left_result.is_err() && right_result.is_err();
                 let reason = left_result
                     .err()
                     .or_else(|| right_result.err())
                     .unwrap_or_default();
-                if structured_fallback_is_binary(left_kind, left)
+                if both_failed
+                    && left_kind == FileKind::DotNetMetadata
+                    && right_kind == FileKind::DotNetMetadata
+                {
+                    ctx.warn(format!(
+                        "{}: invalid {format} ({reason}); falling back to executable diff",
+                        display_label(label)
+                    ));
+                    self.compare_executable_bytes(label, left, right, ctx)
+                } else if structured_fallback_is_binary(left_kind, left)
                     || structured_fallback_is_binary(right_kind, right)
                 {
                     ctx.warn(format!(

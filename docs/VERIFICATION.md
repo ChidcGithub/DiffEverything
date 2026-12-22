@@ -6,6 +6,64 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Multi-Agent Format Expansion (post v2.0.0-indev1222-fastup working tree)
+
+Implemented in parallel worktrees and integrated without removing existing
+formats or options; all parsers are bounded, panic-isolated and fall back
+through the existing engine paths:
+
+- **OLE/CFB + legacy Office**: shared `cfb.rs` reader (v3/v4 FAT/DIFAT/MiniFAT,
+  directory trees, cycle/size caps) feeding `.msg` (`msg.rs`), `.msi` table
+  schema/string-pool decoder (`msi.rs`), Word 97-2003 FIB/Clx text extraction
+  (`legacy_doc.rs`) and PowerPoint 97-2003 record/text extraction
+  (`legacy_ppt.rs`); unit/integration suites `diff::cfb`, `diff::msg`,
+  `diff::msi`, `diff::legacy_doc`, `diff::legacy_ppt`, `ole_cfb_formats`.
+- **Disk/image containers**: WIM/ESD, VHD, VHDX, VMDK, QCOW2, Android sparse
+  and EROFS metadata/table parsers (`disk_images.rs`, 19 unit tests plus
+  `disk_images` integration suite).
+- **Bytecode and .NET metadata**: Python `.pyc` marshal/code-object parser
+  (`pyc.rs`), Lua 5.1–5.4 bytecode parser (`lua_bytecode.rs`) and PE/CLI
+  `BSJB` metadata parser (`dotnet.rs`); malformed `.NET` metadata falls back to
+  generic executable/binary comparison, preserving existing PE fixture diffs;
+  `bytecode_dotnet` integration suite.
+- **Columnar and data stores**: Arrow IPC (`arrow_ipc.rs`), HDF5 (`hdf5.rs`),
+  DuckDB (`duckdb.rs`), Redis RDB (`redis_rdb.rs`), LMDB (`lmdb.rs`) and
+  Berkeley DB (`berkeley_db.rs`) bounded metadata/logical-entry parsers;
+  `columnar_stores` integration suite covers dispatch, layout-independent
+  equality, malformed fallback and lazy mode.
+- **Media**: bounded animated GIF/APNG/WebP frame-level diff, AVIF/HEIC/HEIF
+  ISOBMFF metadata, PSD/PSB, OpenRaster (`ora.rs`) and OpenEXR (`exr.rs`);
+  `media_formats` integration suite and additive `ImageDiff.animation` model
+  fields.
+- **Existing follow-ups**: ORC schema/column paths/statistics/row indexes;
+  full Parquet/Avro row traversal under row and expanded-byte bounds with
+  `rows_truncated`; budgeted OFD comparison; ZIP LZMA CRC-32/length validation;
+  XAR TOC/payload bounds and checksum validation; content-aligned PDF page
+  geometry; embedded RISC-V and PowerPC/PowerPC64 disassembly.
+- **RAR and filesystem images**: bounded pure-Rust RAR4/RAR5 header metadata
+  parser (external-tool scheme evaluated in `docs/FORMAT-EVALUATIONS.md`) and
+  metadata-level FAT12/16/32, NTFS (`$MFT`) and HFS/HFS+/HFSX parsers;
+  `rar_filesystems` integration suite.
+- **Integration fixes during merge**: packed-executable detection recognizes
+  `.NET` PEs alongside generic executables; invalid `.NET` metadata on both
+  sides falls back to generic PE comparison rather than binary; DuckDB treats
+  zero/`INVALID_BLOCK` free-list pointers as absent.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 1099 tests
+cargo test --workspace --locked --no-default-features                        passed: 1058 tests
+cargo test --workspace --locked --all-features                               passed: 1128 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 -Exe target/release/diff-everything.exe               passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
+```
+
 ## Native RISC-V and PowerPC Disassembly (post v2.0.0-indev1222-fastup working tree)
 
 Extended the embedded full-detail native disassembly pipeline with bounded,

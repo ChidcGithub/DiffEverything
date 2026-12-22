@@ -19,6 +19,14 @@ const DEFAULT_BLOCK_ALLOC_SIZE: u64 = 262_144;
 const DEFAULT_VECTOR_SIZE: u64 = 2048;
 const INVALID_BLOCK: u64 = u64::MAX;
 
+fn free_list_value(value: u64) -> Value {
+    if value == 0 || value == INVALID_BLOCK {
+        Value::Null
+    } else {
+        Value::from(value)
+    }
+}
+
 /// Detection helper: `DUCK` magic at offset 8 in the main header.
 pub(crate) fn is_duckdb_header(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && bytes.get(8..12) == Some(b"DUCK")
@@ -167,14 +175,7 @@ fn database_header_json(slot_name: &str, offset: usize, header: &Option<Database
             object.insert("valid".to_string(), Value::Bool(header.valid));
             object.insert("iteration".to_string(), Value::from(header.iteration));
             object.insert("meta_block".to_string(), Value::from(header.meta_block));
-            object.insert(
-                "free_list".to_string(),
-                if header.free_list == INVALID_BLOCK {
-                    Value::Null
-                } else {
-                    Value::from(header.free_list)
-                },
-            );
+            object.insert("free_list".to_string(), free_list_value(header.free_list));
             object.insert("block_count".to_string(), Value::from(header.block_count));
             object.insert(
                 "block_alloc_size".to_string(),
@@ -324,7 +325,7 @@ pub fn parse_duckdb(bytes: &[u8]) -> Result<Value, String> {
         Some(header) => json!({
             "iteration": header.iteration,
             "meta_block": header.meta_block,
-            "free_list": if header.free_list == INVALID_BLOCK { Value::Null } else { Value::from(header.free_list) },
+            "free_list": free_list_value(header.free_list),
             "block_count": header.block_count,
             "block_alloc_size": header.block_alloc_size,
             "vector_size": header.vector_size,

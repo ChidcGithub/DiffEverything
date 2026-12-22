@@ -33,7 +33,10 @@ pub fn detect_packers_bounded(path: &Path, max_read: u64) -> Vec<PackerInfo> {
     if name.ends_with(".apk") || name.ends_with(".aab") {
         return detect_apk_packers(path);
     }
-    if detect_file(path) != FileKind::Executable {
+    if !matches!(
+        detect_file(path),
+        FileKind::Executable | FileKind::DotNetMetadata
+    ) {
         return Vec::new();
     }
     let Ok(metadata) = fs::metadata(path) else {
