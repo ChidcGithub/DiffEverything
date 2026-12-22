@@ -22,8 +22,6 @@ struct NamespaceDecl {
 
 struct OpenElement {
     element: Map<String, Value>,
-    name: String,
-    namespace: String,
 }
 
 /// Parse Android binary XML (`AndroidManifest.xml`) into a semantic tree.
@@ -92,16 +90,16 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
                 }
                 let prefix_index = u32_at(chunk, 16)?;
                 let uri_index = u32_at(chunk, 20)?;
-                let prefix = string_at(&strings, prefix_index);
-                let uri = string_at(&strings, uri_index);
+                let prefix = string_ref(&strings, prefix_index);
+                let uri = string_ref(&strings, uri_index);
                 if !prefix.is_empty() && !uri.is_empty() {
-                    namespaces.insert(prefix.clone(), uri.clone());
+                    namespaces.insert(prefix.to_string(), uri.to_string());
                 }
                 active_namespaces.push(NamespaceDecl {
                     prefix_index,
                     uri_index,
-                    prefix,
-                    uri,
+                    prefix: prefix.to_string(),
+                    uri: uri.to_string(),
                 });
             }
             RES_XML_END_NAMESPACE_TYPE => {
@@ -136,7 +134,7 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
                 let attribute_start = u16_at(chunk, 24)? as usize;
                 let attribute_size = u16_at(chunk, 26)? as usize;
                 let attribute_count = u16_at(chunk, 28)? as usize;
-                let name = string_at(&strings, name_index);
+                let name = string_ref(&strings, name_index);
                 if name.is_empty() {
                     return Err("Android element without a name".to_string());
                 }
@@ -178,10 +176,10 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
                     let value = if raw_value == NO_INDEX {
                         typed_value(&strings, data_type, data)
                     } else {
-                        strings
-                            .get(raw_value as usize)
-                            .cloned()
-                            .unwrap_or_else(|| typed_value(&strings, data_type, data))
+                        match strings.get(raw_value as usize) {
+                            Some(value) => value.clone(),
+                            None => typed_value(&strings, data_type, data),
+                        }
                     };
                     let key = attribute_key(
                         &strings,
@@ -192,23 +190,17 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
                     )?;
                     attributes.insert(key, Value::String(value));
                 }
-                let namespace = if ns_index == NO_INDEX {
-                    String::new()
-                } else {
-                    string_at(&strings, ns_index)
-                };
                 let mut element = Map::new();
-                element.insert("name".to_string(), Value::String(name.clone()));
+                element.insert("name".to_string(), Value::String(name.to_string()));
                 if ns_index != NO_INDEX {
-                    element.insert("namespace".to_string(), Value::String(namespace.clone()));
+                    element.insert(
+                        "namespace".to_string(),
+                        Value::String(string_ref(&strings, ns_index).to_string()),
+                    );
                 }
                 element.insert("attributes".to_string(), Value::Object(attributes));
                 element.insert("children".to_string(), Value::Array(Vec::new()));
-                stack.push(OpenElement {
-                    element,
-                    name,
-                    namespace,
-                });
+                stack.push(OpenElement { element });
             }
             RES_XML_END_ELEMENT_TYPE => {
                 if chunk_header_size < XML_NODE_HEADER_SIZE || chunk.len() < 24 {
@@ -219,13 +211,23 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
                 let Some(open) = stack.pop() else {
                     return Err("unbalanced Android XML element".to_string());
                 };
-                let end_name = string_at(&strings, name_index);
+                let end_name = string_ref(&strings, name_index);
                 let end_namespace = if ns_index == NO_INDEX {
-                    String::new()
+                    ""
                 } else {
-                    string_at(&strings, ns_index)
+                    string_ref(&strings, ns_index)
                 };
-                if end_name != open.name || end_namespace != open.namespace {
+                let open_name = open
+                    .element
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let open_namespace = open
+                    .element
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if end_name != open_name || end_namespace != open_namespace {
                     return Err("mismatched Android XML end element".to_string());
                 }
                 if let Some(parent) = stack.last_mut() {
@@ -269,20 +271,24 @@ fn attribute_key(
     namespace_index: u32,
     name_index: u32,
 ) -> Result<String, String> {
-    let mut name = string_at(strings, name_index);
-    if name.is_empty() {
+    let raw_name = string_ref(strings, name_index);
+    let owned_name;
+    let name = if raw_name.is_empty() {
         if let Some(id) = resource_ids.get(name_index as usize) {
-            name = format!("@0x{id:08x}");
+            owned_name = format!("@0x{id:08x}");
+            owned_name.as_str()
         } else {
             return Err("Android attribute without a name".to_string());
         }
-    }
+    } else {
+        raw_name
+    };
     if namespace_index == NO_INDEX {
-        return Ok(name);
+        return Ok(name.to_string());
     }
-    let uri = string_at(strings, namespace_index);
+    let uri = string_ref(strings, namespace_index);
     if uri.is_empty() {
-        return Ok(name);
+        return Ok(name.to_string());
     }
     let prefix = active_namespaces
         .iter()
@@ -292,10 +298,18 @@ fn attribute_key(
                 && (namespace.uri_index == namespace_index || namespace.uri == uri)
         })
         .map(|namespace| namespace.prefix.as_str());
+    let mut key =
+        String::with_capacity(prefix.map_or(uri.len() + 2, |prefix| prefix.len() + 1) + name.len());
     if let Some(prefix) = prefix {
-        return Ok(format!("{prefix}:{name}"));
+        key.push_str(prefix);
+        key.push(':');
+    } else {
+        key.push('{');
+        key.push_str(uri);
+        key.push('}');
     }
-    Ok(format!("{{{uri}}}{name}"))
+    key.push_str(name);
+    Ok(key)
 }
 
 fn parse_string_pool(chunk: &[u8]) -> Result<Vec<String>, String> {
@@ -354,7 +368,11 @@ fn decode_utf8_string(data: &[u8]) -> Result<String, String> {
         .checked_add(length)
         .filter(|end| *end <= data.len())
         .ok_or_else(|| "truncated Android UTF-8 string".to_string())?;
-    Ok(String::from_utf8_lossy(&data[start..end]).into_owned())
+    let bytes = &data[start..end];
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    })
 }
 
 fn decode_utf16_string(data: &[u8]) -> Result<String, String> {
@@ -368,15 +386,15 @@ fn decode_utf16_string(data: &[u8]) -> Result<String, String> {
     let bytes = data
         .get(start..end)
         .ok_or_else(|| "truncated Android UTF-16 string".to_string())?;
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks(2) {
-        if let [first, second] = pair {
-            units.push(u16::from_le_bytes([*first, *second]));
-        }
-    }
-    Ok(char::decode_utf16(units)
-        .map(|value| value.unwrap_or('\u{fffd}'))
-        .collect())
+    Ok(char::decode_utf16(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair)),
+    )
+    .map(|value| value.unwrap_or('\u{fffd}'))
+    .collect())
 }
 
 fn decode_length(data: &[u8], width: usize) -> Result<(usize, usize), String> {
@@ -415,7 +433,7 @@ fn typed_value(strings: &[String], data_type: u8, data: u32) -> String {
         0x00 => "null".to_string(),
         0x01 => format!("@0x{data:08x}"),
         0x02 => format!("?0x{data:08x}"),
-        0x03 => string_at(strings, data),
+        0x03 => string_ref(strings, data).to_string(),
         0x04 => f32::from_bits(data).to_string(),
         0x05 => format_complex_value(data, true),
         0x06 => format_complex_value(data, false),
@@ -470,8 +488,11 @@ fn format_decimal(value: f32) -> String {
     }
 }
 
-fn string_at(strings: &[String], index: u32) -> String {
-    strings.get(index as usize).cloned().unwrap_or_default()
+fn string_ref(strings: &[String], index: u32) -> &str {
+    strings
+        .get(index as usize)
+        .map(String::as_str)
+        .unwrap_or("")
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, String> {

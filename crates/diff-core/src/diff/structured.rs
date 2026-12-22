@@ -3,8 +3,9 @@ use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use similar::{Algorithm, DiffOp, capture_diff_slices};
-use std::collections::BTreeSet;
+use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 pub fn format_label(kind: FileKind) -> &'static str {
     match kind {
@@ -1172,39 +1173,85 @@ struct ChangeSink<'a> {
 }
 
 fn diff_value(path: &str, left: &Value, right: &Value, sink: &mut ChangeSink<'_>) {
-    if left == right {
-        return;
-    }
     if sink.changes.len() >= sink.max_changes {
-        *sink.truncated = true;
+        if left != right {
+            *sink.truncated = true;
+        }
         return;
     }
 
     match (left, right) {
         (Value::Object(left_map), Value::Object(right_map)) => {
-            let mut keys: BTreeSet<&String> = left_map.keys().collect();
-            keys.extend(right_map.keys());
-            for key in keys {
-                let child_path = join_object_path(path, key);
-                match (left_map.get(key), right_map.get(key)) {
-                    (Some(left_value), Some(right_value)) => {
-                        diff_value(&child_path, left_value, right_value, sink);
+            let mut left_iter = left_map.iter().peekable();
+            let mut right_iter = right_map.iter().peekable();
+            loop {
+                if *sink.truncated {
+                    break;
+                }
+                match (left_iter.peek().copied(), right_iter.peek().copied()) {
+                    (Some((left_key, left_value)), Some((right_key, right_value))) => {
+                        match left_key.cmp(right_key) {
+                            std::cmp::Ordering::Less => {
+                                let _ = left_iter.next();
+                                let child_path = join_object_path(path, left_key);
+                                sink.push(StructuredChange {
+                                    path: child_path,
+                                    kind: StructuredChangeKind::Removed,
+                                    left: Some(left_value.clone()),
+                                    right: None,
+                                    breaking: false,
+                                });
+                            }
+                            std::cmp::Ordering::Greater => {
+                                let _ = right_iter.next();
+                                let child_path = join_object_path(path, right_key);
+                                sink.push(StructuredChange {
+                                    path: child_path,
+                                    kind: StructuredChangeKind::Added,
+                                    left: None,
+                                    right: Some(right_value.clone()),
+                                    breaking: false,
+                                });
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let _ = left_iter.next();
+                                let _ = right_iter.next();
+                                let containers = matches!(
+                                    (left_value, right_value),
+                                    (Value::Object(_), Value::Object(_))
+                                        | (Value::Array(_), Value::Array(_))
+                                );
+                                if !containers && left_value == right_value {
+                                    continue;
+                                }
+                                let child_path = join_object_path(path, left_key);
+                                diff_value(&child_path, left_value, right_value, sink);
+                            }
+                        }
                     }
-                    (Some(left_value), None) => sink.push(StructuredChange {
-                        path: child_path,
-                        kind: StructuredChangeKind::Removed,
-                        left: Some(left_value.clone()),
-                        right: None,
-                        breaking: false,
-                    }),
-                    (None, Some(right_value)) => sink.push(StructuredChange {
-                        path: child_path,
-                        kind: StructuredChangeKind::Added,
-                        left: None,
-                        right: Some(right_value.clone()),
-                        breaking: false,
-                    }),
-                    (None, None) => {}
+                    (Some((left_key, left_value)), None) => {
+                        let _ = left_iter.next();
+                        let child_path = join_object_path(path, left_key);
+                        sink.push(StructuredChange {
+                            path: child_path,
+                            kind: StructuredChangeKind::Removed,
+                            left: Some(left_value.clone()),
+                            right: None,
+                            breaking: false,
+                        });
+                    }
+                    (None, Some((right_key, right_value))) => {
+                        let _ = right_iter.next();
+                        let child_path = join_object_path(path, right_key);
+                        sink.push(StructuredChange {
+                            path: child_path,
+                            kind: StructuredChangeKind::Added,
+                            left: None,
+                            right: Some(right_value.clone()),
+                            breaking: false,
+                        });
+                    }
+                    (None, None) => break,
                 }
             }
         }
@@ -1236,7 +1283,7 @@ fn join_object_path(path: &str, key: &str) -> String {
 }
 
 fn diff_array(path: &str, left: &[Value], right: &[Value], sink: &mut ChangeSink<'_>) {
-    if left == right || (left.is_empty() && right.is_empty()) {
+    if left.is_empty() && right.is_empty() {
         return;
     }
     let mut prefix = 0usize;
@@ -1284,6 +1331,9 @@ fn diff_array_window(
                 right: Some(value.clone()),
                 breaking: false,
             });
+            if *sink.truncated {
+                break;
+            }
         }
         return;
     }
@@ -1296,6 +1346,9 @@ fn diff_array_window(
                 right: None,
                 breaking: false,
             });
+            if *sink.truncated {
+                break;
+            }
         }
         return;
     }
@@ -1305,6 +1358,9 @@ fn diff_array_window(
     }
 
     for (left_index, right_index) in align_values(left, right) {
+        if *sink.truncated {
+            break;
+        }
         match (left_index, right_index) {
             (Some(left_index), Some(right_index)) => {
                 if left[left_index] == right[right_index] {
@@ -1338,6 +1394,12 @@ fn diff_array_window(
 
 fn align_values(left: &[Value], right: &[Value]) -> Vec<(Option<usize>, Option<usize>)> {
     const GAP: i32 = -200;
+    // Similarity tokens are expensive to collect for container values. Build
+    // them once per element instead of once per DP cell (the old O(n*m) token
+    // extraction made nested XML/JSON arrays quadratic even under the 10k
+    // cell cap). Tokens borrow strings from the values where possible.
+    let left_info: Vec<Option<MatchInfo<'_>>> = left.iter().map(match_tokens).collect();
+    let right_info: Vec<Option<MatchInfo<'_>>> = right.iter().map(match_tokens).collect();
     let width = right.len() + 1;
     let mut scores = vec![0i32; (left.len() + 1) * width];
     for left_index in 1..=left.len() {
@@ -1350,7 +1412,12 @@ fn align_values(left: &[Value], right: &[Value]) -> Vec<(Option<usize>, Option<u
         for right_index in 1..=right.len() {
             let mut best = (scores[(left_index - 1) * width + right_index] + GAP)
                 .max(scores[left_index * width + right_index - 1] + GAP);
-            if let Some(score) = value_match_score(&left[left_index - 1], &right[right_index - 1]) {
+            if let Some(score) = value_match_score(
+                &left[left_index - 1],
+                &right[right_index - 1],
+                left_info[left_index - 1].as_ref(),
+                right_info[right_index - 1].as_ref(),
+            ) {
                 best = best.max(scores[(left_index - 1) * width + right_index - 1] + score);
             }
             scores[left_index * width + right_index] = best;
@@ -1363,7 +1430,12 @@ fn align_values(left: &[Value], right: &[Value]) -> Vec<(Option<usize>, Option<u
     while left_index > 0 || right_index > 0 {
         if left_index > 0
             && right_index > 0
-            && let Some(score) = value_match_score(&left[left_index - 1], &right[right_index - 1])
+            && let Some(score) = value_match_score(
+                &left[left_index - 1],
+                &right[right_index - 1],
+                left_info[left_index - 1].as_ref(),
+                right_info[right_index - 1].as_ref(),
+            )
             && scores[left_index * width + right_index]
                 == scores[(left_index - 1) * width + right_index - 1] + score
         {
@@ -1389,42 +1461,76 @@ fn align_values(left: &[Value], right: &[Value]) -> Vec<(Option<usize>, Option<u
     pairs
 }
 
-fn value_match_score(left: &Value, right: &Value) -> Option<i32> {
-    if left == right {
-        return Some(1_000);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SimilarityToken<'a> {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(&'a str),
+    Key(&'a str),
+}
+
+struct MatchInfo<'a> {
+    tokens: Vec<SimilarityToken<'a>>,
+    fingerprint: u128,
+}
+
+fn match_tokens(value: &Value) -> Option<MatchInfo<'_>> {
+    match value {
+        Value::Object(_) | Value::Array(_) => {
+            let mut tokens = Vec::new();
+            collect_similarity_tokens(value, &mut tokens);
+            tokens.truncate(1_024);
+            tokens.sort_unstable();
+            Some(MatchInfo {
+                tokens,
+                fingerprint: value_fingerprint(value),
+            })
+        }
+        _ => None,
     }
+}
+
+fn value_match_score(
+    left: &Value,
+    right: &Value,
+    left_info: Option<&MatchInfo<'_>>,
+    right_info: Option<&MatchInfo<'_>>,
+) -> Option<i32> {
     match (left, right) {
         (Value::Object(_), Value::Object(_)) | (Value::Array(_), Value::Array(_)) => {
-            let left_tokens = similarity_tokens(left);
-            let right_tokens = similarity_tokens(right);
-            let max_len = left_tokens.len().max(right_tokens.len()).max(1);
-            let shared = shared_token_count(&left_tokens, &right_tokens);
+            let left_info = left_info?;
+            let right_info = right_info?;
+            if left_info.fingerprint == right_info.fingerprint && left == right {
+                return Some(1_000);
+            }
+            let max_len = left_info.tokens.len().max(right_info.tokens.len()).max(1);
+            let shared = shared_token_count(&left_info.tokens, &right_info.tokens);
             Some(50 + (shared * 900 / max_len) as i32)
         }
         (Value::String(_), Value::String(_))
         | (Value::Number(_), Value::Number(_))
         | (Value::Bool(_), Value::Bool(_))
-        | (Value::Null, Value::Null) => Some(30),
+        | (Value::Null, Value::Null) => {
+            if left == right {
+                Some(1_000)
+            } else {
+                Some(30)
+            }
+        }
         _ => None,
     }
 }
 
-fn similarity_tokens(value: &Value) -> Vec<String> {
-    let mut tokens = Vec::new();
-    collect_similarity_tokens(value, &mut tokens);
-    tokens.truncate(1_024);
-    tokens
-}
-
-fn collect_similarity_tokens(value: &Value, tokens: &mut Vec<String>) {
+fn collect_similarity_tokens<'a>(value: &'a Value, tokens: &mut Vec<SimilarityToken<'a>>) {
     if tokens.len() >= 1_024 {
         return;
     }
     match value {
-        Value::Null => tokens.push("z".to_string()),
-        Value::Bool(value) => tokens.push(format!("b:{value}")),
-        Value::Number(value) => tokens.push(format!("n:{value}")),
-        Value::String(value) => tokens.push(format!("s:{value}")),
+        Value::Null => tokens.push(SimilarityToken::Null),
+        Value::Bool(value) => tokens.push(SimilarityToken::Bool(*value)),
+        Value::Number(value) => tokens.push(SimilarityToken::Number(value.to_string())),
+        Value::String(value) => tokens.push(SimilarityToken::String(value)),
         Value::Array(values) => {
             for value in values {
                 collect_similarity_tokens(value, tokens);
@@ -1432,23 +1538,21 @@ fn collect_similarity_tokens(value: &Value, tokens: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (key, value) in map {
-                tokens.push(format!("k:{key}"));
+                tokens.push(SimilarityToken::Key(key));
                 collect_similarity_tokens(value, tokens);
             }
         }
     }
 }
 
-fn shared_token_count(left: &[String], right: &[String]) -> usize {
-    let mut left_sorted: Vec<&str> = left.iter().map(String::as_str).collect();
-    let mut right_sorted: Vec<&str> = right.iter().map(String::as_str).collect();
-    left_sorted.sort_unstable();
-    right_sorted.sort_unstable();
+/// `left` and `right` are pre-sorted token lists (the same multiset semantics
+/// as sorting each side per comparison, without repeated allocations).
+fn shared_token_count(left: &[SimilarityToken<'_>], right: &[SimilarityToken<'_>]) -> usize {
     let mut left_index = 0;
     let mut right_index = 0;
     let mut shared = 0;
-    while left_index < left_sorted.len() && right_index < right_sorted.len() {
-        match left_sorted[left_index].cmp(right_sorted[right_index]) {
+    while left_index < left.len() && right_index < right.len() {
+        match left[left_index].cmp(&right[right_index]) {
             std::cmp::Ordering::Less => left_index += 1,
             std::cmp::Ordering::Greater => right_index += 1,
             std::cmp::Ordering::Equal => {
@@ -1460,7 +1564,6 @@ fn shared_token_count(left: &[String], right: &[String]) -> usize {
     }
     shared
 }
-
 fn value_fingerprint(value: &Value) -> u128 {
     let mut first = 0xcbf2_9ce4_8422_2325u64;
     let mut second = 0x9e37_79b9_7f4a_7c15u64;
@@ -1531,7 +1634,28 @@ fn diff_array_myers(
     // before any change is reported.
     let left_keys: Vec<u128> = left.iter().map(value_fingerprint).collect();
     let right_keys: Vec<u128> = right.iter().map(value_fingerprint).collect();
-    for op in capture_diff_slices(Algorithm::Myers, &left_keys, &right_keys) {
+    let right_key_set: HashSet<u128> = right_keys.iter().copied().collect();
+    let ops = if left_keys.iter().all(|key| !right_key_set.contains(key)) {
+        // Disjoint fingerprints: Myers would spend O(N*M) proving there is no
+        // common element. The result is exactly a single Replace range.
+        vec![DiffOp::Replace {
+            old_index: 0,
+            old_len: left.len(),
+            new_index: 0,
+            new_len: right.len(),
+        }]
+    } else {
+        capture_diff_slices_deadline(
+            Algorithm::Myers,
+            &left_keys,
+            &right_keys,
+            Some(Instant::now() + Duration::from_millis(100)),
+        )
+    };
+    for op in ops {
+        if *sink.truncated {
+            break;
+        }
         match op {
             DiffOp::Equal {
                 old_index,
@@ -1563,6 +1687,9 @@ fn diff_array_myers(
                         right: None,
                         breaking: false,
                     });
+                    if *sink.truncated {
+                        break;
+                    }
                 }
             }
             DiffOp::Insert {
@@ -1576,6 +1703,9 @@ fn diff_array_myers(
                         right: Some(right[new_index + offset].clone()),
                         breaking: false,
                     });
+                    if *sink.truncated {
+                        break;
+                    }
                 }
             }
             DiffOp::Replace {
@@ -1595,6 +1725,9 @@ fn diff_array_myers(
                         &right[new_index + offset],
                         sink,
                     );
+                    if *sink.truncated {
+                        break;
+                    }
                 }
                 for offset in paired..old_len {
                     sink.push(StructuredChange {

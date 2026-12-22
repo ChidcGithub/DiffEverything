@@ -179,6 +179,7 @@ struct ZipEntryMeta {
     size: u64,
     compressed_size: u64,
     data_start: u64,
+    crc32: u32,
     compression: zip::CompressionMethod,
     encrypted: bool,
     is_lzma: bool,
@@ -215,9 +216,66 @@ impl Seek for ZipReader<'_> {
     }
 }
 
+fn read_exact_at(file: &fs::File, mut offset: u64, mut buffer: &mut [u8]) -> std::io::Result<()> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buffer.is_empty() {
+            let read = file.seek_read(buffer, offset)?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short archive read",
+                ));
+            }
+            offset += read as u64;
+            buffer = &mut buffer[read..];
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buffer.is_empty() {
+            let read = file.read_at(buffer, offset)?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short archive read",
+                ));
+            }
+            offset += read as u64;
+            buffer = &mut buffer[read..];
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buffer)
+    }
+}
+
+struct ZipFileSource {
+    file: fs::File,
+}
+
+impl ZipFileSource {
+    fn read_range(&self, offset: u64, length: u64) -> Option<Vec<u8>> {
+        let length = usize::try_from(length).ok()?;
+        let mut data = vec![0u8; length];
+        read_exact_at(&self.file, offset, &mut data).ok()?;
+        Some(data)
+    }
+}
+
 enum ZipRawSource<'a> {
     Memory(&'a [u8]),
-    File(Mutex<fs::File>),
+    File(ZipFileSource),
 }
 
 /// Streaming ZIP reader used by the archive comparison. The central directory
@@ -238,6 +296,9 @@ struct ZipStream<'a> {
 }
 
 const ZIP_COMMENT_ENTRY: &str = ".__diff_everything_zip_comment__";
+
+type LoadedStreamEntry = (String, String, Option<Vec<u8>>, Option<Vec<u8>>);
+type LoadedStreamEntryWithCtx = (String, String, Option<Vec<u8>>, Option<Vec<u8>>, Ctx);
 
 trait StreamEntries {
     fn names(&self) -> Vec<&str>;
@@ -272,6 +333,11 @@ trait StreamEntries {
         None
     }
     fn stopped(&self) -> bool {
+        false
+    }
+    /// Whether this entry can be decoded without the shared archive mutex,
+    /// allowing a batch of entries to be decompressed in parallel.
+    fn supports_parallel_read(&self, _name: &str) -> bool {
         false
     }
 }
@@ -344,6 +410,18 @@ impl StreamEntries for ZipStream<'_> {
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
+
+    fn supports_parallel_read(&self, name: &str) -> bool {
+        self.entries.get(name).is_some_and(|meta| {
+            !meta.is_comment
+                && !meta.encrypted
+                && !meta.is_lzma
+                && matches!(
+                    meta.compression,
+                    zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+                )
+        })
+    }
 }
 
 impl ZipStream<'_> {
@@ -365,23 +443,80 @@ impl ZipStream<'_> {
         else {
             return None;
         };
-        let mut left_file = lock_unpoisoned(left_file);
-        let mut right_file = lock_unpoisoned(right_file);
-        left_file.seek(SeekFrom::Start(left.data_start)).ok()?;
-        right_file.seek(SeekFrom::Start(right.data_start)).ok()?;
         let mut left_buffer = [0u8; 32 * 1024];
         let mut right_buffer = [0u8; 32 * 1024];
+        let mut left_offset = left.data_start;
+        let mut right_offset = right.data_start;
         let mut remaining = left.compressed_size;
         while remaining > 0 {
             let chunk = remaining.min(left_buffer.len() as u64) as usize;
-            left_file.read_exact(&mut left_buffer[..chunk]).ok()?;
-            right_file.read_exact(&mut right_buffer[..chunk]).ok()?;
+            read_exact_at(&left_file.file, left_offset, &mut left_buffer[..chunk]).ok()?;
+            read_exact_at(&right_file.file, right_offset, &mut right_buffer[..chunk]).ok()?;
             if left_buffer[..chunk] != right_buffer[..chunk] {
                 return Some(false);
             }
             remaining -= chunk as u64;
+            left_offset += chunk as u64;
+            right_offset += chunk as u64;
         }
         Some(true)
+    }
+
+    fn decode_zip_deflate(&self, compressed: &[u8], meta: &ZipEntryMeta) -> Option<Vec<u8>> {
+        if meta.size > self.max_file_bytes {
+            return None;
+        }
+        let mut decoded = Vec::with_capacity(reserve_for_declared(meta.size));
+        let mut decoder =
+            flate2::read::DeflateDecoder::new(compressed).take(meta.size.saturating_add(1));
+        decoder.read_to_end(&mut decoded).ok()?;
+        if decoded.len() as u64 != meta.size {
+            return None;
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&decoded);
+        (crc.sum() == meta.crc32).then_some(decoded)
+    }
+
+    fn read_uncompressed_fast(&self, meta: &ZipEntryMeta) -> Option<Vec<u8>> {
+        if meta.is_comment
+            || meta.encrypted
+            || meta.is_lzma
+            || meta.size > self.max_file_bytes
+            || meta.compressed_size > self.max_file_bytes
+        {
+            return None;
+        }
+        match meta.compression {
+            zip::CompressionMethod::Stored => {
+                if meta.compressed_size != meta.size {
+                    return None;
+                }
+                let data = match &self.source {
+                    ZipRawSource::Memory(bytes) => self.raw_slice(bytes, meta)?.to_vec(),
+                    ZipRawSource::File(source) => {
+                        source.read_range(meta.data_start, meta.compressed_size)?
+                    }
+                };
+                if data.len() as u64 != meta.size {
+                    return None;
+                }
+                let mut crc = flate2::Crc::new();
+                crc.update(&data);
+                (crc.sum() == meta.crc32).then_some(data)
+            }
+            zip::CompressionMethod::Deflated => match &self.source {
+                ZipRawSource::Memory(bytes) => {
+                    let compressed = self.raw_slice(bytes, meta)?;
+                    self.decode_zip_deflate(compressed, meta)
+                }
+                ZipRawSource::File(source) => {
+                    let compressed = source.read_range(meta.data_start, meta.compressed_size)?;
+                    self.decode_zip_deflate(&compressed, meta)
+                }
+            },
+            _ => None,
+        }
     }
 
     fn read(&self, name: &str, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
@@ -400,10 +535,8 @@ impl ZipStream<'_> {
         let Some(meta) = self.entries.get(name).copied() else {
             return Ok(None);
         };
-        let mut archive = lock_unpoisoned(&self.archive);
         let data = if meta.is_comment {
             if self.comment.len() as u64 > self.max_file_bytes {
-                drop(archive);
                 ctx.warn(format!(
                     "{}: archive comment exceeds the detailed-diff limit",
                     display_label(&self.label)
@@ -417,7 +550,6 @@ impl ZipStream<'_> {
             self.comment.clone()
         } else if meta.is_lzma {
             if meta.compressed_size > self.max_file_bytes {
-                drop(archive);
                 ctx.warn(format!(
                     "{}: archive entry {name} has more compressed bytes than the detailed-diff limit",
                     display_label(&self.label)
@@ -425,6 +557,7 @@ impl ZipStream<'_> {
                 ctx.omit();
                 return Ok(None);
             }
+            let mut archive = lock_unpoisoned(&self.archive);
             let mut raw = archive
                 .by_index_raw(meta.index)
                 .map_err(|error| DiffError::Invalid(format!("zip lzma entry #{name}: {error}")))?;
@@ -445,7 +578,13 @@ impl ZipStream<'_> {
                 progress.add_entry_bytes(data.len() as u64);
             }
             data
+        } else if let Some(data) = self.read_uncompressed_fast(&meta) {
+            if let Some(progress) = progress {
+                progress.add_entry_bytes(data.len() as u64);
+            }
+            data
         } else {
+            let mut archive = lock_unpoisoned(&self.archive);
             let mut entry = archive
                 .by_index(meta.index)
                 .map_err(|error| DiffError::Invalid(format!("zip entry {name}: {error}")))?;
@@ -478,7 +617,6 @@ impl ZipStream<'_> {
             }
             data
         };
-        drop(archive);
 
         let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
         if !already_charged {
@@ -2367,10 +2505,18 @@ impl DiffEngine {
         right: &[u8],
         ctx: &mut Ctx,
     ) -> DiffNode {
-        match (
-            executable::parse_executable(left),
-            executable::parse_executable(right),
-        ) {
+        let (left_result, right_result) = if self.options.jobs > 1 {
+            rayon::join(
+                || executable::parse_executable(left),
+                || executable::parse_executable(right),
+            )
+        } else {
+            (
+                executable::parse_executable(left),
+                executable::parse_executable(right),
+            )
+        };
+        match (left_result, right_result) {
             (Ok(left_value), Ok(right_value)) => {
                 let format = left_value
                     .get("format")
@@ -3378,7 +3524,7 @@ impl DiffEngine {
         // of collecting every result first, so only a bounded number of nodes
         // and worker contexts is resident at any time. Chunks are processed in
         // key order, keeping the report deterministic.
-        let chunk_size = self.options.jobs.max(1).saturating_mul(8).max(1);
+        let chunk_size = self.options.jobs.max(1).saturating_mul(64).max(1);
         let mut entries = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(chunk_size) {
             let results: Vec<(Result<DiffNode>, Ctx)> = if self.options.jobs == 1 {
@@ -3406,8 +3552,22 @@ impl DiffEngine {
         depth: usize,
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
-        let left_walk = self.collect_files(left, ctx)?;
-        let right_walk = self.collect_files(right, ctx)?;
+        let (left_walk, right_walk) = if self.options.jobs > 1 {
+            let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let (left_walk, right_walk) = rayon::join(
+                || self.collect_files(left, &mut left_local),
+                || self.collect_files(right, &mut right_local),
+            );
+            ctx.merge(left_local);
+            ctx.merge(right_local);
+            (left_walk?, right_walk?)
+        } else {
+            (
+                self.collect_files(left, ctx)?,
+                self.collect_files(right, ctx)?,
+            )
+        };
         if left_walk.scan_truncated || right_walk.scan_truncated {
             ctx.warn(format!(
                 "{}: directory entry limit ({}) reached; the scan stopped and the rest was not scanned",
@@ -3681,15 +3841,13 @@ impl DiffEngine {
     fn open_zip_file_stream(
         &self,
         file: fs::File,
+        raw: fs::File,
         label: &str,
         ctx: &mut Ctx,
     ) -> Result<ZipStream<'static>> {
-        let raw = file
-            .try_clone()
-            .map_err(|error| DiffError::Invalid(format!("zip file clone: {error}")))?;
         self.build_zip_stream(
             ZipReader::File(file),
-            ZipRawSource::File(Mutex::new(raw)),
+            ZipRawSource::File(ZipFileSource { file: raw }),
             label,
             ctx,
         )
@@ -3705,11 +3863,25 @@ impl DiffEngine {
     ) -> Result<Option<DiffNode>> {
         let left_file = fs::File::open(left)?;
         let right_file = fs::File::open(right)?;
+        let left_raw = fs::File::open(left)?;
+        let right_raw = fs::File::open(right)?;
         let mut local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-        let Ok(left_stream) = self.open_zip_file_stream(left_file, label, &mut local) else {
-            return Ok(None);
+        let (left_result, right_result) = if self.options.jobs > 1 {
+            let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let results = rayon::join(
+                || self.open_zip_file_stream(left_file, left_raw, label, &mut left_local),
+                || self.open_zip_file_stream(right_file, right_raw, label, &mut right_local),
+            );
+            local.merge(left_local);
+            local.merge(right_local);
+            results
+        } else {
+            let left = self.open_zip_file_stream(left_file, left_raw, label, &mut local);
+            let right = self.open_zip_file_stream(right_file, right_raw, label, &mut local);
+            (left, right)
         };
-        let Ok(right_stream) = self.open_zip_file_stream(right_file, label, &mut local) else {
+        let (Ok(left_stream), Ok(right_stream)) = (left_result, right_result) else {
             return Ok(None);
         };
         let Ok(node) = self.compare_stream_entries(
@@ -3741,7 +3913,17 @@ impl DiffEngine {
             ctx.omit();
         }
         for index in 0..total.min(limit) {
-            let (name, size, compressed_size, data_start, compression, encrypted, is_lzma, is_dir) = {
+            let (
+                name,
+                size,
+                compressed_size,
+                data_start,
+                crc32,
+                compression,
+                encrypted,
+                is_lzma,
+                is_dir,
+            ) = {
                 let raw = archive
                     .by_index_raw(index)
                     .map_err(|error| DiffError::Invalid(format!("zip entry #{index}: {error}")))?;
@@ -3751,6 +3933,7 @@ impl DiffEngine {
                     raw.size(),
                     raw.compressed_size(),
                     raw.data_start(),
+                    raw.crc32(),
                     compression,
                     raw.encrypted(),
                     matches!(compression, zip::CompressionMethod::Lzma),
@@ -3773,6 +3956,7 @@ impl DiffEngine {
                 size,
                 compressed_size,
                 data_start,
+                crc32,
                 compression,
                 encrypted,
                 is_lzma,
@@ -3809,6 +3993,7 @@ impl DiffEngine {
                     size: comment.len() as u64,
                     compressed_size: comment.len() as u64,
                     data_start: 0,
+                    crc32: 0,
                     compression: zip::CompressionMethod::Stored,
                     encrypted: false,
                     is_lzma: false,
@@ -3888,7 +4073,7 @@ impl DiffEngine {
         Ok(pairs)
     }
 
-    fn compare_stream_entries<S: StreamEntries>(
+    fn compare_stream_entries<S: StreamEntries + Sync>(
         &self,
         label: &str,
         left: &S,
@@ -4075,14 +4260,19 @@ impl DiffEngine {
         // Re-read changed pairs in bounded batches, then run the detailed
         // comparison in parallel. Payloads leave memory as soon as the batch
         // finishes, so peak usage follows the batch budget instead of the
-        // archive size.
+        // archive size. Entries that can be decoded independently (ZIP
+        // Stored/Deflate) are also loaded in parallel; the shared budget is
+        // pre-checked so this preserves deterministic budget behavior.
         const BATCH_BYTES: u64 = 32 * 1024 * 1024;
         let batch_limit = self.options.jobs.max(1).saturating_mul(2).max(2);
         let mut index = 0usize;
         while index < pending.len() {
-            let mut batch: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::new();
-            let mut batch_bytes = 0u64;
-            while index < pending.len() && batch.len() < batch_limit {
+            let mut specs: Vec<(String, String, u64)> = Vec::new();
+            let mut estimated_bytes = 0u64;
+            while index < pending.len()
+                && specs.len() < batch_limit
+                && estimated_bytes < BATCH_BYTES
+            {
                 let key = pending[index].clone();
                 index += 1;
                 let right_key = renames.get(&key).cloned().unwrap_or_else(|| key.clone());
@@ -4090,26 +4280,69 @@ impl DiffEngine {
                     .size(&key)
                     .unwrap_or(0)
                     .saturating_add(right.size(&right_key).unwrap_or(0));
-                let entry_progress = self.entry_progress(&key, total_bytes);
-                let left_data = left.read_with_progress(
-                    &key,
-                    ctx,
-                    entry_progress.as_ref().map(EntryProgress::handle),
-                )?;
-                let right_data = right.read_with_progress(
-                    &right_key,
-                    ctx,
-                    entry_progress.as_ref().map(EntryProgress::handle),
-                )?;
+                estimated_bytes = estimated_bytes.saturating_add(total_bytes);
+                specs.push((key, right_key, total_bytes));
+            }
+            if specs.is_empty() {
+                continue;
+            }
+            let remaining_budget = ctx
+                .budget
+                .max_expanded_bytes()
+                .saturating_sub(ctx.budget.expanded_bytes());
+            let parallel_load = self.options.jobs > 1
+                && estimated_bytes <= remaining_budget
+                && specs.iter().all(|(key, right_key, _)| {
+                    left.supports_parallel_read(key) && right.supports_parallel_read(right_key)
+                });
+            let mut loaded: Vec<LoadedStreamEntry> = Vec::with_capacity(specs.len());
+            if parallel_load {
+                let excludes = ctx.excludes.clone();
+                let budget = ctx.budget.clone();
+                let results: Vec<Result<LoadedStreamEntryWithCtx>> = specs
+                    .par_iter()
+                    .map(|(key, right_key, total_bytes)| {
+                        let mut local = Ctx::child(excludes.clone(), budget.clone());
+                        let entry_progress = self.entry_progress(key, *total_bytes);
+                        let left_data = left.read_with_progress(
+                            key,
+                            &mut local,
+                            entry_progress.as_ref().map(EntryProgress::handle),
+                        )?;
+                        let right_data = right.read_with_progress(
+                            right_key,
+                            &mut local,
+                            entry_progress.as_ref().map(EntryProgress::handle),
+                        )?;
+                        Ok((key.clone(), right_key.clone(), left_data, right_data, local))
+                    })
+                    .collect();
+                for result in results {
+                    let (key, right_key, left_data, right_data, local) = result?;
+                    ctx.merge(local);
+                    loaded.push((key, right_key, left_data, right_data));
+                }
+            } else {
+                for (key, right_key, total_bytes) in specs {
+                    let entry_progress = self.entry_progress(&key, total_bytes);
+                    let left_data = left.read_with_progress(
+                        &key,
+                        ctx,
+                        entry_progress.as_ref().map(EntryProgress::handle),
+                    )?;
+                    let right_data = right.read_with_progress(
+                        &right_key,
+                        ctx,
+                        entry_progress.as_ref().map(EntryProgress::handle),
+                    )?;
+                    loaded.push((key, right_key, left_data, right_data));
+                }
+            }
+            let mut batch: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::new();
+            for (key, right_key, left_data, right_data) in loaded {
                 match (left_data, right_data) {
                     (Some(left_data), Some(right_data)) => {
-                        batch_bytes = batch_bytes
-                            .saturating_add(left_data.len() as u64)
-                            .saturating_add(right_data.len() as u64);
                         batch.push((key, right_key, left_data, right_data));
-                        if batch_bytes >= BATCH_BYTES {
-                            break;
-                        }
                     }
                     (Some(left_data), None) => {
                         let node = self.one_sided_archive_node(
@@ -4214,8 +4447,22 @@ impl DiffEngine {
         depth: usize,
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
-        let left_entries = self.read_7z_entries(left, label, ctx)?;
-        let right_entries = self.read_7z_entries(right, label, ctx)?;
+        let (left_entries, right_entries) = if self.options.jobs > 1 {
+            let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let (left_result, right_result) = rayon::join(
+                || self.read_7z_entries(left, label, &mut left_local),
+                || self.read_7z_entries(right, label, &mut right_local),
+            );
+            ctx.merge(left_local);
+            ctx.merge(right_local);
+            (left_result?, right_result?)
+        } else {
+            (
+                self.read_7z_entries(left, label, ctx)?,
+                self.read_7z_entries(right, label, ctx)?,
+            )
+        };
         self.compare_archive_entries(label, &left_entries, &right_entries, "7z", depth, ctx)
     }
 
@@ -5423,10 +5670,22 @@ impl DiffEngine {
             return Ok(None);
         }
         let mut local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-        let Ok(left_stream) = self.open_tar_file_stream(left_file, label, &mut local) else {
-            return Ok(None);
+        let (left_result, right_result) = if self.options.jobs > 1 {
+            let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+            let results = rayon::join(
+                || self.open_tar_file_stream(left_file, label, &mut left_local),
+                || self.open_tar_file_stream(right_file, label, &mut right_local),
+            );
+            local.merge(left_local);
+            local.merge(right_local);
+            results
+        } else {
+            let left = self.open_tar_file_stream(left_file, label, &mut local);
+            let right = self.open_tar_file_stream(right_file, label, &mut local);
+            (left, right)
         };
-        let Ok(right_stream) = self.open_tar_file_stream(right_file, label, &mut local) else {
+        let (Ok(left_stream), Ok(right_stream)) = (left_result, right_result) else {
             return Ok(None);
         };
         let Ok(node) = self.compare_stream_entries(

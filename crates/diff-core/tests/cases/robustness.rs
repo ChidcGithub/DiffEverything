@@ -236,6 +236,68 @@ fn large_utf8_text_streams_with_original_line_numbers() {
 }
 
 #[test]
+fn parallel_deflate_zip_comparison_matches_sequential() {
+    let dir = tempdir().unwrap();
+    let left = dir.path().join("left.zip");
+    let right = dir.path().join("right.zip");
+    let entries: Vec<(String, Vec<u8>)> = (0..200)
+        .map(|index| {
+            (
+                format!("dir/{index:04}.txt"),
+                format!("value {index}\n").repeat(40).into_bytes(),
+            )
+        })
+        .collect();
+    let mut right_entries = entries.clone();
+    for index in [10usize, 50, 100, 150] {
+        right_entries[index].1.extend_from_slice(b"changed\n");
+    }
+    let left_refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let right_refs: Vec<(&str, &[u8])> = right_entries
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    fs::write(
+        &left,
+        zip_bytes_with_method(&left_refs, zip::CompressionMethod::Deflated),
+    )
+    .unwrap();
+    fs::write(
+        &right,
+        zip_bytes_with_method(&right_refs, zip::CompressionMethod::Deflated),
+    )
+    .unwrap();
+
+    let sequential = DiffEngine::new(options! {
+        jobs: 1,
+        max_zip_entries: 1000
+    })
+    .compare(&left, &right)
+    .unwrap();
+    let parallel = DiffEngine::new(options! {
+        jobs: 4,
+        max_zip_entries: 1000
+    })
+    .compare(&left, &right)
+    .unwrap();
+    assert_eq!(sequential.status, DiffStatus::Different);
+    assert_eq!(parallel.status, sequential.status);
+    assert_eq!(parallel.completeness, sequential.completeness);
+    assert_eq!(parallel.expanded_bytes, sequential.expanded_bytes);
+    assert_eq!(
+        serde_json::to_value(&parallel.root).unwrap(),
+        serde_json::to_value(&sequential.root).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&parallel.summary).unwrap(),
+        serde_json::to_value(&sequential.summary).unwrap()
+    );
+}
+
+#[test]
 fn zip_raw_shortcut_compares_equal_content_with_different_compression() {
     let dir = tempdir().unwrap();
     let left = dir.path().join("left.zip");

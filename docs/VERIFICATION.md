@@ -12,23 +12,28 @@ This pass keeps the feature set and version `2.0.0-indev1222` unchanged:
 
 - Performance: measured against the saved all-features `v2.0.0-indev1222`
   binary; full results and trade-offs are in `docs/PERFORMANCE.md`. Highlights:
-  49 MB text 2.06x faster with 97% lower peak memory (8.7 MB vs 291.9 MB);
-  10k directory 4.11x faster; 10k ZIP 3.04x faster with `expanded_bytes`
-  164 MB -> 0.13 MB; 10k TAR peak memory 154.9 MB -> 24.2 MB at time parity;
-  default-capped JAR 13.3 s -> 1.25 s and 266.7 MB -> 109.0 MB; full JAR
-  18.4 s -> 4.88 s and 314.6 MB -> 174.6 MB; Weixin APK 11.0 s -> 9.0 s and
-  938.9 MB -> 179.6 MB.
-- Input-trust hardening added in this pass: PDF page count and operand-array
-  recursion caps; RTF group nesting and MIME part caps; pickle conversion
-  depth and YAML document count caps; CAB entry limit enforced during name
-  collection; image dimension/pixel guard falls back to binary; bounded text
-  window validates UTF-8 before use and falls back on invalid input; raw-equal
-  ZIP/TAR shortcuts only apply when byte ranges are provably identical.
+  49 MB text 2.25x faster with 97% lower peak memory (8.9 MB vs 291.9 MB);
+  10k directory 4.55x faster; 10k ZIP 2.86x faster with `expanded_bytes`
+  164 MB -> 0.13 MB; 10k TAR 1.27x faster and 154.9 MB -> 25.1 MB;
+  default-capped JAR 13.3 s -> 0.75 s and 266.7 MB -> 111.3 MB; full JAR
+  18.4 s -> 2.78 s and 314.6 MB -> 174.0 MB; Weixin APK 11.0 s -> 5.49 s and
+  938.9 MB -> 169.4 MB.
+- Stability/input-trust hardening in this pass: PDF page count and
+  operand-array recursion caps; RTF group nesting and MIME part caps; pickle
+  conversion depth and YAML document count caps; CAB entry limit enforced
+  during name collection; image dimension/pixel guard falls back to binary;
+  bounded text window validates UTF-8 before use; raw-equal ZIP/TAR shortcuts
+  only apply when byte ranges are provably identical. ZIP Stored/Deflate fast
+  decoding validates length and CRC-32 and falls back to the `zip` reader on
+  any mismatch; parallel batch loads require an exact remaining-budget
+  pre-check; huge structured arrays have a disjoint-fingerprint fast path,
+  a 100 ms Myers deadline and early truncation.
 - Regression coverage added: `large_modified_text_uses_bounded_patience_diff`,
   `window_matches_full_text_diff_across_chunks`,
   `invalid_utf8_falls_back_to_full_path`,
   `large_utf8_text_streams_with_original_line_numbers`,
   `zip_raw_shortcut_compares_equal_content_with_different_compression`,
+  `parallel_deflate_zip_comparison_matches_sequential`,
   `tar_entry_metadata_changes_do_not_hide_equal_content`,
   `large_plain_tar_files_compare_through_file_backed_ranges`,
   `image_dimension_guard_rejects_oversized_headers`,
@@ -37,7 +42,9 @@ This pass keeps the feature set and version `2.0.0-indev1222` unchanged:
   `rejects_excessive_yaml_documents`,
   `rejects_declared_lengths_beyond_remaining_input`,
   `bounds_pdf_operand_array_recursion`,
-  `rejects_excessive_rtf_group_nesting`, and `rejects_excessive_mime_parts`.
+  `rejects_excessive_rtf_group_nesting`,
+  `rejects_excessive_mime_parts`, and
+  `large_disjoint_arrays_report_bounded_changes`.
 
 Local verification (Windows x86_64, Rust 1.100.1):
 
@@ -46,9 +53,9 @@ cargo fmt --all -- --check                                                   pas
 cargo clippy --workspace --all-targets --locked -- -D warnings               passed
 cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
 cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
-cargo test --workspace --locked                                              passed: 789 tests
-cargo test --workspace --locked --no-default-features                        passed: 748 tests
-cargo test --workspace --locked --all-features                               passed: 809 tests
+cargo test --workspace --locked                                              passed: 791 tests
+cargo test --workspace --locked --no-default-features                        passed: 750 tests
+cargo test --workspace --locked --all-features                               passed: 811 tests
 cargo build --release --locked -p diff-cli --all-features                    passed
 scripts/smoke-test.ps1 (full release binary)                                 passed: 189 passed, 0 failed
 ```

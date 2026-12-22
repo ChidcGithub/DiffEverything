@@ -97,6 +97,23 @@ fn identical_json_has_no_changes() {
 }
 
 #[test]
+fn large_disjoint_arrays_report_bounded_changes() {
+    let left = Value::Array(
+        (0..2_000)
+            .map(|index| serde_json::json!({"id": index, "old": "left"}))
+            .collect(),
+    );
+    let right = Value::Array(
+        (0..2_000)
+            .map(|index| serde_json::json!({"id": index, "new": "right"}))
+            .collect(),
+    );
+    let diff = compare_values("json", &left, &right, 100);
+    assert_eq!(diff.changes.len(), 100);
+    assert!(diff.truncated);
+}
+
+#[test]
 fn rejects_deeply_nested_pickle_conversion() {
     let depth = MAX_STRUCTURED_DEPTH + 44;
     let mut bytes = vec![0x80, 0x02];

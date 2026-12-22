@@ -110,6 +110,106 @@ fn parse_fat_inner(bytes: &[u8], is_64: bool, little_endian: bool) -> Result<Val
     }))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ExportRecord {
+    name: String,
+    target: &'static str,
+    address: Option<u64>,
+    value: Option<u64>,
+    offset: Option<u64>,
+    resolver: Option<u64>,
+    stub: Option<u64>,
+    library: Option<String>,
+    reexport: Option<String>,
+    reexport_ordinal: Option<u64>,
+    ordinal: Option<u64>,
+    version: Option<String>,
+    version_hidden: bool,
+    weak: bool,
+}
+
+fn export_flags_rank(version_hidden: bool, weak: bool) -> u8 {
+    match (version_hidden, weak) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+impl Ord for ExportRecord {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.name
+            .cmp(&other.name)
+            .then(self.target.cmp(other.target))
+            .then(self.address.cmp(&other.address))
+            .then(self.value.cmp(&other.value))
+            .then(self.offset.cmp(&other.offset))
+            .then(self.resolver.cmp(&other.resolver))
+            .then(self.stub.cmp(&other.stub))
+            .then(self.library.as_deref().cmp(&other.library.as_deref()))
+            .then(self.reexport.as_deref().cmp(&other.reexport.as_deref()))
+            .then(self.reexport_ordinal.cmp(&other.reexport_ordinal))
+            .then(self.ordinal.cmp(&other.ordinal))
+            .then(self.version.as_deref().cmp(&other.version.as_deref()))
+            .then(
+                export_flags_rank(self.version_hidden, self.weak)
+                    .cmp(&export_flags_rank(other.version_hidden, other.weak)),
+            )
+    }
+}
+
+impl PartialOrd for ExportRecord {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl ExportRecord {
+    fn into_value(self) -> Value {
+        let mut object = Map::new();
+        object.insert("name".to_string(), Value::String(self.name));
+        object.insert("target".to_string(), Value::String(self.target.to_string()));
+        if let Some(address) = self.address {
+            object.insert("address".to_string(), Value::from(address));
+        }
+        if let Some(value) = self.value {
+            object.insert("value".to_string(), Value::from(value));
+        }
+        if let Some(offset) = self.offset {
+            object.insert("offset".to_string(), Value::from(offset));
+        }
+        if let Some(resolver) = self.resolver {
+            object.insert("resolver".to_string(), Value::from(resolver));
+        }
+        if let Some(stub) = self.stub {
+            object.insert("stub".to_string(), Value::from(stub));
+        }
+        if let Some(library) = self.library {
+            object.insert("library".to_string(), Value::String(library));
+        }
+        if let Some(reexport) = self.reexport {
+            object.insert("reexport".to_string(), Value::String(reexport));
+        }
+        if let Some(ordinal) = self.reexport_ordinal {
+            object.insert("reexport_ordinal".to_string(), Value::from(ordinal));
+        }
+        if let Some(ordinal) = self.ordinal {
+            object.insert("ordinal".to_string(), Value::from(ordinal));
+        }
+        if let Some(version) = self.version {
+            object.insert("version".to_string(), Value::String(version));
+        }
+        if self.version_hidden {
+            object.insert("version_hidden".to_string(), Value::Bool(true));
+        }
+        if self.weak {
+            object.insert("weak".to_string(), Value::Bool(true));
+        }
+        Value::Object(object)
+    }
+}
+
 fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
     let file = object::File::parse(bytes).map_err(|error| error.to_string())?;
     let format = format!("{:?}", file.format()).to_ascii_lowercase();
@@ -198,7 +298,7 @@ fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
             object.insert("flags".to_string(), section_flags_value(section.flags()));
             object.insert(
                 "digest".to_string(),
-                Value::String(format!("{:016x}", fnv1a64(data))),
+                Value::String(format!("{:016x}", digest64(data))),
             );
             if let Some(segment) = section.segment_name().ok().flatten() {
                 object.insert("segment".to_string(), Value::String(segment.to_string()));
@@ -252,7 +352,7 @@ fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
                 object.insert("flags".to_string(), segment_flags_value(segment.flags()));
                 object.insert(
                     "digest".to_string(),
-                    Value::String(format!("{:016x}", fnv1a64(data))),
+                    Value::String(format!("{:016x}", digest64(data))),
                 );
                 Value::Object(object)
             })
@@ -364,70 +464,68 @@ fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
         Value::Bool(imports_truncated),
     );
 
-    let mut exports: Vec<Value> = Vec::new();
+    let mut exports: Vec<ExportRecord> = Vec::new();
     if let Ok(iterator) = file.exports() {
         for export in iterator.flatten() {
-            let mut object = Map::new();
-            object.insert(
-                "name".to_string(),
-                Value::String(match export.name() {
+            let mut record = ExportRecord {
+                name: match export.name() {
                     NameOrOrdinal::Name(name) => String::from_utf8_lossy(name).into_owned(),
                     NameOrOrdinal::Ordinal(ordinal) => format!("#{ordinal}"),
-                }),
-            );
+                },
+                target: "other",
+                address: None,
+                value: None,
+                offset: None,
+                resolver: None,
+                stub: None,
+                library: None,
+                reexport: None,
+                reexport_ordinal: None,
+                ordinal: None,
+                version: None,
+                version_hidden: false,
+                weak: false,
+            };
             match export.target() {
                 ExportTarget::Address { address } => {
-                    object.insert("target".to_string(), Value::String("address".to_string()));
-                    object.insert("address".to_string(), Value::from(address));
+                    record.target = "address";
+                    record.address = Some(address);
                 }
                 ExportTarget::Absolute { value } => {
-                    object.insert("target".to_string(), Value::String("absolute".to_string()));
-                    object.insert("value".to_string(), Value::from(value));
+                    record.target = "absolute";
+                    record.value = Some(value);
                 }
                 ExportTarget::Tls { offset } => {
-                    object.insert("target".to_string(), Value::String("tls".to_string()));
-                    object.insert("offset".to_string(), Value::from(offset));
+                    record.target = "tls";
+                    record.offset = Some(offset);
                 }
                 ExportTarget::TlvDescriptor { address } => {
-                    object.insert(
-                        "target".to_string(),
-                        Value::String("tlv_descriptor".to_string()),
-                    );
-                    object.insert("address".to_string(), Value::from(address));
+                    record.target = "tlv_descriptor";
+                    record.address = Some(address);
                 }
                 ExportTarget::Resolver { resolver, stub } => {
-                    object.insert("target".to_string(), Value::String("resolver".to_string()));
-                    object.insert("resolver".to_string(), Value::from(resolver));
-                    if let Some(stub) = stub {
-                        object.insert("stub".to_string(), Value::from(stub));
-                    }
+                    record.target = "resolver";
+                    record.resolver = Some(resolver);
+                    record.stub = stub;
                 }
                 ExportTarget::Reexport { library, name } => {
-                    object.insert("target".to_string(), Value::String("reexport".to_string()));
+                    record.target = "reexport";
                     if !library.is_empty() {
-                        object.insert(
-                            "library".to_string(),
-                            Value::String(String::from_utf8_lossy(library).into_owned()),
-                        );
+                        record.library = Some(String::from_utf8_lossy(library).into_owned());
                     }
                     match name {
                         NameOrOrdinal::Name(name) => {
-                            object.insert(
-                                "reexport".to_string(),
-                                Value::String(String::from_utf8_lossy(name).into_owned()),
-                            );
+                            record.reexport = Some(String::from_utf8_lossy(name).into_owned());
                         }
                         NameOrOrdinal::Ordinal(ordinal) => {
-                            object.insert("reexport_ordinal".to_string(), Value::from(ordinal));
+                            record.reexport_ordinal = Some(u64::from(ordinal));
                         }
                     }
                 }
-                _ => {
-                    object.insert("target".to_string(), Value::String("other".to_string()));
-                }
+                _ => {}
             }
             if export.is_weak() {
-                object.insert("weak".to_string(), Value::Bool(true));
+                record.weak = true;
             }
             match export.flags() {
                 ExportFlags::Elf {
@@ -436,33 +534,32 @@ fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
                     ..
                 } => {
                     if let Some(version) = version {
-                        object.insert(
-                            "version".to_string(),
-                            Value::String(String::from_utf8_lossy(version).into_owned()),
-                        );
+                        record.version = Some(String::from_utf8_lossy(version).into_owned());
                     }
                     if version_hidden {
-                        object.insert("version_hidden".to_string(), Value::Bool(true));
+                        record.version_hidden = true;
                     }
                 }
                 ExportFlags::Pe { ordinal } => {
-                    object.insert("ordinal".to_string(), Value::from(ordinal.0));
+                    record.ordinal = Some(u64::from(ordinal.0));
                 }
                 _ => {}
             }
-            exports.push(Value::Object(object));
+            exports.push(record);
         }
     }
-    exports.sort_by(compare_export_values);
+    exports.sort_unstable();
     exports.dedup();
     let exports_truncated = exports.len() > MAX_EXPORTS;
     exports.truncate(MAX_EXPORTS);
-    root.insert("exports".to_string(), Value::Array(exports));
+    root.insert(
+        "exports".to_string(),
+        Value::Array(exports.into_iter().map(ExportRecord::into_value).collect()),
+    );
     root.insert(
         "exports_truncated".to_string(),
         Value::Bool(exports_truncated),
     );
-
     let mut libraries: Vec<String> = Vec::new();
     if let Ok(iterator) = file.import_libraries() {
         for library in iterator.flatten() {
@@ -687,7 +784,7 @@ fn pe_metadata<'data, Pe: ImageNtHeaders>(
                 json!({
                     "offset": offset,
                     "size": size,
-                    "digest": format!("{:016x}", fnv1a64(data)),
+                    "digest": format!("{:016x}", digest64(data)),
                 }),
             );
         }
@@ -801,7 +898,7 @@ fn collect_resource_entries<'data>(
                 resource.insert("size".to_string(), json!(size));
                 resource.insert(
                     "digest".to_string(),
-                    Value::String(format!("{:016x}", fnv1a64(data))),
+                    Value::String(format!("{:016x}", digest64(data))),
                 );
                 let code_page = data_entry.code_page.get(LE);
                 if code_page != 0 {
@@ -1414,7 +1511,7 @@ fn macho_metadata(
                         json!({
                             "offset": offset,
                             "size": size,
-                            "digest": format!("{:016x}", fnv1a64(data)),
+                            "digest": format!("{:016x}", digest64(data)),
                         }),
                     );
                 }
@@ -1436,28 +1533,6 @@ fn macho_metadata(
         metadata.insert("dylibs".to_string(), Value::Array(dylibs));
     }
     Value::Object(metadata)
-}
-
-fn compare_export_values(left: &Value, right: &Value) -> Ordering {
-    left["name"]
-        .as_str()
-        .cmp(&right["name"].as_str())
-        .then(left["target"].as_str().cmp(&right["target"].as_str()))
-        .then(left["address"].as_u64().cmp(&right["address"].as_u64()))
-        .then(left["value"].as_u64().cmp(&right["value"].as_u64()))
-        .then(left["offset"].as_u64().cmp(&right["offset"].as_u64()))
-        .then(left["resolver"].as_u64().cmp(&right["resolver"].as_u64()))
-        .then(left["stub"].as_u64().cmp(&right["stub"].as_u64()))
-        .then(left["library"].as_str().cmp(&right["library"].as_str()))
-        .then(left["reexport"].as_str().cmp(&right["reexport"].as_str()))
-        .then(
-            left["reexport_ordinal"]
-                .as_u64()
-                .cmp(&right["reexport_ordinal"].as_u64()),
-        )
-        .then(left["ordinal"].as_u64().cmp(&right["ordinal"].as_u64()))
-        .then(left["version"].as_str().cmp(&right["version"].as_str()))
-        .then_with(|| left.to_string().cmp(&right.to_string()))
 }
 
 fn compare_dylib_values(left: &Value, right: &Value) -> Ordering {
@@ -1833,15 +1908,131 @@ fn read_u64_at(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u64> 
     })
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+fn digest64(bytes: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
+    fn round(mut accumulator: u64, input: u64) -> u64 {
+        accumulator = accumulator.wrapping_add(input.wrapping_mul(P2));
+        accumulator = accumulator.rotate_left(31);
+        accumulator.wrapping_mul(P1)
+    }
+
+    fn merge_round(mut accumulator: u64, value: u64) -> u64 {
+        accumulator ^= round(0, value);
+        accumulator = accumulator.wrapping_mul(P1);
+        accumulator.wrapping_add(P4)
+    }
+
+    let mut hash;
+    let mut remaining = bytes;
+    if remaining.len() >= 32 {
+        let mut v1 = P1.wrapping_add(P2);
+        let mut v2 = P2;
+        let mut v3 = 0u64;
+        let mut v4 = 0u64.wrapping_sub(P1);
+        while remaining.len() >= 32 {
+            v1 = round(
+                v1,
+                u64::from_le_bytes([
+                    remaining[0],
+                    remaining[1],
+                    remaining[2],
+                    remaining[3],
+                    remaining[4],
+                    remaining[5],
+                    remaining[6],
+                    remaining[7],
+                ]),
+            );
+            v2 = round(
+                v2,
+                u64::from_le_bytes([
+                    remaining[8],
+                    remaining[9],
+                    remaining[10],
+                    remaining[11],
+                    remaining[12],
+                    remaining[13],
+                    remaining[14],
+                    remaining[15],
+                ]),
+            );
+            v3 = round(
+                v3,
+                u64::from_le_bytes([
+                    remaining[16],
+                    remaining[17],
+                    remaining[18],
+                    remaining[19],
+                    remaining[20],
+                    remaining[21],
+                    remaining[22],
+                    remaining[23],
+                ]),
+            );
+            v4 = round(
+                v4,
+                u64::from_le_bytes([
+                    remaining[24],
+                    remaining[25],
+                    remaining[26],
+                    remaining[27],
+                    remaining[28],
+                    remaining[29],
+                    remaining[30],
+                    remaining[31],
+                ]),
+            );
+            remaining = &remaining[32..];
+        }
+        hash = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+        hash = merge_round(hash, v1);
+        hash = merge_round(hash, v2);
+        hash = merge_round(hash, v3);
+        hash = merge_round(hash, v4);
+    } else {
+        hash = P5;
+    }
+    hash = hash.wrapping_add(bytes.len() as u64);
+    while remaining.len() >= 8 {
+        let value = u64::from_le_bytes([
+            remaining[0],
+            remaining[1],
+            remaining[2],
+            remaining[3],
+            remaining[4],
+            remaining[5],
+            remaining[6],
+            remaining[7],
+        ]);
+        hash ^= round(0, value);
+        hash = hash.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        remaining = &remaining[8..];
+    }
+    if remaining.len() >= 4 {
+        let value = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
+        hash ^= u64::from(value).wrapping_mul(P1);
+        hash = hash.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        remaining = &remaining[4..];
+    }
+    for byte in remaining {
+        hash ^= u64::from(*byte).wrapping_mul(P5);
+        hash = hash.rotate_left(11).wrapping_mul(P1);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(P3);
+    hash ^ (hash >> 32)
+}
 #[cfg(test)]
 #[path = "../../tests/unit/diff/executable.rs"]
 mod tests;

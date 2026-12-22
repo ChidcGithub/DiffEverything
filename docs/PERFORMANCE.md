@@ -19,27 +19,27 @@ a few MB of peak RSS between runs.
 
 | Case | Baseline ms | Candidate ms | Time vs baseline | Baseline peak MB | Candidate peak MB | Peak vs baseline | Read MB (old/new) | Expanded MB (old/new) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `text-prefix` | 79.6 | 45.3 | 57% | 37.0 | 3.9 | 10% | 9.1 / 23.0 | 0 / 0 |
-| `text-prefix-large` | 315.0 | 152.9 | 49% | 291.9 | 8.7 | 3% | 93.1 / 232.9 | 0 / 0 |
-| `text-insert` | 51.9 | 42.4 | 82% | 21.6 | 8.8 | 41% | 4.6 / 4.6 | 0 / 0 |
-| `json-large` | 228.0 | 184.4 | 81% | 109.4 | 106.8 | 98% | 6.3 / 6.3 | 0 / 0 |
-| `directory-10k` | 4070.3 | 989.6 | 24% | 20.7 | 20.4 | 99% | 0.8 / 0.4 | 0 / 0 |
-| `zip-10k` | 271.7 | 89.4 | 33% | 37.9 | 32.2 | 85% | 3.6 / 3.6 | 164 / 0.13 |
-| `tar-10k` | 237.0 | 234.8 | 99% | 154.9 | 24.2 | 16% | 97.7 / 107.8 | 80.09 / 0.06 |
-| `pdf-1000` | 61.2 | 59.6 | 97% | 16.3 | 19.2 | 118% | 0.5 / 0.5 | 0 / 0 |
-| `docx-1000` | 34.9 | 33.8 | 97% | 3.7 | 3.7 | 100% | 0 / 0 | 0 / 0.13 |
-| `docx-multipart` | 36.1 | 39.9 | 111% | 4.0 | 3.9 | 98% | 0.2 / 0.2 | 0 / 1.12 |
-| `odt-multipart` | 37.8 | 38.1 | 101% | 8.6 | 4.0 | 47% | 0.1 / 0.1 | 0 / 1.41 |
-| `pptx-500` | 33.8 | 34.3 | 101% | 4.0 | 3.9 | 98% | 0.3 / 0.3 | 0 / 0.01 |
-| `xlsx-100` | 139.5 | 138.2 | 99% | 15.6 | 15.3 | 98% | 0.3 / 0.3 | 0 / 3.16 |
+| `text-prefix` | 79.6 | 47.9 | 60% | 37.0 | 8.7 | 24% | 9.1 / 23.0 | 0 / 0 |
+| `text-prefix-large` | 315.0 | 139.7 | 44% | 291.9 | 8.9 | 3% | 93.1 / 232.9 | 0 / 0 |
+| `text-insert` | 51.9 | 43.6 | 84% | 21.6 | 4.0 | 19% | 4.6 / 4.6 | 0 / 0 |
+| `json-large` | 228.0 | 175.6 | 77% | 109.4 | 108.5 | 99% | 6.3 / 6.3 | 0 / 0 |
+| `directory-10k` | 4070.3 | 894.8 | 22% | 20.7 | 21.0 | 101% | 0.8 / 0.4 | 0 / 0 |
+| `zip-10k` | 271.7 | 95.0 | 35% | 37.9 | 33.2 | 88% | 3.6 / 3.6 | 164 / 0.13 |
+| `tar-10k` | 237.0 | 186.8 | 79% | 154.9 | 25.1 | 16% | 97.7 / 107.8 | 80.09 / 0.06 |
+| `pdf-1000` | 61.2 | 61.6 | 101% | 16.3 | 18.8 | 115% | 0.5 / 0.5 | 0 / 0 |
+| `docx-1000` | 34.9 | 34.2 | 98% | 3.7 | 4.0 | 108% | 0 / 0 | 0 / 0.13 |
+| `docx-multipart` | 36.1 | 46.3 | 128% | 4.0 | 3.9 | 98% | 0.2 / 0.2 | 0 / 1.12 |
+| `odt-multipart` | 37.8 | 42.3 | 112% | 8.6 | 9.8 | 114% | 0.1 / 0.1 | 0 / 1.41 |
+| `pptx-500` | 33.8 | 36.2 | 107% | 4.0 | 3.9 | 98% | 0.3 / 0.3 | 0 / 0.01 |
+| `xlsx-100` | 139.5 | 140.0 | 100% | 15.6 | 15.3 | 98% | 0.3 / 0.3 | 0 / 3.16 |
 
 Selected real-world inputs (same flags except where noted, sequential runs):
 
 | Input | Baseline ms | Candidate ms | Time vs baseline | Baseline peak MB | Candidate peak MB | Peak vs baseline |
 |---|---:|---:|---:|---:|---:|---:|
-| JAR 31k entries, default 2k entries cap (`26.2.jar`/`26.3.jar`) | 13293 | 1251 | 9% | 266.7 | 109.0 | 41% |
-| JAR full 30k entries cap (`--max-entries 30000`) | 18433 | 4877 | 26% | 314.6 | 174.6 | 55% |
-| Weixin APK (`--max-file-bytes 400000000 --max-expanded-bytes 2000000000 --max-entries 30000`) | 11023 | 9007 | 82% | 938.9 | 179.6 | 19% |
+| JAR 31k entries, default 2k entries cap (`26.2.jar`/`26.3.jar`) | 13293 | 751 | 6% | 266.7 | 111.3 | 42% |
+| JAR full 30k entries cap (`--max-entries 30000`) | 18433 | 2775 | 15% | 314.6 | 174.0 | 55% |
+| Weixin APK (`--max-file-bytes 400000000 --max-expanded-bytes 2000000000 --max-entries 30000`) | 11023 | 5492 | 50% | 938.9 | 169.4 | 18% |
 
 What moved the numbers:
 
@@ -60,7 +60,23 @@ What moved the numbers:
   loop, exact capacity hint) and detects from the bytes already read; small
   directory entries use a single open/read per side without extra metadata or
   header-open syscalls; structured/ARSC left/right parses run via
-  `rayon::join`; structured array diffs skip equal subranges.
+  `rayon::join`; structured array diffs skip equal subranges. Directory
+  left/right walks run in parallel and entry chunks are larger.
+- **ZIP decoding**: Stored/Deflate entries are decoded directly with size and
+  CRC-32 validation, falling back to the `zip` reader for other methods,
+  encryption or validation failures. File-backed ZIPs use positional reads,
+  open left/right in parallel, and load compatible changed-entry batches in
+  parallel only when the shared expanded-bytes budget pre-check proves all
+  charges fit.
+- **Structured formats**: similarity tokens are built once per array element
+  and borrow strings from the value tree instead of allocating per pair;
+  object diffs merge sorted maps without a key set; disjoint-fingerprint
+  arrays take a linear Replace path; large Myers runs carry a 100 ms deadline
+  and truncation stops traversal early. Android binary XML parsing borrows
+  pool strings and decodes UTF-16 directly. Executable exports sort compact
+  records before materializing JSON values, section/segment hashing uses a
+  fast 64-bit digest (same 16-hex field format), and left/right executable
+  and 7z parses run in parallel.
 - **Input trust fixes found in the audit**: PDF page count (10,000) and
   operand array nesting (32) caps; RTF group nesting (4,096) and MIME part
   count (10,000) caps; pickle conversion depth (256) and YAML document count
@@ -73,14 +89,18 @@ Honest trade-offs and remaining gaps:
 
 - The bounded text window trades extra sequential reads (93.1 MB -> 232.9 MB
   for the 49 MB pair) for the 97% peak-memory reduction.
-- Plain TAR is at parity on time (within noise) rather than faster; the
-  file-backed cache reads slightly more bytes (97.7 MB -> 107.8 MB) to avoid
-  retaining the archives. ZIP/TAR memory wins are large; the 10k ZIP case was
-  already low-memory in the baseline (37.9 MB -> 32.2 MB).
+- Plain TAR is now faster (186.8 ms vs 237.0 ms) with 16% of baseline peak
+  memory; the file-backed cache still reads slightly more bytes (97.7 MB ->
+  107.8 MB) to avoid retaining the archives. The 10k ZIP case was already
+  low-memory in the baseline (37.9 MB -> 33.2 MB).
 - `json-large` still materializes two `serde_json::Value` trees; memory is
-  nearly unchanged (109.4 MB -> 106.8 MB). Streaming JSON structural diff is
-  the main remaining memory opportunity. PDF/Office time is at parity and
-  dominated by process startup/parsing noise.
+  nearly unchanged (109.4 MB -> 108.5 MB). Streaming JSON structural diff is
+  the main remaining memory opportunity. PDF/Office timings are dominated by
+  process startup/parsing noise and are effectively at parity (single-part
+  Office values vary by several ms and a few MB between runs).
+- Executable section/segment/code `digest` fields stay 16-hex strings but are
+  now produced by a fast 64-bit hash instead of the previous byte-at-a-time
+  FNV-1a; the actual digest values therefore differ from earlier releases.
 - The text window falls back to the full-read path for invalid UTF-8,
   normalization options, or changed middles above 4 MiB per side, so those
   cases still scale with file size.
