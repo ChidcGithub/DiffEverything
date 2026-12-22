@@ -1,6 +1,6 @@
 # DiffEverything
 
-**Current release: 2.0.0-Epre (Cyprus)**
+**Current release: 2.0.0-pre1 (Cyprus)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
@@ -268,7 +268,7 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 2.0.0-Epre (Cyprus) built 2026-12-19 02:16:09 UTC
+diff-everything 2.0.0-pre1 (Cyprus) built 2026-12-19 02:16:09 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Built:      <build-time>
@@ -428,7 +428,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 2.0.0-Epre (Cyprus)
+DiffEverything 2.0.0-pre1 (Cyprus)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
