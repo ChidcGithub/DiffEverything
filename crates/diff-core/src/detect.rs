@@ -1,4 +1,4 @@
-use crate::diff::{arrow_ipc, berkeley_db, duckdb, hdf5, lmdb, redis_rdb, rocksdb};
+use crate::diff::{arrow_ipc, berkeley_db, dicom, duckdb, fits, hdf5, lmdb, mat, redis_rdb, rocksdb};
 use crate::model::FileKind;
 use std::path::Path;
 
@@ -227,6 +227,15 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"\x93NUMPY") {
         return FileKind::Numpy;
     }
+    if bytes.len() >= 132 && bytes.get(128..132) == Some(b"DICM".as_slice()) {
+        return FileKind::Dicom;
+    }
+    if fits::looks_like_fits(bytes) {
+        return FileKind::Fits;
+    }
+    if mat::looks_like_mat_magic(bytes) {
+        return FileKind::Matlab;
+    }
     if is_snappy_framed(bytes) {
         return FileKind::Snappy;
     }
@@ -404,6 +413,20 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if rocksdb::is_sstable_tail(bytes) {
         return FileKind::RocksDbSstable;
+    }
+
+    // Extension fallbacks that require structural validation so arbitrary
+    // files with these extensions are not misclassified.
+    if (lower.ends_with(".dcm") || lower.ends_with(".dicom")) && dicom::looks_like_dicom(bytes) {
+        return FileKind::Dicom;
+    }
+    if (lower.ends_with(".fits") || lower.ends_with(".fit") || lower.ends_with(".fts"))
+        && fits::looks_like_fits_structure(bytes)
+    {
+        return FileKind::Fits;
+    }
+    if lower.ends_with(".mat") && mat::looks_like_mat(bytes) {
+        return FileKind::Matlab;
     }
 
     if let Some(kind) = kind_from_name(&lower)

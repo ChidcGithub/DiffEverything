@@ -1210,6 +1210,55 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "dicom",
+        category: "Scientific and imaging data",
+        aliases: &["dicom", "dcm"],
+        summary: "DICOM Part 10 and raw medical image datasets.",
+        features: &[
+            "Part 10 preamble/DICM detection plus structurally validated raw dataset fallback",
+            "Explicit VR little/big endian and implicit VR little endian transfer syntaxes",
+            "Bounded sequence/item traversal for defined and undefined lengths with delimiters",
+            "Key patient/study/series/image metadata extraction with bounded tag digest",
+            "Pixel data length/SHA-256 plus bounded 8/16-bit uncompressed statistics and histogram",
+        ],
+        notes: &[
+            "Deflated explicit VR and compressed pixel payload decoding are not performed.",
+            "Malformed lengths, truncated data and excessive nesting fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "fits",
+        category: "Scientific and imaging data",
+        aliases: &["fits", "fit", "fts"],
+        summary: "FITS astronomy image and table files.",
+        features: &[
+            "2880-byte header blocks with 80-character keyword cards, strings, logicals, numbers, complex and CONTINUE",
+            "Sequential multi-HDU traversal with primary, image, binary table and ASCII table classification",
+            "Checked BITPIX/NAXIS/NAXISn/PCOUNT/GCOUNT data sizing and EXTEND/EXTNAME/EXTVER metadata",
+            "Direct data slice SHA-256 and bounded primitive image statistics with sampled marker",
+        ],
+        notes: &[
+            "Table rows and compressed FITS tiles are not decoded; data bytes are hashed.",
+            "Truncated headers/data and malformed cards fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "matlab",
+        category: "Scientific and imaging data",
+        aliases: &["matlab", "mat"],
+        summary: "MATLAB .mat files (Level 4, Level 5 and v7.3 HDF5).",
+        features: &[
+            "Level 5 header/endianness and miMATRIX/miCOMPRESSED elements with bounded zlib decompression",
+            "Numeric, logical, char, struct, cell and sparse class parsing with bounded recursion and inline values",
+            "Data SHA-256 and numeric statistics for large arrays with values-omitted/sampled markers",
+            "Level 4 basic matrix parsing and Level 7.3 MATLAB user block plus HDF5 metadata reuse",
+        ],
+        notes: &[
+            "Compressed streams are capped and deep/oversized containers are rejected safely.",
+            "Malformed or unsupported MAT files fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
         name: "java-class",
         category: "Other formats",
         aliases: &["class", "java-class", "jvm"],

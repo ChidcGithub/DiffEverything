@@ -140,6 +140,9 @@ pub enum FileKind {
     Tflite,
     #[serde(rename = "flatbuffers")]
     FlatBuffers,
+    Dicom,
+    Fits,
+    Matlab,
     Certificate,
     Pdb,
     Regf,
@@ -270,6 +273,9 @@ impl FileKind {
             Self::PyTorch => "pytorch",
             Self::Tflite => "tflite",
             Self::FlatBuffers => "flatbuffers",
+            Self::Dicom => "dicom",
+            Self::Fits => "fits",
+            Self::Matlab => "matlab",
             Self::Certificate => "certificate",
             Self::Pdb => "pdb",
             Self::Regf => "regf",
@@ -359,6 +365,9 @@ impl FileKind {
                 | Self::PyTorch
                 | Self::Tflite
                 | Self::FlatBuffers
+                | Self::Dicom
+                | Self::Fits
+                | Self::Matlab
                 | Self::Certificate
                 | Self::Regf
                 | Self::Lnk

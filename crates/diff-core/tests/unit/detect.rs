@@ -140,6 +140,78 @@ fn detects_python_lua_and_dotnet_formats() {
     assert_eq!(detect_bytes("native.exe", &native), FileKind::Executable);
 }
 
+#[test]
+fn detects_dicom_fits_and_matlab_formats() {
+    // DICOM Part 10 magic and structurally valid raw dataset fallback.
+    let mut dicom = vec![0u8; 128];
+    dicom.extend_from_slice(b"DICM");
+    assert_eq!(detect_bytes("scan.dcm", &dicom), FileKind::Dicom);
+    assert_eq!(detect_bytes("unknown", &dicom), FileKind::Dicom);
+    let raw_implicit = [
+        0x08, 0x00, 0x60, 0x00, 0x02, 0x00, 0x00, 0x00, b'C', b'T', 0x10, 0x00, 0x10, 0x00, 0x03,
+        0x00, 0x00, 0x00, b'A', b'^', b'B',
+    ];
+    assert_eq!(detect_bytes("scan.dcm", &raw_implicit), FileKind::Dicom);
+    assert_eq!(detect_bytes("scan.dicom", &raw_implicit), FileKind::Dicom);
+    let raw_explicit = [
+        0x08, 0x00, 0x60, 0x00, b'C', b'S', 0x02, 0x00, b'C', b'T', 0x10, 0x00, 0x10, 0x00, b'P',
+        b'N', 0x02, 0x00, b'A', b'B',
+    ];
+    assert_eq!(detect_bytes("scan.dcm", &raw_explicit), FileKind::Dicom);
+    assert_ne!(
+        detect_bytes("scan.dcm", b"this is not a dicom dataset at all"),
+        FileKind::Dicom
+    );
+
+    // FITS primary card magic and extension fallback with header validation.
+    let mut fits_header = vec![b' '; 2880];
+    fits_header[..8].copy_from_slice(b"SIMPLE  ");
+    fits_header[8] = b'=';
+    fits_header[29] = b'T';
+    fits_header[80..83].copy_from_slice(b"END");
+    assert_eq!(detect_bytes("image.fits", &fits_header), FileKind::Fits);
+    assert_eq!(detect_bytes("unknown", &fits_header), FileKind::Fits);
+    assert_eq!(detect_bytes("image.fit", &fits_header), FileKind::Fits);
+    assert_eq!(detect_bytes("image.fts", &fits_header), FileKind::Fits);
+    let mut lower_header = fits_header.clone();
+    lower_header[..8].copy_from_slice(b"simple  ");
+    assert_eq!(detect_bytes("image.fits", &lower_header), FileKind::Fits);
+    assert_ne!(
+        detect_bytes("image.fits", b"this is not a fits file"),
+        FileKind::Fits
+    );
+
+    // MATLAB v5 header, v4 structural fallback and v7.3 HDF5 user block.
+    let mut v5 = vec![0u8; 128];
+    v5[..19].copy_from_slice(b"MATLAB 5.0 MAT-file");
+    v5[124..126].copy_from_slice(&0x0100u16.to_le_bytes());
+    v5[126..128].copy_from_slice(b"IM");
+    assert_eq!(detect_bytes("unknown", &v5), FileKind::Matlab);
+    assert_eq!(detect_bytes("data.mat", &v5), FileKind::Matlab);
+
+    let mut v4 = Vec::new();
+    for value in [0i32, 1, 2, 0, 2] {
+        v4.extend_from_slice(&value.to_le_bytes());
+    }
+    v4.extend_from_slice(b"a\0");
+    v4.extend_from_slice(&[0u8; 16]);
+    assert_eq!(detect_bytes("data.mat", &v4), FileKind::Matlab);
+    assert_ne!(
+        detect_bytes("data.mat", b"not a MATLAB file"),
+        FileKind::Matlab
+    );
+
+    let mut v73 = vec![0u8; 520];
+    let v73_magic = b"MATLAB 7.3 MAT-file";
+    v73[..v73_magic.len()].copy_from_slice(v73_magic);
+    v73[126..128].copy_from_slice(b"IM");
+    v73[512..520].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+    assert_eq!(detect_bytes("unknown", &v73), FileKind::Matlab);
+    let mut plain_hdf5 = vec![0u8; 520];
+    plain_hdf5[512..520].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+    assert_eq!(detect_bytes("unknown", &plain_hdf5), FileKind::Hdf5);
+}
+
 fn minimal_pe_with_cli(cli_rva: u32, cli_size: u32) -> Vec<u8> {
     let mut bytes = vec![0u8; 0x180];
     bytes[0..2].copy_from_slice(b"MZ");
