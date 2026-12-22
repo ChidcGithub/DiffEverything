@@ -20,7 +20,10 @@ fn apply_node(node: &mut DiffNode, limit: usize) {
         DiffBody::Notebook(diff) => {
             cap(&mut diff.changed_cells, limit, &mut diff.truncated);
         }
-        DiffBody::Structured(diff) => cap(&mut diff.changes, limit, &mut diff.truncated),
+        DiffBody::Structured(diff) => {
+            cap(&mut diff.changes, limit, &mut diff.truncated);
+            cap(&mut diff.numeric_comparisons, limit, &mut diff.truncated);
+        }
         DiffBody::Document(diff) => {
             cap(&mut diff.metadata, limit, &mut diff.truncated);
             cap(&mut diff.blocks, limit, &mut diff.truncated);

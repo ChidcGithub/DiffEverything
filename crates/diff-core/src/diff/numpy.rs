@@ -138,6 +138,7 @@ pub fn parse_npy(bytes: &[u8]) -> Result<Value, String> {
 
     let mut out = Map::new();
     out.insert("format".to_string(), Value::String("npy".to_string()));
+    out.insert("data_offset".to_string(), Value::from(header_end as u64));
     out.insert(
         "version".to_string(),
         Value::Array(vec![Value::from(major), Value::from(minor)]),
@@ -151,6 +152,16 @@ pub fn parse_npy(bytes: &[u8]) -> Result<Value, String> {
         "data_sha256".to_string(),
         Value::String(hex_digest(payload)),
     );
+    if let HeaderValue::Str(descr_text) = &descr
+        && let Some((scalar, endian)) = crate::diff::tensor_stats::numpy_scalar_type(descr_text)
+        && let Some(stats) = crate::diff::tensor_stats::summarize_raw(payload, scalar, endian)
+    {
+        out.insert(
+            "scalar_type".to_string(),
+            Value::String(scalar.label().to_string()),
+        );
+        out.insert("stats".to_string(), stats);
+    }
     Ok(Value::Object(out))
 }
 

@@ -636,10 +636,13 @@ const FORMATS: &[FormatInfo] = &[
         summary: "NumPy .npy arrays and .npz archives.",
         features: &[
             "Safe NumPy header parsing (dtype, shape, Fortran order) and payload SHA-256",
+            "Numeric tensor statistics (min/max/mean/std, zero and non-finite counts) with sampled marking",
+            "Pairwise numeric deltas (changed values, absolute delta, relative L2, cosine similarity)",
             "NPZ archives recurse through the standard ZIP reader into .npy entries",
         ],
         notes: &[
             "Structured headers are parsed without executing Python; invalid headers fall back.",
+            "Statistics cover the first 16M elements deterministically when a tensor is larger and set sampled: true.",
         ],
     },
     FormatInfo {
@@ -649,9 +652,14 @@ const FORMATS: &[FormatInfo] = &[
         summary: "Hugging Face safetensors model files.",
         features: &[
             "JSON header metadata and tensor dtype/shape/offset validation",
-            "Per-tensor byte length and SHA-256 digest",
+            "Per-tensor byte length, SHA-256 digest, element count and numeric statistics",
+            "Model summary (parameter/byte totals, dtype histogram, zero/non-finite counts)",
+            "Pairwise numeric deltas for matching named tensors (delta, relative L2, cosine similarity)",
         ],
-        notes: &["Invalid offsets or truncated payloads fall back to binary diff."],
+        notes: &[
+            "Invalid offsets or truncated payloads fall back to binary diff.",
+            "Statistics cover the first 16M elements deterministically when a tensor is larger and set sampled: true.",
+        ],
     },
     FormatInfo {
         name: "gguf",
@@ -660,9 +668,15 @@ const FORMATS: &[FormatInfo] = &[
         summary: "GGUF model files (llama.cpp ecosystem).",
         features: &[
             "Typed metadata key/value decoding and tensor directory",
-            "Per-tensor dimensions, type, offset, byte length and SHA-256",
+            "Per-tensor type names, dimensions, exact tensor bytes/SHA-256 and padding bytes",
+            "Dequantized statistics for Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 and scalar tensor types",
+            "Model summary (parameter/byte totals, type histogram, zero/non-finite counts)",
+            "Pairwise numeric deltas for matching tensors, including supported quantized blocks",
         ],
-        notes: &["Malformed metadata/tensor tables fall back to binary diff."],
+        notes: &[
+            "Malformed metadata/tensor tables fall back to binary diff.",
+            "Statistics cover the first 16M elements deterministically when a tensor is larger and set sampled: true.",
+        ],
     },
     FormatInfo {
         name: "onnx",
@@ -672,8 +686,13 @@ const FORMATS: &[FormatInfo] = &[
         features: &[
             "Schema-aware protobuf decoding of graph nodes, inputs/outputs, opsets and initializers",
             "Tensor dtype/shape metadata plus raw/typed data digests; unknown fields preserved",
+            "Graph summary (node/operator counts, initializer/parameter totals, zero/non-finite counts)",
+            "Tensor statistics and pairwise numeric deltas for matching raw initializers",
         ],
-        notes: &["Malformed protobuf falls back to binary diff."],
+        notes: &[
+            "Malformed protobuf falls back to binary diff.",
+            "Statistics cover the first 16M elements deterministically when a tensor is larger and set sampled: true.",
+        ],
     },
     FormatInfo {
         name: "java-class",

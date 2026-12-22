@@ -859,6 +859,25 @@ pub struct StructuredDiff {
     /// (Markdown blocks, JSONL records, subtitle cues, properties keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub difference_ratio: Option<f64>,
+    /// Pairwise numeric tensor comparisons for AI model formats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numeric_comparisons: Vec<NumericComparison>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NumericComparison {
+    pub path: String,
+    pub dtype: String,
+    pub elements: u64,
+    pub compared_elements: u64,
+    pub sampled: bool,
+    pub changed_values: u64,
+    pub max_abs_delta: f64,
+    pub mean_abs_delta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_l2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cosine_similarity: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

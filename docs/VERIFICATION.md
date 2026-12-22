@@ -6,6 +6,59 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## AI Model Diff Enhancement (post v2.0.0-indev1222-fastup working tree)
+
+Enhanced AI/model diffing (NumPy `.npy`/`.npz`, safetensors, GGUF, ONNX) from
+whole-tensor digests to semantic numeric summaries while preserving existing
+output fields, lazy mode, bounds and fallback behavior:
+
+- **Shared tensor statistics** (`diff/tensor_stats.rs`): deterministic range,
+  absolute maximum, mean/mean absolute/std, zero/NaN/±infinity counts over
+  scalar dtypes at most 16M decoded elements; larger tensors use a fixed-stride
+  sample and explicitly report `sampled: true` plus `sampled_elements`.
+  `model_diff.rs` computes pairwise `numeric_comparisons` (elements, compared
+  elements, changed values, max/mean absolute delta, relative L2, cosine
+  similarity) for matching tensors by name/dtype/shape; internal layout offsets
+  are stripped before structural diffing so shifted offsets do not add noise.
+- **NumPy**: adds `scalar_type` and `stats` for numeric `.npy` payloads; `.npz`
+  archives gain the same through recursive `.npy` entries.
+- **safetensors**: per-tensor `element_count` and `stats`, plus a model
+  `summary` (tensor count, total parameters/bytes, dtype histogram,
+  zero/non-finite counts, sampled marker).
+- **GGUF**: adds `type_name`, `element_count`, exact `tensor_bytes`/
+  `tensor_sha256`/`padding_bytes` while keeping the legacy region
+  `data_bytes`/`data_sha256`, dequantized statistics for Q4_0/Q4_1/Q5_0/Q5_1/
+  Q8_0 and scalar types, a model `summary` (parameters, tensor/region bytes,
+  type histogram, zero/non-finite counts), and dequantized pairwise numeric
+  comparisons for quantized tensors.
+- **ONNX**: adds tensor `element_count`/`stats` for raw and typed payloads,
+  graph/model `summary` (node count, operator histogram by domain, initializer
+  count, parameter count, initializer raw bytes, input/output/value-info counts,
+  zero/non-finite counts), and pairwise numeric deltas for matching raw
+  initializers using parser-tracked absolute byte offsets (including nested
+  subgraphs).
+- Regression coverage added: `diff::tensor_stats` (4), `diff::model_diff` (5),
+  `diff::numpy`/`safetensors`/`gguf` (12 + 6 + 10 = 28), `diff::onnx` (8),
+  `custom_limit_caps_structured_numeric_comparisons`, and integration test
+  `ai_model_diffs_include_statistics_and_numeric_deltas`. Existing format/CLI
+  examples were rechecked (safetensors, NumPy, GGUF and ONNX examples now show
+  `stats` changes plus numeric delta lines).
+
+Local verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 928 tests
+cargo test --workspace --locked --no-default-features                        passed: 887 tests
+cargo test --workspace --locked --all-features                               passed: 957 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 -Exe target/release/diff-everything.exe               passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
+```
+
 ## Extended Format Batches 1 & 2 (post v2.0.0-indev1222-fastup working tree)
 
 Added semantic/streaming support without removing existing formats or options:

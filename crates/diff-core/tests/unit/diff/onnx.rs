@@ -260,14 +260,32 @@ fn parses_model_graph_nodes_tensors_and_shapes() {
     assert_eq!(raw_out["data_type"], 1);
     assert_eq!(raw_out["data_type_label"], "FLOAT");
     assert_eq!(raw_out["dims"], json!([2, 2]));
+    assert_eq!(raw_out["element_count"], 4);
     assert_eq!(raw_out["raw_bytes"], 16);
     assert_eq!(raw_out["raw_sha256"], expected_sha(&raw));
+    let raw_position = model
+        .windows(raw.len())
+        .position(|window| window == raw)
+        .expect("raw tensor payload position");
+    assert_eq!(raw_out["raw_data_offset"], json!(raw_position));
+    assert_eq!(raw_out["stats"]["elements"], 4);
+    assert_eq!(raw_out["stats"]["finite_count"], 4);
 
     let bias_out = &graph["initializers"][1];
     assert_eq!(bias_out["name"], "bias");
     assert_eq!(bias_out["dims"], json!([2]));
     assert_eq!(bias_out["float_data_count"], 2);
+    assert_eq!(bias_out["stats"]["elements"], 2);
+    assert_eq!(bias_out["stats"]["mean"], -0.375);
     assert_eq!(bias_out["float_data"], json!([0.5, -1.25]));
+    assert_eq!(graph["summary"]["node_count"], 1);
+    assert_eq!(graph["summary"]["operator_counts"], json!({"Add": 1}));
+    assert_eq!(graph["summary"]["initializer_count"], 2);
+    assert_eq!(graph["summary"]["parameter_count"], 6);
+    assert_eq!(graph["summary"]["zero_parameters"], 0);
+    assert_eq!(graph["summary"]["nonfinite_parameters"], 0);
+    assert_eq!(graph["summary"]["initializer_raw_bytes"], 16);
+    assert_eq!(value["summary"], graph["summary"]);
 
     // Parsing is deterministic.
     assert_eq!(value, parse_onnx(&model).unwrap());
@@ -554,6 +572,76 @@ fn decodes_attributes_typed_tensors_and_recursive_types() {
         outputs[3]["type"]["sparse_tensor_type"]["elem_type_label"],
         "UINT8"
     );
+}
+
+#[test]
+fn tracks_raw_data_offsets_inside_nested_graphs() {
+    let raw: Vec<u8> = vec![0xde, 0xad, 0xbe, 0xef, 0x13, 0x37, 0x42, 0x99];
+    let mut tensor = Vec::new();
+    let dims = packed_varints(&[2]);
+    pb_len_field(1, &dims, &mut tensor);
+    pb_varint_field(2, 1, &mut tensor);
+    pb_str_field(8, "inner_w", &mut tensor);
+    pb_len_field(9, &raw, &mut tensor);
+
+    let mut inner_graph = Vec::new();
+    pb_len_field(5, &tensor, &mut inner_graph);
+    let mut graph_attr = Vec::new();
+    pb_str_field(1, "body", &mut graph_attr);
+    pb_len_field(6, &inner_graph, &mut graph_attr);
+    let mut node = Vec::new();
+    pb_str_field(4, "If", &mut node);
+    pb_len_field(5, &graph_attr, &mut node);
+
+    let mut graph = Vec::new();
+    pb_len_field(1, &node, &mut graph);
+    let mut model = Vec::new();
+    pb_len_field(7, &graph, &mut model);
+
+    let value = parse_onnx(&model).unwrap();
+    let nested = &value["graph"]["nodes"][0]["attribute"][0]["graph"]["initializers"][0];
+    let expected_position = model
+        .windows(raw.len())
+        .position(|window| window == raw)
+        .expect("nested raw payload position");
+    assert_eq!(nested["raw_data_offset"], json!(expected_position));
+    assert_eq!(nested["stats"]["elements"], 2);
+
+    let mut stripped = value.clone();
+    crate::diff::model_diff::strip_model_layout_fields(crate::model::FileKind::Onnx, &mut stripped);
+    assert!(nested.get("raw_data_offset").is_some());
+    assert!(
+        stripped["graph"]["nodes"][0]["attribute"][0]["graph"]["initializers"][0]
+            .get("raw_data_offset")
+            .is_none()
+    );
+}
+
+#[test]
+fn summarizes_typed_tensor_special_values() {
+    let mut tensor = Vec::new();
+    let dims = packed_varints(&[3]);
+    pb_len_field(1, &dims, &mut tensor);
+    pb_varint_field(2, 1, &mut tensor);
+    let values = packed_f32s(&[0.0, f32::NAN, f32::INFINITY]);
+    pb_len_field(4, &values, &mut tensor);
+    pb_str_field(8, "special", &mut tensor);
+
+    let mut graph = Vec::new();
+    pb_len_field(5, &tensor, &mut graph);
+    let mut model = Vec::new();
+    pb_len_field(7, &graph, &mut model);
+
+    let value = parse_onnx(&model).unwrap();
+    let stats = &value["graph"]["initializers"][0]["stats"];
+    assert_eq!(stats["elements"], 3);
+    assert_eq!(stats["finite_count"], 1);
+    assert_eq!(stats["zero_count"], 1);
+    assert_eq!(stats["nan_count"], 1);
+    assert_eq!(stats["pos_inf_count"], 1);
+    assert_eq!(value["summary"]["zero_parameters"], 1);
+    assert_eq!(value["summary"]["nonfinite_parameters"], 2);
+    assert!(value["summary"].get("stats_sampled").is_none());
 }
 
 #[test]

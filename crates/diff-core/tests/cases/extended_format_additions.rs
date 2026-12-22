@@ -173,6 +173,70 @@ fn compares_image_animation_metadata_even_when_first_frame_matches() {
 }
 
 #[test]
+fn ai_model_diffs_include_statistics_and_numeric_deltas() {
+    let cases = [
+        (
+            "extended/old.npy",
+            "extended/new.npy",
+            "$.stats.mean",
+            Some("$.data"),
+        ),
+        (
+            "extended/old.safetensors",
+            "extended/new.safetensors",
+            "$.tensors.weight.stats.mean",
+            Some("$.tensors.weight"),
+        ),
+        (
+            "extended/old.gguf",
+            "extended/new.gguf",
+            "$.tensors[0].stats.mean",
+            Some("$.tensors.weight"),
+        ),
+        (
+            "extended/old.onnx",
+            "extended/new.onnx",
+            "$.graph.initializers[0].stats.mean",
+            Some("$.graph.initializers.W"),
+        ),
+    ];
+    for (old, new, stats_path, comparison_path) in cases {
+        let report = engine().compare(&fixture(old), &fixture(new)).unwrap();
+        assert_eq!(report.status, DiffStatus::Different, "{old}/{new}");
+        let DiffBody::Structured(diff) = &report.root.body else {
+            panic!("expected structured model diff for {old}/{new}");
+        };
+        assert!(
+            diff.changes.iter().any(|change| change.path == stats_path),
+            "missing {stats_path} for {old}/{new}: {:?}",
+            diff.changes.iter().map(|c| &c.path).collect::<Vec<_>>()
+        );
+        if let Some(expected_path) = comparison_path {
+            let comparison = diff
+                .numeric_comparisons
+                .iter()
+                .find(|comparison| comparison.path == expected_path)
+                .unwrap_or_else(|| {
+                    panic!("missing numeric comparison {expected_path} for {old}/{new}")
+                });
+            assert_eq!(comparison.changed_values, 1, "{old}/{new}");
+            assert_eq!(comparison.elements, 4, "{old}/{new}");
+            assert!(
+                (comparison.max_abs_delta - 0.5).abs() < 1e-5,
+                "{old}/{new}: {}",
+                comparison.max_abs_delta
+            );
+            assert!(
+                (comparison.mean_abs_delta - 0.125).abs() < 1e-5,
+                "{old}/{new}: {}",
+                comparison.mean_abs_delta
+            );
+            assert!(comparison.cosine_similarity.unwrap() > 0.99, "{old}/{new}");
+        }
+    }
+}
+
+#[test]
 fn extended_formats_work_in_lazy_mode() {
     let mut options = DiffOptions::default();
     options.lazy = true;

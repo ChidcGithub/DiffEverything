@@ -2535,6 +2535,18 @@ impl DiffEngine {
             (Ok(left_value), Ok(right_value)) => {
                 let openapi = structured::looks_like_openapi(&left_value)
                     && structured::looks_like_openapi(&right_value);
+                let numeric_comparisons = crate::diff::model_diff::compare_model_numeric(
+                    left_kind,
+                    right_kind,
+                    left,
+                    right,
+                    &left_value,
+                    &right_value,
+                );
+                let mut left_value = left_value;
+                let mut right_value = right_value;
+                crate::diff::model_diff::strip_model_layout_fields(left_kind, &mut left_value);
+                crate::diff::model_diff::strip_model_layout_fields(right_kind, &mut right_value);
                 let mut diff = if openapi {
                     structured::compare_openapi(
                         &left_value,
@@ -2556,6 +2568,7 @@ impl DiffEngine {
                     &right_value,
                     &diff,
                 );
+                diff.numeric_comparisons = numeric_comparisons;
                 ctx.summary.structured_changes += diff.changes.len();
                 let status = if diff.changes.is_empty() {
                     DiffStatus::Equal

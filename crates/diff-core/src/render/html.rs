@@ -481,6 +481,35 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 );
             }
             out.push_str("</ul>\n");
+            if !diff.numeric_comparisons.is_empty() {
+                out.push_str("<ul class=\"numeric-comparisons\">\n");
+                for comparison in &diff.numeric_comparisons {
+                    let mut detail = format!(
+                        "{}/{} values changed, max abs delta {:.6}, mean abs delta {:.6}",
+                        comparison.changed_values,
+                        comparison.compared_elements,
+                        comparison.max_abs_delta,
+                        comparison.mean_abs_delta
+                    );
+                    if let Some(value) = comparison.relative_l2 {
+                        detail.push_str(&format!(", relative L2 {value:.6}"));
+                    }
+                    if let Some(value) = comparison.cosine_similarity {
+                        detail.push_str(&format!(", cosine similarity {value:.6}"));
+                    }
+                    if comparison.sampled {
+                        detail.push_str(" (sampled)");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "<li><code>{}</code> ({}) — {}</li>",
+                        esc(&comparison.path),
+                        esc(&comparison.dtype),
+                        esc(&detail)
+                    );
+                }
+                out.push_str("</ul>\n");
+            }
         }
         DiffBody::Document(diff) => {
             let _ = writeln!(

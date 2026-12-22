@@ -465,6 +465,27 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                     paint(&truncate_chars(&line, 600), color, options.color)
                 );
             }
+            for comparison in &diff.numeric_comparisons {
+                let mut detail = format!(
+                    "numeric {} [{}]: {}/{} values changed, max_abs_delta={:.6}, mean_abs_delta={:.6}",
+                    comparison.path,
+                    comparison.dtype,
+                    comparison.changed_values,
+                    comparison.compared_elements,
+                    comparison.max_abs_delta,
+                    comparison.mean_abs_delta
+                );
+                if let Some(value) = comparison.relative_l2 {
+                    detail.push_str(&format!(", relative_l2={value:.6}"));
+                }
+                if let Some(value) = comparison.cosine_similarity {
+                    detail.push_str(&format!(", cosine_similarity={value:.6}"));
+                }
+                if comparison.sampled {
+                    detail.push_str(" (sampled)");
+                }
+                let _ = writeln!(out, "{pad}  {}", paint(&detail, CYAN, options.color));
+            }
         }
         DiffBody::Document(diff) => {
             let mut header = format!(

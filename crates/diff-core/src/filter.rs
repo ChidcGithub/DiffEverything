@@ -305,7 +305,7 @@ fn filter_notebook(diff: &mut NotebookDiff, filter: &ContentFilter, keep_all: bo
 }
 
 fn filter_structured(diff: &mut StructuredDiff, filter: &ContentFilter, keep_all: bool) -> bool {
-    select_items(
+    let changes = select_items(
         &mut diff.changes,
         filter,
         keep_all,
@@ -316,8 +316,27 @@ fn filter_structured(diff: &mut StructuredDiff, filter: &ContentFilter, keep_all
                 change.path, change.kind, change.left, change.right
             )
         },
-    ) || keep_all
-        || !filter.has_patterns()
+    );
+    let mut comparison_truncated = false;
+    let comparisons = select_items(
+        &mut diff.numeric_comparisons,
+        filter,
+        keep_all,
+        &mut comparison_truncated,
+        |comparison| {
+            format!(
+                "{} {} {} {} max_abs_delta mean_abs_delta",
+                comparison.path,
+                comparison.dtype,
+                comparison.changed_values,
+                comparison.compared_elements
+            )
+        },
+    );
+    if comparison_truncated {
+        diff.truncated = true;
+    }
+    changes || comparisons || keep_all || !filter.has_patterns()
 }
 
 fn filter_table(diff: &mut TableDiff, filter: &ContentFilter, keep_all: bool) -> bool {

@@ -44,6 +44,9 @@ fn parses_v1_f32_array() {
     assert_eq!(value["element_count"], json!(6));
     assert_eq!(value["data_bytes"], json!(24));
     assert_eq!(value["data_sha256"], json!(sha256_hex(&payload)));
+    assert_eq!(value["scalar_type"], json!("F32"));
+    assert_eq!(value["stats"]["elements"], json!(6));
+    assert_eq!(value["stats"]["finite_count"], json!(6));
 }
 
 #[test]

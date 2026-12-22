@@ -1,5 +1,6 @@
 //! Parser for Hugging Face `safetensors` model files.
 
+use crate::diff::tensor_stats::{Endian, element_count, safetensors_scalar_type, summarize_raw};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -64,6 +65,12 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Value, String> {
 
     let mut tensors: BTreeMap<String, Value> = BTreeMap::new();
     let mut ranges: Vec<(u64, u64, String)> = Vec::new();
+    let mut total_parameters: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut dtype_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut zero_parameters: u64 = 0;
+    let mut nonfinite_parameters: u64 = 0;
+    let mut stats_sampled = false;
     for (name, entry) in root {
         if name == "__metadata__" {
             continue;
@@ -83,12 +90,18 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Value, String> {
             .and_then(Value::as_array)
             .ok_or_else(|| format!("tensor '{name}' is missing a 'shape' array"))?;
         let mut shape = Vec::with_capacity(shape_array.len());
+        let mut dimensions = Vec::with_capacity(shape_array.len());
         for dim in shape_array {
             let dimension = dim.as_u64().ok_or_else(|| {
                 format!("tensor '{name}' 'shape' must contain non-negative integers")
             })?;
+            dimensions.push(dimension);
             shape.push(Value::from(dimension));
         }
+        let elements = element_count(&dimensions)
+            .ok_or_else(|| format!("tensor '{name}' shape element count overflows"))?;
+        total_parameters = total_parameters.saturating_add(elements);
+        *dtype_counts.entry(dtype.to_string()).or_default() += 1;
         let offsets = object
             .get("data_offsets")
             .and_then(Value::as_array)
@@ -122,17 +135,34 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Value, String> {
             .get(start_usize..end_usize)
             .ok_or_else(|| format!("tensor '{name}' data range {start}..{end} is out of bounds"))?;
         let byte_len = end - start;
+        total_bytes = total_bytes.saturating_add(byte_len);
         let digest = hex_digest(slice);
 
         let mut tensor = Map::new();
         tensor.insert("dtype".to_string(), Value::String(dtype.to_string()));
         tensor.insert("shape".to_string(), Value::Array(shape));
+        tensor.insert("element_count".to_string(), Value::from(elements));
         tensor.insert(
             "data_offsets".to_string(),
             Value::Array(vec![Value::from(start), Value::from(end)]),
         );
         tensor.insert("bytes".to_string(), Value::from(byte_len));
         tensor.insert("sha256".to_string(), Value::String(digest));
+        if let Some(stats) = safetensors_scalar_type(dtype)
+            .and_then(|scalar| summarize_raw(slice, scalar, Endian::Little))
+        {
+            if stats["sampled"] == Value::Bool(true) {
+                stats_sampled = true;
+            }
+            zero_parameters =
+                zero_parameters.saturating_add(stats["zero_count"].as_u64().unwrap_or(0));
+            nonfinite_parameters = nonfinite_parameters.saturating_add(
+                stats["nan_count"].as_u64().unwrap_or(0)
+                    + stats["pos_inf_count"].as_u64().unwrap_or(0)
+                    + stats["neg_inf_count"].as_u64().unwrap_or(0),
+            );
+            tensor.insert("stats".to_string(), stats);
+        }
         tensors.insert(name.clone(), Value::Object(tensor));
         ranges.push((start, end, name.clone()));
     }
@@ -165,6 +195,34 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Value, String> {
     );
     out.insert("header_len".to_string(), Value::from(header_len));
     out.insert("metadata".to_string(), metadata.unwrap_or(Value::Null));
+    let mut summary = Map::new();
+    summary.insert(
+        "tensor_count".to_string(),
+        Value::from(sorted_tensors.len() as u64),
+    );
+    summary.insert(
+        "total_parameters".to_string(),
+        Value::from(total_parameters),
+    );
+    summary.insert("total_bytes".to_string(), Value::from(total_bytes));
+    summary.insert(
+        "dtype_counts".to_string(),
+        Value::Object(
+            dtype_counts
+                .into_iter()
+                .map(|(dtype, count)| (dtype, Value::from(count)))
+                .collect(),
+        ),
+    );
+    summary.insert("zero_parameters".to_string(), Value::from(zero_parameters));
+    summary.insert(
+        "nonfinite_parameters".to_string(),
+        Value::from(nonfinite_parameters),
+    );
+    if stats_sampled {
+        summary.insert("stats_sampled".to_string(), Value::Bool(true));
+    }
+    out.insert("summary".to_string(), Value::Object(summary));
     out.insert("tensors".to_string(), Value::Object(sorted_tensors));
     Ok(Value::Object(out))
 }

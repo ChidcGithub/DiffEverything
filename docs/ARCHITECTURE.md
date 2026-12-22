@@ -39,12 +39,14 @@ crates/
 │  │  ├─ certificate.rs     X.509 certificate parser and OpenSSH cert model
 │  │  ├─ compression_extra.rs bounded LZMA-Alone and Snappy framed decoders
 │  │  ├─ config_formats.rs  HCL/Terraform subset parser
-│  │  ├─ gguf.rs            GGUF model parser
+│  │  ├─ gguf.rs            GGUF model parser and quantized block decoder
 │  │  ├─ image_meta.rs      image container and animation metadata
 │  │  ├─ midi.rs            Standard MIDI file parser
+│  │  ├─ model_diff.rs      pairwise AI tensor numeric comparison
 │  │  ├─ numpy.rs           NumPy .npy parser
 │  │  ├─ onnx.rs            ONNX protobuf parser
 │  │  ├─ safetensors.rs     safetensors model parser
+│  │  ├─ tensor_stats.rs    bounded tensor statistics and delta metrics
 │  │  ├─ text_formats.rs    JSONL, properties/.env, subtitles and Markdown parsers
 │  │  └─ binary.rs           hex / byte-level diff
 │  ├─ src/render/
@@ -252,7 +254,7 @@ The extended-format batch adds bounded semantic parsers under `src/diff/` while 
 
 - **Text/config**: JSON Lines (`$[n]` record paths), Java `.properties`/`.env`, Markdown blocks (front matter, headings, paragraphs, fenced code, lists, quotes, rules, pipe tables), subtitles (SRT/WebVTT/ASS with cue timing/speaker/style/text), HCL/Terraform subset (`attributes` + labelled `blocks` with raw `{"$expr": ...}` for unevaluated expressions), and MIDI (tracks, notes, channels, programs, tempo/time/key signatures, canonical event digests).
 - **Serialized/security**: BSON (typed documents/arrays/binary/ObjectId/date/decimal128/code-with-scope), X.509 PEM/DER certificates (issuer/subject DN, validity, public key, extensions, SHA-256), and OpenSSH certificate fields in the existing key parser.
-- **AI/model files**: NumPy `.npy` safe header parsing plus payload digest (`.npz` recurses through ZIP), safetensors header/tensor validation and digests, GGUF typed metadata and aligned tensor digests, and schema-aware ONNX protobuf decoding with unknown-field preservation.
+- **AI/model files**: NumPy `.npy` safe header parsing plus payload digest (`.npz` recurses through ZIP), safetensors header/tensor validation and digests, GGUF typed metadata and aligned tensor digests, and schema-aware ONNX protobuf decoding with unknown-field preservation. `tensor_stats.rs` adds deterministic statistics (range, mean/abs mean, std, zero/non-finite counts) capped at 16M decoded elements with `sampled: true` and `sampled_elements` when exceeded; NumPy exposes `scalar_type`/`stats`, safetensors and GGUF add model `summary` totals (parameters, bytes, dtype/type histograms, zero/non-finite counts; GGUF keeps legacy region digests and adds exact `tensor_bytes`/`tensor_sha256`/`padding_bytes`), and GGUF dequantizes Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks for statistics. ONNX graphs add `summary` counts (nodes, operators, initializers, parameters, zero/non-finite counts) plus per-tensor statistics for raw and typed payloads. `model_diff.rs` pairs matching tensors by name/dtype/shape and reports `numeric_comparisons` (`changed_values`, `max_abs_delta`, `mean_abs_delta`, `relative_l2`, `cosine_similarity`, sampled marking) for NumPy, safetensors, GGUF (including dequantized blocks) and ONNX raw initializers; layout offsets are stripped before structural diffing so shifted offsets do not add noise.
 - **Compression**: LZMA-Alone and Snappy framed single-file streams share the compression parser's depth gate and expanded-bytes budget.
 - **Images**: `image_meta.rs` inspects PNG/APNG, GIF, WebP, JPEG, BMP and TIFF container/animation metadata (frame count, loop count, bit depth, timing digest); `ImageDiff.metadata` exposes differences even when the first decoded frame matches.
 - Malformed extended-format inputs return parser errors so the engine falls back to text or binary comparison with a warning; panic isolation, limits and lazy mode apply uniformly.

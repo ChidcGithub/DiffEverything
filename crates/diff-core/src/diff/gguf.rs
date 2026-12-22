@@ -1,5 +1,9 @@
 //! Parser for GGUF (GPT-Generated Unified Format) model files.
 
+use crate::diff::tensor_stats::{
+    DeltaAccumulator, Endian, MAX_SAMPLED_ELEMENTS, RawComparison, StatsAccumulator, compare_raw,
+    element_count, f16_to_f32, gguf_scalar_type, summarize_raw,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -172,6 +176,13 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Value, String> {
     }
 
     let mut tensors = Vec::with_capacity(tensor_infos.len());
+    let mut total_parameters: u64 = 0;
+    let mut total_tensor_bytes: u64 = 0;
+    let mut total_region_bytes: u64 = 0;
+    let mut type_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut stats_sampled = false;
+    let mut zero_parameters: u64 = 0;
+    let mut nonfinite_parameters: u64 = 0;
     for (index, info) in tensor_infos.iter().enumerate() {
         let start_u64 = info.offset;
         let end_u64 = tensor_infos
@@ -193,13 +204,58 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Value, String> {
             .iter()
             .map(|&dim| Value::from(dim))
             .collect();
+        let type_name = gguf_type_name(info.tensor_type);
+        let elements = element_count(&info.dimensions);
+        if let Some(elements) = elements {
+            total_parameters = total_parameters.saturating_add(elements);
+        }
+        let region_bytes = end_u64 - start_u64;
+        total_region_bytes = total_region_bytes.saturating_add(region_bytes);
+        *type_counts.entry(type_name.clone()).or_default() += 1;
+
         let mut tensor = Map::new();
         tensor.insert("name".to_string(), Value::String(info.name.clone()));
         tensor.insert("dimensions".to_string(), Value::Array(dimensions));
         tensor.insert("type".to_string(), Value::from(info.tensor_type));
+        tensor.insert("type_name".to_string(), Value::String(type_name));
+        if let Some(elements) = elements {
+            tensor.insert("element_count".to_string(), Value::from(elements));
+        }
         tensor.insert("offset".to_string(), Value::from(info.offset));
-        tensor.insert("data_bytes".to_string(), Value::from(end_u64 - start_u64));
+        tensor.insert("data_bytes".to_string(), Value::from(region_bytes));
         tensor.insert("data_sha256".to_string(), Value::String(hex_digest(region)));
+        if let Some(elements) = elements
+            && let Some(expected_bytes) = gguf_tensor_bytes(info.tensor_type, elements)
+            && expected_bytes <= region_bytes
+            && let Ok(expected_usize) = usize::try_from(expected_bytes)
+            && let Some(tensor_slice) = region.get(..expected_usize)
+        {
+            total_tensor_bytes = total_tensor_bytes.saturating_add(expected_bytes);
+            tensor.insert("tensor_bytes".to_string(), Value::from(expected_bytes));
+            tensor.insert(
+                "tensor_sha256".to_string(),
+                Value::String(hex_digest(tensor_slice)),
+            );
+            if region_bytes > expected_bytes {
+                tensor.insert(
+                    "padding_bytes".to_string(),
+                    Value::from(region_bytes - expected_bytes),
+                );
+            }
+            if let Some(stats) = summarize_gguf_tensor(info.tensor_type, tensor_slice, elements) {
+                if stats["sampled"] == Value::Bool(true) {
+                    stats_sampled = true;
+                }
+                zero_parameters =
+                    zero_parameters.saturating_add(stats["zero_count"].as_u64().unwrap_or(0));
+                nonfinite_parameters = nonfinite_parameters.saturating_add(
+                    stats["nan_count"].as_u64().unwrap_or(0)
+                        + stats["pos_inf_count"].as_u64().unwrap_or(0)
+                        + stats["neg_inf_count"].as_u64().unwrap_or(0),
+                );
+                tensor.insert("stats".to_string(), stats);
+            }
+        }
         tensors.push(Value::Object(tensor));
     }
 
@@ -208,12 +264,46 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Value, String> {
         metadata_json.insert(key, value);
     }
 
+    let mut summary = Map::new();
+    summary.insert("tensor_count".to_string(), Value::from(tensor_count));
+    summary.insert(
+        "total_parameters".to_string(),
+        Value::from(total_parameters),
+    );
+    summary.insert(
+        "total_tensor_bytes".to_string(),
+        Value::from(total_tensor_bytes),
+    );
+    summary.insert(
+        "total_region_bytes".to_string(),
+        Value::from(total_region_bytes),
+    );
+    summary.insert(
+        "type_counts".to_string(),
+        Value::Object(
+            type_counts
+                .into_iter()
+                .map(|(name, count)| (name, Value::from(count)))
+                .collect(),
+        ),
+    );
+    summary.insert("zero_parameters".to_string(), Value::from(zero_parameters));
+    summary.insert(
+        "nonfinite_parameters".to_string(),
+        Value::from(nonfinite_parameters),
+    );
+    if stats_sampled {
+        summary.insert("stats_sampled".to_string(), Value::Bool(true));
+    }
+
     let mut out = Map::new();
     out.insert("format".to_string(), Value::String("gguf".to_string()));
+    out.insert("data_offset".to_string(), Value::from(data_start as u64));
     out.insert("version".to_string(), Value::from(version));
     out.insert("tensor_count".to_string(), Value::from(tensor_count));
     out.insert("metadata_count".to_string(), Value::from(metadata_count));
     out.insert("alignment".to_string(), Value::from(alignment));
+    out.insert("summary".to_string(), Value::Object(summary));
     out.insert("metadata".to_string(), Value::Object(metadata_json));
     out.insert("tensors".to_string(), Value::Array(tensors));
     Ok(Value::Object(out))
@@ -363,6 +453,202 @@ impl<'a> Cursor<'a> {
             std::str::from_utf8(bytes).map_err(|_| "GGUF string is not valid UTF-8".to_string())?;
         Ok(text.to_string())
     }
+}
+
+fn gguf_type_name(tensor_type: u32) -> String {
+    let name = match tensor_type {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        31 => "TQ1_0",
+        32 => "TQ2_0",
+        other => return format!("UNKNOWN({other})"),
+    };
+    name.to_string()
+}
+
+fn gguf_tensor_bytes(tensor_type: u32, elements: u64) -> Option<u64> {
+    if let Some(scalar) = gguf_scalar_type(tensor_type) {
+        return elements.checked_mul(scalar.bytes() as u64);
+    }
+    let (block_elements, block_bytes) = gguf_quant_layout(tensor_type)?;
+    if !elements.is_multiple_of(block_elements) {
+        return None;
+    }
+    (elements / block_elements).checked_mul(block_bytes as u64)
+}
+
+fn summarize_gguf_tensor(tensor_type: u32, bytes: &[u8], elements: u64) -> Option<Value> {
+    if let Some(scalar) = gguf_scalar_type(tensor_type) {
+        return summarize_raw(bytes, scalar, Endian::Little);
+    }
+    let (block_elements, block_bytes) = gguf_quant_layout(tensor_type)?;
+    if !elements.is_multiple_of(block_elements) {
+        return None;
+    }
+    let blocks = elements / block_elements;
+    let expected_bytes = blocks.checked_mul(block_bytes as u64)?;
+    if expected_bytes != bytes.len() as u64 {
+        return None;
+    }
+    let max_blocks = (MAX_SAMPLED_ELEMENTS / block_elements).max(1);
+    let stride = blocks.div_ceil(max_blocks).max(1);
+    let sampled = stride > 1;
+    let mut accumulator = StatsAccumulator::new();
+    let mut block_index = 0u64;
+    while block_index < blocks {
+        let offset = usize::try_from(block_index.checked_mul(block_bytes as u64)?).ok()?;
+        let block = bytes.get(offset..offset + block_bytes)?;
+        decode_gguf_block(tensor_type, block, |value| accumulator.push(value))?;
+        block_index = block_index.saturating_add(stride);
+    }
+    Some(accumulator.finish(elements, sampled))
+}
+
+fn decode_gguf_block(tensor_type: u32, block: &[u8], mut emit: impl FnMut(f64)) -> Option<()> {
+    let half = |offset: usize| -> f64 {
+        f64::from(f16_to_f32(u16::from_le_bytes([
+            block[offset],
+            block[offset + 1],
+        ])))
+    };
+    match tensor_type {
+        2 => {
+            let scale = half(0);
+            for &byte in block.get(2..18)? {
+                let low = f64::from(byte & 0x0f) - 8.0;
+                let high = f64::from(byte >> 4) - 8.0;
+                emit(low * scale);
+                emit(high * scale);
+            }
+        }
+        3 => {
+            let scale = half(0);
+            let min = half(2);
+            for &byte in block.get(4..20)? {
+                let low = f64::from(byte & 0x0f);
+                let high = f64::from(byte >> 4);
+                emit(low * scale + min);
+                emit(high * scale + min);
+            }
+        }
+        6 | 7 => {
+            let is_q5_1 = tensor_type == 7;
+            let scale = half(0);
+            let min = if is_q5_1 { half(2) } else { 0.0 };
+            let high_offset = if is_q5_1 { 4 } else { 2 };
+            let qh = u32::from_le_bytes(block.get(high_offset..high_offset + 4)?.try_into().ok()?);
+            let qs_offset = high_offset + 4;
+            let bias = if is_q5_1 { 0.0 } else { 16.0 };
+            for (index, &byte) in block.get(qs_offset..qs_offset + 16)?.iter().enumerate() {
+                let low_bit = ((qh >> index) & 1) as u8;
+                let high_bit = ((qh >> (index + 16)) & 1) as u8;
+                let low = f64::from((byte & 0x0f) | (low_bit << 4)) - bias;
+                let high = f64::from((byte >> 4) | (high_bit << 4)) - bias;
+                emit(low * scale + min);
+                emit(high * scale + min);
+            }
+        }
+        8 => {
+            let scale = half(0);
+            for &byte in block.get(2..34)? {
+                emit((byte as i8) as f64 * scale);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn gguf_quant_layout(tensor_type: u32) -> Option<(u64, usize)> {
+    match tensor_type {
+        2 => Some((32, 18)),
+        3 => Some((32, 20)),
+        6 => Some((32, 22)),
+        7 => Some((32, 24)),
+        8 => Some((32, 34)),
+        _ => None,
+    }
+}
+
+fn decode_gguf_block_array(tensor_type: u32, block: &[u8]) -> Option<([f64; 32], usize)> {
+    let mut values = [0.0f64; 32];
+    let mut len = 0usize;
+    decode_gguf_block(tensor_type, block, |value| {
+        if let Some(slot) = values.get_mut(len) {
+            *slot = value;
+        }
+        len += 1;
+    })?;
+    (len <= values.len() && len > 0).then_some((values, len))
+}
+
+/// Compare two GGUF tensor payloads, dequantizing supported block formats.
+/// Returns `None` for unsupported tensor types or mismatched payload sizes.
+pub fn compare_gguf_payload(
+    tensor_type: u32,
+    left: &[u8],
+    right: &[u8],
+    elements: u64,
+) -> Option<RawComparison> {
+    if let Some(scalar) = gguf_scalar_type(tensor_type) {
+        return compare_raw(left, right, scalar, Endian::Little, Endian::Little);
+    }
+    let (block_elements, block_bytes) = gguf_quant_layout(tensor_type)?;
+    if !elements.is_multiple_of(block_elements) {
+        return None;
+    }
+    let blocks = elements / block_elements;
+    let expected_bytes = blocks.checked_mul(block_bytes as u64)?;
+    if left.len() as u64 != expected_bytes || right.len() as u64 != expected_bytes {
+        return None;
+    }
+    let max_blocks = (MAX_SAMPLED_ELEMENTS / block_elements).max(1);
+    let stride = blocks.div_ceil(max_blocks).max(1);
+    let sampled = stride > 1;
+    let mut accumulator = DeltaAccumulator::new();
+    let mut block_index = 0u64;
+    while block_index < blocks {
+        let offset = usize::try_from(block_index.checked_mul(block_bytes as u64)?).ok()?;
+        let left_block = left.get(offset..offset + block_bytes)?;
+        let right_block = right.get(offset..offset + block_bytes)?;
+        let (left_values, left_len) = decode_gguf_block_array(tensor_type, left_block)?;
+        let (right_values, right_len) = decode_gguf_block_array(tensor_type, right_block)?;
+        if left_len != right_len {
+            return None;
+        }
+        for index in 0..left_len {
+            accumulator.push(left_values[index], right_values[index]);
+        }
+        block_index = block_index.saturating_add(stride);
+    }
+    Some(accumulator.finish(elements, sampled))
 }
 
 fn validate_value_type(value_type: u32) -> Result<(), String> {

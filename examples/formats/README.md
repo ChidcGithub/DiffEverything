@@ -46,6 +46,9 @@ $exe = ".\target\release\diff-everything.exe"
 & $exe examples\formats\syntax\old.sql examples\formats\syntax\new.sql --mode token --ignore-comments --no-color
 & $exe examples\formats\syntax\old.ps1 examples\formats\syntax\new.ps1 --mode token --ignore-comments --no-color
 
+# Model examples also show per-tensor statistics (`stats`/`summary`) and
+# pairwise numeric deltas for matching tensors.
+
 # JSON report and lazy minimal-memory mode
 & $exe examples\formats\onnx\old.onnx examples\formats\onnx\new.onnx --format json --lazy
 ```

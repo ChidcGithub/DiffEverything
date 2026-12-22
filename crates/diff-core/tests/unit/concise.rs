@@ -1,7 +1,7 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
 use crate::model::{
-    ArchiveDiff, AudioDiff, DiffStatus, EqualInfo, FileKind, TextHunk, WaveformDiff,
+    ArchiveDiff, AudioDiff, DiffStatus, EqualInfo, FileKind, StructuredDiff, TextHunk, WaveformDiff,
 };
 
 fn text_node() -> DiffNode {
@@ -116,6 +116,42 @@ fn custom_limit_caps_changed_lines() {
         DiffBody::Text(diff) => {
             assert!(diff.truncated);
             assert_eq!(diff.hunks[0].lines.len(), 5);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn custom_limit_caps_structured_numeric_comparisons() {
+    let comparison = |index: usize| crate::model::NumericComparison {
+        path: format!("$.tensors.t{index}"),
+        dtype: "F32".into(),
+        elements: 4,
+        compared_elements: 4,
+        sampled: false,
+        changed_values: 1,
+        max_abs_delta: 1.0,
+        mean_abs_delta: 0.25,
+        relative_l2: Some(0.1),
+        cosine_similarity: Some(0.99),
+    };
+    let node = DiffNode::new(
+        "model.safetensors",
+        DiffStatus::Different,
+        DiffBody::Structured(StructuredDiff {
+            format: "safetensors".into(),
+            changes: Vec::new(),
+            truncated: false,
+            difference_ratio: None,
+            numeric_comparisons: vec![comparison(0), comparison(1), comparison(2)],
+        }),
+    );
+    let mut report = report(node);
+    apply(&mut report, 2);
+    match &report.root.body {
+        DiffBody::Structured(diff) => {
+            assert_eq!(diff.numeric_comparisons.len(), 2);
+            assert!(diff.truncated);
         }
         other => panic!("{other:?}"),
     }

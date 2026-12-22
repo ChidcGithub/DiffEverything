@@ -979,6 +979,7 @@ pub fn compare_values(
         changes,
         truncated,
         difference_ratio: None,
+        numeric_comparisons: Vec::new(),
     }
 }
 
@@ -1026,6 +1027,7 @@ pub fn try_compare_large_json_arrays(
             changes: Vec::new(),
             truncated: false,
             difference_ratio: None,
+            numeric_comparisons: Vec::new(),
         });
     }
 
@@ -1136,6 +1138,7 @@ pub fn try_compare_large_json_arrays(
         changes,
         truncated,
         difference_ratio: None,
+        numeric_comparisons: Vec::new(),
     })
 }
 

@@ -390,6 +390,31 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                     inline_code(&truncate_chars(&value, 300))
                 );
             }
+            for comparison in &diff.numeric_comparisons {
+                let mut detail = format!(
+                    "{}/{} values changed, max abs delta {:.6}, mean abs delta {:.6}",
+                    comparison.changed_values,
+                    comparison.compared_elements,
+                    comparison.max_abs_delta,
+                    comparison.mean_abs_delta
+                );
+                if let Some(value) = comparison.relative_l2 {
+                    detail.push_str(&format!(", relative L2 {value:.6}"));
+                }
+                if let Some(value) = comparison.cosine_similarity {
+                    detail.push_str(&format!(", cosine similarity {value:.6}"));
+                }
+                if comparison.sampled {
+                    detail.push_str(" (sampled)");
+                }
+                let _ = writeln!(
+                    out,
+                    "- numeric `{}` (`{}`): {}",
+                    escape_inline(&comparison.path),
+                    escape_inline(&comparison.dtype),
+                    escape_inline(&detail)
+                );
+            }
             let _ = writeln!(out);
         }
         DiffBody::Document(diff) => {

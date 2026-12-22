@@ -42,6 +42,9 @@ fn parses_tensors_and_metadata() {
     assert_eq!(a["data_offsets"], json!([0, 16]));
     assert_eq!(a["bytes"], json!(16));
     assert_eq!(a["sha256"], json!(sha256_hex(&data[0..16])));
+    assert_eq!(a["element_count"], json!(4));
+    assert_eq!(a["stats"]["elements"], json!(4));
+    assert_eq!(a["stats"]["finite_count"], json!(4));
 
     let b = &tensors["b"];
     assert_eq!(b["dtype"], json!("I8"));
@@ -49,6 +52,12 @@ fn parses_tensors_and_metadata() {
     assert_eq!(b["data_offsets"], json!([16, 18]));
     assert_eq!(b["bytes"], json!(2));
     assert_eq!(b["sha256"], json!(sha256_hex(&data[16..18])));
+    assert_eq!(b["stats"]["elements"], json!(2));
+
+    assert_eq!(value["summary"]["tensor_count"], json!(2));
+    assert_eq!(value["summary"]["total_parameters"], json!(6));
+    assert_eq!(value["summary"]["total_bytes"], json!(18));
+    assert_eq!(value["summary"]["dtype_counts"], json!({"F32": 1, "I8": 1}));
 }
 
 #[test]

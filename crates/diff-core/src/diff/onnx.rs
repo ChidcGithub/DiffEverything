@@ -7,6 +7,9 @@
 //! and value types). Everything it does not know about is skipped safely and
 //! recorded under `"$unknown"` so schema extensions still show up in diffs.
 
+use crate::diff::tensor_stats::{
+    Endian, StatsAccumulator, element_count, onnx_scalar_type, summarize_raw,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Number, Value};
@@ -609,7 +612,8 @@ fn parse_model(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
             7 => {
                 need(wire, WT_LEN, "ModelProto.graph")?;
                 let slice = reader.read_len_bytes()?;
-                graph = Some(parse_graph(slice, depth + 1, budget)?);
+                let base = reader.pos.saturating_sub(slice.len());
+                graph = Some(parse_graph(slice, depth + 1, budget, base)?);
             }
             8 => {
                 need(wire, WT_LEN, "ModelProto.opset_import")?;
@@ -650,6 +654,9 @@ fn parse_model(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
         obj.insert("doc_string".to_string(), Value::String(value));
     }
     if let Some(value) = graph {
+        if let Some(summary) = value.get("summary") {
+            obj.insert("summary".to_string(), summary.clone());
+        }
         obj.insert("graph".to_string(), value);
     }
     if !opset_import.is_empty() {
@@ -702,7 +709,12 @@ fn parse_opset_import(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result
 // GraphProto and NodeProto
 // ---------------------------------------------------------------------------
 
-fn parse_graph(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, String> {
+fn parse_graph(
+    bytes: &[u8],
+    depth: usize,
+    budget: &mut Budget,
+    base: usize,
+) -> Result<Value, String> {
     check_depth(depth)?;
     let mut reader = Reader::new(bytes);
     let mut nodes: Vec<Value> = Vec::new();
@@ -726,7 +738,8 @@ fn parse_graph(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
                 need(wire, WT_LEN, "GraphProto.node")?;
                 let slice = reader.read_len_bytes()?;
                 ensure_repeat(nodes.len(), "GraphProto.node")?;
-                nodes.push(parse_node(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                nodes.push(parse_node(slice, depth + 1, budget, child)?);
             }
             2 => {
                 need(wire, WT_LEN, "GraphProto.name")?;
@@ -736,7 +749,8 @@ fn parse_graph(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
                 need(wire, WT_LEN, "GraphProto.initializer")?;
                 let slice = reader.read_len_bytes()?;
                 ensure_repeat(initializers.len(), "GraphProto.initializer")?;
-                initializers.push(parse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                initializers.push(parse_tensor(slice, depth + 1, budget, child)?);
             }
             10 => {
                 need(wire, WT_LEN, "GraphProto.doc_string")?;
@@ -773,7 +787,8 @@ fn parse_graph(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
                 need(wire, WT_LEN, "GraphProto.sparse_initializer")?;
                 let slice = reader.read_len_bytes()?;
                 ensure_repeat(sparse_initializers.len(), "GraphProto.sparse_initializer")?;
-                sparse_initializers.push(parse_sparse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                sparse_initializers.push(parse_sparse_tensor(slice, depth + 1, budget, child)?);
             }
             16 => {
                 need(wire, WT_LEN, "GraphProto.metadata_props")?;
@@ -788,8 +803,17 @@ fn parse_graph(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
         }
     }
 
+    let summary = graph_summary(
+        &nodes,
+        &initializers,
+        &inputs,
+        &outputs,
+        &value_info,
+        sparse_initializers.len(),
+    );
     let mut obj = Map::new();
     obj.insert("name".to_string(), Value::String(name.unwrap_or_default()));
+    obj.insert("summary".to_string(), summary);
     obj.insert("nodes".to_string(), Value::Array(nodes));
     obj.insert("initializers".to_string(), Value::Array(initializers));
     obj.insert("inputs".to_string(), Value::Array(inputs));
@@ -817,7 +841,112 @@ fn parse_graph(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value,
     Ok(Value::Object(obj))
 }
 
-fn parse_node(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, String> {
+fn graph_summary(
+    nodes: &[Value],
+    initializers: &[Value],
+    inputs: &[Value],
+    outputs: &[Value],
+    value_info: &[Value],
+    sparse_initializers: usize,
+) -> Value {
+    let mut operator_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for node in nodes {
+        let op = node
+            .get("op_type")
+            .and_then(Value::as_str)
+            .filter(|op| !op.is_empty())
+            .unwrap_or("<missing>");
+        let domain = node
+            .get("domain")
+            .and_then(Value::as_str)
+            .filter(|domain| !domain.is_empty() && *domain != "ai.onnx");
+        let key = match domain {
+            Some(domain) => format!("{domain}:{op}"),
+            None => op.to_string(),
+        };
+        *operator_counts.entry(key).or_default() += 1;
+    }
+    let mut total_parameters: u64 = 0;
+    let mut total_raw_bytes: u64 = 0;
+    let mut stats_count: usize = 0;
+    let mut stats_sampled = false;
+    let mut zero_parameters: u64 = 0;
+    let mut nonfinite_parameters: u64 = 0;
+    for initializer in initializers {
+        if let Some(elements) = initializer.get("element_count").and_then(Value::as_u64) {
+            total_parameters = total_parameters.saturating_add(elements);
+        }
+        if let Some(raw_bytes) = initializer.get("raw_bytes").and_then(Value::as_u64) {
+            total_raw_bytes = total_raw_bytes.saturating_add(raw_bytes);
+        }
+        if let Some(stats) = initializer.get("stats") {
+            stats_count += 1;
+            if stats["sampled"] == Value::Bool(true) {
+                stats_sampled = true;
+            }
+            zero_parameters =
+                zero_parameters.saturating_add(stats["zero_count"].as_u64().unwrap_or(0));
+            nonfinite_parameters = nonfinite_parameters.saturating_add(
+                stats["nan_count"].as_u64().unwrap_or(0)
+                    + stats["pos_inf_count"].as_u64().unwrap_or(0)
+                    + stats["neg_inf_count"].as_u64().unwrap_or(0),
+            );
+        }
+    }
+    let mut summary = Map::new();
+    summary.insert("node_count".to_string(), Value::from(nodes.len() as u64));
+    summary.insert(
+        "operator_counts".to_string(),
+        Value::Object(
+            operator_counts
+                .into_iter()
+                .map(|(op, count)| (op, Value::from(count)))
+                .collect(),
+        ),
+    );
+    summary.insert(
+        "initializer_count".to_string(),
+        Value::from(initializers.len() as u64),
+    );
+    summary.insert(
+        "initializer_stats_count".to_string(),
+        Value::from(stats_count as u64),
+    );
+    summary.insert("parameter_count".to_string(), Value::from(total_parameters));
+    summary.insert("zero_parameters".to_string(), Value::from(zero_parameters));
+    summary.insert(
+        "nonfinite_parameters".to_string(),
+        Value::from(nonfinite_parameters),
+    );
+    if stats_sampled {
+        summary.insert("stats_sampled".to_string(), Value::Bool(true));
+    }
+    summary.insert(
+        "initializer_raw_bytes".to_string(),
+        Value::from(total_raw_bytes),
+    );
+    summary.insert("input_count".to_string(), Value::from(inputs.len() as u64));
+    summary.insert(
+        "output_count".to_string(),
+        Value::from(outputs.len() as u64),
+    );
+    summary.insert(
+        "value_info_count".to_string(),
+        Value::from(value_info.len() as u64),
+    );
+    summary.insert(
+        "sparse_initializer_count".to_string(),
+        Value::from(sparse_initializers as u64),
+    );
+    Value::Object(summary)
+}
+
+fn parse_node(
+    bytes: &[u8],
+    depth: usize,
+    budget: &mut Budget,
+    base: usize,
+) -> Result<Value, String> {
     check_depth(depth)?;
     let mut reader = Reader::new(bytes);
     let mut input: Vec<String> = Vec::new();
@@ -858,7 +987,8 @@ fn parse_node(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, 
                 need(wire, WT_LEN, "NodeProto.attribute")?;
                 let slice = reader.read_len_bytes()?;
                 ensure_repeat(attributes.len(), "NodeProto.attribute")?;
-                attributes.push(parse_attribute(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                attributes.push(parse_attribute(slice, depth + 1, budget, child)?);
             }
             6 => {
                 need(wire, WT_LEN, "NodeProto.doc_string")?;
@@ -927,7 +1057,12 @@ fn parse_node(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, 
 // AttributeProto
 // ---------------------------------------------------------------------------
 
-fn parse_attribute(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, String> {
+fn parse_attribute(
+    bytes: &[u8],
+    depth: usize,
+    budget: &mut Budget,
+    base: usize,
+) -> Result<Value, String> {
     check_depth(depth)?;
     let mut reader = Reader::new(bytes);
     let mut name: Option<String> = None;
@@ -976,12 +1111,14 @@ fn parse_attribute(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Va
             5 => {
                 need(wire, WT_LEN, "AttributeProto.t")?;
                 let slice = reader.read_len_bytes()?;
-                tensor = Some(parse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                tensor = Some(parse_tensor(slice, depth + 1, budget, child)?);
             }
             6 => {
                 need(wire, WT_LEN, "AttributeProto.g")?;
                 let slice = reader.read_len_bytes()?;
-                graph = Some(parse_graph(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                graph = Some(parse_graph(slice, depth + 1, budget, child)?);
             }
             7 => {
                 let list = floats.get_or_insert_with(Vec::new);
@@ -1003,14 +1140,16 @@ fn parse_attribute(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Va
                 let slice = reader.read_len_bytes()?;
                 let list = tensors.get_or_insert_with(Vec::new);
                 ensure_repeat(list.len(), "AttributeProto.tensors")?;
-                list.push(parse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                list.push(parse_tensor(slice, depth + 1, budget, child)?);
             }
             11 => {
                 need(wire, WT_LEN, "AttributeProto.graphs")?;
                 let slice = reader.read_len_bytes()?;
                 let list = graphs.get_or_insert_with(Vec::new);
                 ensure_repeat(list.len(), "AttributeProto.graphs")?;
-                list.push(parse_graph(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                list.push(parse_graph(slice, depth + 1, budget, child)?);
             }
             13 => {
                 need(wire, WT_LEN, "AttributeProto.doc_string")?;
@@ -1039,14 +1178,16 @@ fn parse_attribute(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Va
             22 => {
                 need(wire, WT_LEN, "AttributeProto.sparse_tensor")?;
                 let slice = reader.read_len_bytes()?;
-                sparse_tensor = Some(parse_sparse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                sparse_tensor = Some(parse_sparse_tensor(slice, depth + 1, budget, child)?);
             }
             23 => {
                 need(wire, WT_LEN, "AttributeProto.sparse_tensors")?;
                 let slice = reader.read_len_bytes()?;
                 let list = sparse_tensors.get_or_insert_with(Vec::new);
                 ensure_repeat(list.len(), "AttributeProto.sparse_tensors")?;
-                list.push(parse_sparse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                list.push(parse_sparse_tensor(slice, depth + 1, budget, child)?);
             }
             _ => {
                 reader.skip_value(wire)?;
@@ -1130,6 +1271,7 @@ struct ValueCollector {
     inline: Vec<Value>,
     hasher: Sha256,
     truncated: bool,
+    stats: StatsAccumulator,
 }
 
 impl ValueCollector {
@@ -1139,6 +1281,7 @@ impl ValueCollector {
             inline: Vec::new(),
             hasher: Sha256::new(),
             truncated: false,
+            stats: StatsAccumulator::new(),
         }
     }
 
@@ -1148,6 +1291,9 @@ impl ValueCollector {
         }
         self.count += 1;
         self.hasher.update(canonical);
+        if let Some(number) = json_value_as_f64(&value) {
+            self.stats.push(number);
+        }
         if !self.truncated {
             if self.inline.len() < MAX_INLINE_TENSOR_VALUES {
                 self.inline.push(value);
@@ -1160,7 +1306,7 @@ impl ValueCollector {
         Ok(())
     }
 
-    fn finish(self, obj: &mut Map<String, Value>, field: &str) {
+    fn finish(self, obj: &mut Map<String, Value>, field: &str) -> Option<Value> {
         obj.insert(format!("{field}_count"), Value::from(self.count as u64));
         if self.truncated {
             obj.insert(
@@ -1170,6 +1316,26 @@ impl ValueCollector {
         } else {
             obj.insert(field.to_string(), Value::Array(self.inline));
         }
+        (self.count > 0).then(|| self.stats.finish(self.count as u64, false))
+    }
+}
+
+fn json_value_as_f64(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return Some(number as f64);
+    }
+    if let Some(number) = value.as_u64() {
+        return Some(number as f64);
+    }
+    let object = value.as_object()?;
+    match object.get("$float").and_then(Value::as_str)? {
+        "nan" => Some(f64::NAN),
+        "inf" => Some(f64::INFINITY),
+        "-inf" => Some(f64::NEG_INFINITY),
+        _ => None,
     }
 }
 
@@ -1236,7 +1402,12 @@ fn push_uint64_value(collector: &mut ValueCollector, raw: u64) -> Result<(), Str
     collector.push(&raw.to_le_bytes(), Value::from(raw))
 }
 
-fn parse_tensor(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, String> {
+fn parse_tensor(
+    bytes: &[u8],
+    depth: usize,
+    budget: &mut Budget,
+    base: usize,
+) -> Result<Value, String> {
     check_depth(depth)?;
     let mut reader = Reader::new(bytes);
     let mut dims: Option<Vec<i64>> = None;
@@ -1247,7 +1418,7 @@ fn parse_tensor(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value
     let mut string_data: Option<BytesCollector> = None;
     let mut int64_data: Option<ValueCollector> = None;
     let mut name: Option<String> = None;
-    let mut raw_data: Option<(usize, String)> = None;
+    let mut raw_data: Option<(usize, String, usize, usize, u64)> = None;
     let mut double_data: Option<ValueCollector> = None;
     let mut uint64_data: Option<ValueCollector> = None;
     let mut doc_string: Option<String> = None;
@@ -1358,7 +1529,10 @@ fn parse_tensor(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value
             9 => {
                 need(wire, WT_LEN, "TensorProto.raw_data")?;
                 let slice = reader.read_len_bytes()?;
-                raw_data = Some((slice.len(), sha256_hex(slice)));
+                let end = reader.pos;
+                let start = end.saturating_sub(slice.len());
+                let absolute = base.saturating_add(start);
+                raw_data = Some((slice.len(), sha256_hex(slice), start, end, absolute as u64));
             }
             10 => {
                 let collector = double_data.get_or_insert_with(ValueCollector::new);
@@ -1448,36 +1622,62 @@ fn parse_tensor(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value
             Value::String(data_type_label(value)),
         );
     }
+    let dims_vec = dims.unwrap_or_default();
+    if dims_vec.iter().all(|dim| *dim >= 0)
+        && let Some(elements) = dims_vec
+            .iter()
+            .map(|&dim| u64::try_from(dim).ok())
+            .collect::<Option<Vec<_>>>()
+            .and_then(|dims| element_count(&dims))
+    {
+        obj.insert("element_count".to_string(), Value::from(elements));
+    }
     obj.insert(
         "dims".to_string(),
-        Value::Array(
-            dims.unwrap_or_default()
-                .into_iter()
-                .map(Value::from)
-                .collect(),
-        ),
+        Value::Array(dims_vec.into_iter().map(Value::from).collect()),
     );
-    if let Some((length, digest)) = raw_data {
+    let mut stats: Option<Value> = None;
+    if let Some((length, digest, start, end, absolute)) = raw_data {
         obj.insert("raw_bytes".to_string(), Value::from(length as u64));
         obj.insert("raw_sha256".to_string(), Value::String(digest));
+        obj.insert("raw_data_offset".to_string(), Value::from(absolute));
+        if let Some(data_type) = data_type
+            && let Some(scalar) = onnx_scalar_type(data_type)
+            && let Some(slice) = bytes.get(start..end)
+        {
+            stats = summarize_raw(slice, scalar, Endian::Little);
+        }
     }
-    if let Some(collector) = float_data {
-        collector.finish(&mut obj, "float_data");
+    if let Some(collector) = float_data
+        && let Some(collected) = collector.finish(&mut obj, "float_data")
+    {
+        stats.get_or_insert(collected);
     }
-    if let Some(collector) = int32_data {
-        collector.finish(&mut obj, "int32_data");
+    if let Some(collector) = int32_data
+        && let Some(collected) = collector.finish(&mut obj, "int32_data")
+    {
+        stats.get_or_insert(collected);
     }
     if let Some(collector) = string_data {
         collector.finish(&mut obj, "string_data");
     }
-    if let Some(collector) = int64_data {
-        collector.finish(&mut obj, "int64_data");
+    if let Some(collector) = int64_data
+        && let Some(collected) = collector.finish(&mut obj, "int64_data")
+    {
+        stats.get_or_insert(collected);
     }
-    if let Some(collector) = double_data {
-        collector.finish(&mut obj, "double_data");
+    if let Some(collector) = double_data
+        && let Some(collected) = collector.finish(&mut obj, "double_data")
+    {
+        stats.get_or_insert(collected);
     }
-    if let Some(collector) = uint64_data {
-        collector.finish(&mut obj, "uint64_data");
+    if let Some(collector) = uint64_data
+        && let Some(collected) = collector.finish(&mut obj, "uint64_data")
+    {
+        stats.get_or_insert(collected);
+    }
+    if let Some(stats) = stats {
+        obj.insert("stats".to_string(), stats);
     }
     if let Some(value) = segment {
         obj.insert("segment".to_string(), value);
@@ -1878,7 +2078,12 @@ fn parse_dimension(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Va
 // SparseTensorProto and TensorAnnotation
 // ---------------------------------------------------------------------------
 
-fn parse_sparse_tensor(bytes: &[u8], depth: usize, budget: &mut Budget) -> Result<Value, String> {
+fn parse_sparse_tensor(
+    bytes: &[u8],
+    depth: usize,
+    budget: &mut Budget,
+    base: usize,
+) -> Result<Value, String> {
     check_depth(depth)?;
     let mut reader = Reader::new(bytes);
     let mut values: Option<Value> = None;
@@ -1893,12 +2098,14 @@ fn parse_sparse_tensor(bytes: &[u8], depth: usize, budget: &mut Budget) -> Resul
             1 => {
                 need(wire, WT_LEN, "SparseTensorProto.values")?;
                 let slice = reader.read_len_bytes()?;
-                values = Some(parse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                values = Some(parse_tensor(slice, depth + 1, budget, child)?);
             }
             2 => {
                 need(wire, WT_LEN, "SparseTensorProto.indices")?;
                 let slice = reader.read_len_bytes()?;
-                indices = Some(parse_tensor(slice, depth + 1, budget)?);
+                let child = base.saturating_add(reader.pos.saturating_sub(slice.len()));
+                indices = Some(parse_tensor(slice, depth + 1, budget, child)?);
             }
             3 => {
                 let list = dims.get_or_insert_with(Vec::new);

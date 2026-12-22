@@ -164,21 +164,176 @@ fn parses_version3_metadata_and_tensors() {
     assert_eq!(tensors[0]["name"], json!("a"));
     assert_eq!(tensors[0]["dimensions"], json!([2, 2]));
     assert_eq!(tensors[0]["type"], json!(0));
+    assert_eq!(tensors[0]["type_name"], json!("F32"));
     assert_eq!(tensors[0]["offset"], json!(0));
     assert_eq!(tensors[0]["data_bytes"], json!(32));
     assert_eq!(
         tensors[0]["data_sha256"],
         json!(sha256_hex(&builder.data[0..32]))
     );
+    assert_eq!(tensors[0]["element_count"], json!(4));
+    assert_eq!(tensors[0]["tensor_bytes"], json!(16));
+    assert_eq!(
+        tensors[0]["tensor_sha256"],
+        json!(sha256_hex(&builder.data[0..16]))
+    );
+    assert_eq!(tensors[0]["padding_bytes"], json!(16));
+    assert_eq!(tensors[0]["stats"]["elements"], json!(4));
     assert_eq!(tensors[1]["name"], json!("b"));
     assert_eq!(tensors[1]["dimensions"], json!([4]));
     assert_eq!(tensors[1]["type"], json!(1));
+    assert_eq!(tensors[1]["type_name"], json!("F16"));
     assert_eq!(tensors[1]["offset"], json!(32));
     assert_eq!(tensors[1]["data_bytes"], json!(16));
     assert_eq!(
         tensors[1]["data_sha256"],
         json!(sha256_hex(&builder.data[32..48]))
     );
+    assert_eq!(tensors[1]["tensor_bytes"], json!(8));
+    assert_eq!(tensors[1]["stats"]["elements"], json!(4));
+    assert_eq!(value["summary"]["total_parameters"], json!(8));
+    assert_eq!(value["summary"]["total_tensor_bytes"], json!(24));
+    assert_eq!(value["summary"]["type_counts"], json!({"F16": 1, "F32": 1}));
+    assert_eq!(value["summary"]["zero_parameters"], 0);
+    assert_eq!(value["summary"]["nonfinite_parameters"], 0);
+}
+
+#[test]
+fn aggregates_zero_and_nonfinite_tensor_values_in_summary() {
+    let mut builder = GgufBuilder::new();
+    builder.tensor("mixed", &[4], 0, 0);
+    let mut data = Vec::new();
+    for value in [0.0f32, f32::NAN, 1.0, f32::NEG_INFINITY] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    builder.data = data;
+    let bytes = builder.build();
+    let value = parse_gguf(&bytes).expect("valid gguf");
+    let stats = &value["tensors"][0]["stats"];
+    assert_eq!(stats["elements"], 4);
+    assert_eq!(stats["finite_count"], 2);
+    assert_eq!(stats["zero_count"], 1);
+    assert_eq!(stats["nan_count"], 1);
+    assert_eq!(stats["neg_inf_count"], 1);
+    assert_eq!(value["summary"]["zero_parameters"], 1);
+    assert_eq!(value["summary"]["nonfinite_parameters"], 2);
+}
+
+#[test]
+fn dequantizes_q4_0_blocks_for_tensor_statistics() {
+    let mut builder = GgufBuilder::new();
+    builder.tensor("q", &[32], 2, 0);
+    let mut block = Vec::new();
+    block.extend_from_slice(&Half::f16_to_le(1.0));
+    for index in 0..16u8 {
+        // Both nibbles are index -> each half spans -8..7 with mean -0.5.
+        block.push(index | (index << 4));
+    }
+    builder.data = block;
+    let bytes = builder.build();
+    let value = parse_gguf(&bytes).expect("valid Q4_0 gguf");
+    let tensor = &value["tensors"][0];
+    assert_eq!(tensor["type_name"], json!("Q4_0"));
+    assert_eq!(tensor["tensor_bytes"], json!(18));
+    assert_eq!(tensor["stats"]["elements"], json!(32));
+    assert_eq!(tensor["stats"]["min"], json!(-8.0));
+    assert_eq!(tensor["stats"]["max"], json!(7.0));
+    assert_eq!(tensor["stats"]["mean"], json!(-0.5));
+}
+
+#[test]
+fn dequantizes_other_supported_quantized_blocks() {
+    // Q8_0: scale 0.5, values -2..5 with 32 entries repeating -> min -1, max 2.5, mean 0.75.
+    let mut q8 = Vec::new();
+    q8.extend_from_slice(&Half::f16_to_le(0.5));
+    for index in 0..32u8 {
+        let value = index as i8 - 10;
+        q8.push(value as u8);
+    }
+    let mut builder = GgufBuilder::new();
+    builder.tensor("q8", &[32], 8, 0);
+    builder.data = q8;
+    let value = parse_gguf(&builder.build()).expect("valid Q8_0 gguf");
+    let tensor = &value["tensors"][0];
+    assert_eq!(tensor["type_name"], json!("Q8_0"));
+    assert_eq!(tensor["tensor_bytes"], json!(34));
+    assert_eq!(tensor["stats"]["min"], json!(-5.0));
+    assert_eq!(tensor["stats"]["max"], json!(10.5));
+    assert_eq!(tensor["stats"]["mean"], json!(2.75));
+
+    // Q4_1: scale 2.0, min 1.0, nibbles 0..15 -> values 1..31.
+    let mut q41 = Vec::new();
+    q41.extend_from_slice(&Half::f16_to_le(2.0));
+    q41.extend_from_slice(&Half::f16_to_le(1.0));
+    for index in 0..16u8 {
+        q41.push(index | (index << 4));
+    }
+    let mut builder = GgufBuilder::new();
+    builder.tensor("q41", &[32], 3, 0);
+    builder.data = q41;
+    let value = parse_gguf(&builder.build()).expect("valid Q4_1 gguf");
+    let tensor = &value["tensors"][0];
+    assert_eq!(tensor["type_name"], json!("Q4_1"));
+    assert_eq!(tensor["tensor_bytes"], json!(20));
+    assert_eq!(tensor["stats"]["min"], json!(1.0));
+    assert_eq!(tensor["stats"]["max"], json!(31.0));
+    assert_eq!(tensor["stats"]["mean"], json!(16.0));
+
+    // Q5_0: scale 1.0, qh=0, nibbles 0..15 -> values -16..-1 (mean -8.5).
+    let mut q50 = Vec::new();
+    q50.extend_from_slice(&Half::f16_to_le(1.0));
+    q50.extend_from_slice(&0u32.to_le_bytes());
+    for index in 0..16u8 {
+        q50.push(index | (index << 4));
+    }
+    let mut builder = GgufBuilder::new();
+    builder.tensor("q50", &[32], 6, 0);
+    builder.data = q50;
+    let value = parse_gguf(&builder.build()).expect("valid Q5_0 gguf");
+    let tensor = &value["tensors"][0];
+    assert_eq!(tensor["type_name"], json!("Q5_0"));
+    assert_eq!(tensor["tensor_bytes"], json!(22));
+    assert_eq!(tensor["stats"]["min"], json!(-16.0));
+    assert_eq!(tensor["stats"]["max"], json!(-1.0));
+    assert_eq!(tensor["stats"]["mean"], json!(-8.5));
+
+    // Q5_1: scale 1.0, min 0.5, qh=0, nibbles 0..15 -> values 0.5..15.5.
+    let mut q51 = Vec::new();
+    q51.extend_from_slice(&Half::f16_to_le(1.0));
+    q51.extend_from_slice(&Half::f16_to_le(0.5));
+    q51.extend_from_slice(&0u32.to_le_bytes());
+    for index in 0..16u8 {
+        q51.push(index | (index << 4));
+    }
+    let mut builder = GgufBuilder::new();
+    builder.tensor("q51", &[32], 7, 0);
+    builder.data = q51;
+    let value = parse_gguf(&builder.build()).expect("valid Q5_1 gguf");
+    let tensor = &value["tensors"][0];
+    assert_eq!(tensor["type_name"], json!("Q5_1"));
+    assert_eq!(tensor["tensor_bytes"], json!(24));
+    assert_eq!(tensor["stats"]["min"], json!(0.5));
+    assert_eq!(tensor["stats"]["max"], json!(15.5));
+    assert_eq!(tensor["stats"]["mean"], json!(8.0));
+}
+
+struct Half;
+
+impl Half {
+    fn f16_to_le(value: f32) -> [u8; 2] {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mantissa = ((bits >> 13) & 0x03ff) as u16;
+        let encoded = if exponent <= 0 {
+            sign
+        } else if exponent >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exponent as u16) << 10) | mantissa
+        };
+        encoded.to_le_bytes()
+    }
 }
 
 #[test]
