@@ -1,4 +1,6 @@
-use crate::diff::{arrow_ipc, berkeley_db, dicom, duckdb, fits, hdf5, lmdb, mat, redis_rdb, rocksdb};
+use crate::diff::{
+    arrow_ipc, berkeley_db, dicom, duckdb, fits, hdf5, lmdb, mat, redis_rdb, rocksdb,
+};
 use crate::model::FileKind;
 use std::path::Path;
 

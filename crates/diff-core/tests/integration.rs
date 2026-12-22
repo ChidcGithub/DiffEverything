@@ -73,7 +73,7 @@ mod rocksdb_sstable;
 #[path = "cases/windows_artifacts.rs"]
 mod windows_artifacts;
 
-#[path = "cases/xps_visio.rs"]
-mod xps_visio;
 #[path = "cases/scientific_formats.rs"]
 mod scientific_formats;
+#[path = "cases/xps_visio.rs"]
+mod xps_visio;

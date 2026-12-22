@@ -7,6 +7,68 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.0-Epre` (Cyprus)
 
+## Priority Format Batches 1–6 (v2.0.0-Epre working tree)
+
+Added bounded, panic-safe semantic parsers in parallel worktrees and integrated
+them without removing existing formats, lazy mode, deterministic output or
+binary fallback behavior:
+
+- **Batch 1 — AI models and schemas**: `pytorch.rs` validates ZIP-based
+  checkpoints and interprets pickle metadata with a bounded no-execution virtual
+  machine (`_rebuild_tensor*`/parameter metadata and storage entry digests);
+  `tflite.rs` parses `TFL3` models through a checked FlatBuffers reader
+  (operator codes, subgraphs, tensors/quantization, buffers hashed in place,
+  metadata and signatures); `flatbuffers.rs` parses `.fbs` schema text and
+  structurally validates generic `.fb`/`.flatbuffer` binaries.
+- **Batch 2 — Document packages**: `xps.rs` resolves XPS/OXPS fixed-document
+  sequences/pages with glyphs, paths, resources and hashes; `visio.rs` parses
+  VSDX/VSDM metadata, pages, shapes, connectors and media hashes.
+- **Batch 3 — Filesystems and partitions**: `udf.rs` parses ECMA-167/UDF volume
+  descriptors and bounded root directories; `exfat.rs` parses boot/fat/root
+  entry metadata; `android_lp.rs` parses Android `super.img` geometry/metadata
+  tables. Detection reads a 64 KiB header window for sector-16 UDF and LP
+  metadata magic.
+- **Batch 4 — Scientific and imaging data**: `dicom.rs` handles Part 10/raw
+  datasets, explicit/implicit VR, little/big endian, bounded sequences and
+  uncompressed pixel statistics/histograms; `fits.rs` parses multi-HDU
+  headers/cards and image/table summaries; `mat.rs` handles MATLAB v4/v5
+  (bounded `miCOMPRESSED` zlib) and v7.3 HDF5 metadata reuse.
+- **Batch 5 — Windows artifacts and program databases**: `regf.rs` parses
+  registry hives (base block/checksum, `hbin`/cell/NK/VK/SK, typed values and
+  sorted paths with cycle/cap limits); `lnk.rs` parses Shell Link
+  header/IDList/LinkInfo/StringData/ExtraData; `evtx.rs` validates file/chunk
+  CRCs and decodes bounded BinXML event records; `pdb.rs` parses MSF 7.00/2.00
+  containers, streams, PDB info, DBI modules/files, TPI/IPI summaries and
+  `/names`.
+- **Batch 6 — Columnar/data-store values**: `hdf5.rs` decodes bounded
+  compact/contiguous dataset values with layout/filter summaries;
+  `arrow_ipc.rs` decodes bounded flat primitive/string/binary/bool/decimal/
+  temporal column prefixes with caps/truncation; `rocksdb.rs` parses
+  block-based SSTables (legacy 48-byte and 53-byte v1–v8 footers,
+  metaindex/properties/range-delete/index/data blocks, prefix compression,
+  CRC32C, none/Snappy/zlib/bzip2/LZ4/LZ4HC/zstd, logical entries and
+  properties summaries).
+- New `FileKind` variants, detection routes, structured/parser dispatch,
+  binary fallback, CLI `--support` entries, README/ARCHITECTURE/FEATURE-MATRIX
+  rows and unit/integration tests were added for every format; malformed or
+  unsupported inputs fall back safely to binary comparison and lazy mode is
+  covered.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 1231 tests
+cargo test --workspace --locked --no-default-features                        passed: 1190 tests
+cargo test --workspace --locked --all-features                               passed: 1260 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 -Exe target/release/diff-everything.exe               passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-Epre (Cyprus)
+```
+
 ## Targeted Defect Fix and Quality Audit (post v2.0.0-indev1222-fastup working tree)
 
 Audited the eight requested correctness/resource-safety areas against current

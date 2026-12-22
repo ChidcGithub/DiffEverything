@@ -137,7 +137,7 @@ fn build_udf(volume_identifier: &str, logical_volume_identifier: &str, root_mode
 
     // Primary Volume Descriptor.
     {
-        let base = (VDS_START + 0) * UDF_SECTOR_SIZE;
+        let base = VDS_START * UDF_SECTOR_SIZE;
         let block = &mut image[base..base + UDF_SECTOR_SIZE];
         put_u32_le(block, 16, 1);
         put_u32_le(block, 20, 0);
@@ -155,7 +155,7 @@ fn build_udf(volume_identifier: &str, logical_volume_identifier: &str, root_mode
         write_timestamp(&mut block[376..388]);
         write_regid(&mut block[388..420], "IMPL", &[0u8; 8]);
         put_u16_le(block, 488, 1);
-        seal_tag(block, TAG_IDENT_PVD, (VDS_START + 0) as u32);
+        seal_tag(block, TAG_IDENT_PVD, VDS_START as u32);
     }
 
     // Partition Descriptor.

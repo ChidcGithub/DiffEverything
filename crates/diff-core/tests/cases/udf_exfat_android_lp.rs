@@ -25,7 +25,7 @@ fn put_u64_le(bytes: &mut [u8], offset: usize, value: u64) {
 
 fn exfat_set_checksum(set: &[u8]) -> u16 {
     let mut checksum = 0u16;
-    for (entry_index, entry) in set.chunks_exact(32).enumerate() {
+    for (entry_index, entry) in set.as_chunks::<32>().0.iter().enumerate() {
         for (byte_index, &byte) in entry.iter().enumerate() {
             if entry_index == 0 && (byte_index == 2 || byte_index == 3) {
                 continue;
