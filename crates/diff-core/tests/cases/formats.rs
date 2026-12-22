@@ -312,6 +312,163 @@ fn compares_elf_executables_semantically() {
     assert_eq!(equal.status, DiffStatus::Equal);
 }
 
+fn tiny_elf32(machine: u16, text: &[u8], text_address: u32, little_endian: bool) -> Vec<u8> {
+    let shstrtab = b"\0.text\0.shstrtab\0";
+    let mut bytes = vec![0u8; 52];
+    let text_offset = bytes.len();
+    bytes.extend_from_slice(text);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    let shstr_offset = bytes.len();
+    bytes.extend_from_slice(shstrtab);
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(0);
+    }
+    let shoff = bytes.len();
+    let mut sections = Vec::new();
+    let push_u32 = |sections: &mut Vec<u8>, value: u32| {
+        if little_endian {
+            sections.extend_from_slice(&value.to_le_bytes());
+        } else {
+            sections.extend_from_slice(&value.to_be_bytes());
+        }
+    };
+    let entries = [
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
+        (
+            1,
+            1,
+            0x6,
+            text_address,
+            text_offset as u32,
+            text.len() as u32,
+            0,
+            0,
+            4,
+            0,
+        ),
+        (
+            7,
+            3,
+            0,
+            0,
+            shstr_offset as u32,
+            shstrtab.len() as u32,
+            0,
+            0,
+            1,
+            0,
+        ),
+    ];
+    for entry in entries {
+        let values = [
+            entry.0, entry.1, entry.2, entry.3, entry.4, entry.5, entry.6, entry.7, entry.8,
+            entry.9,
+        ];
+        for value in values {
+            push_u32(&mut sections, value);
+        }
+    }
+    bytes.extend_from_slice(&sections);
+
+    let mut header = Vec::with_capacity(52);
+    header.extend_from_slice(b"\x7fELF");
+    header.extend_from_slice(&[
+        1,
+        if little_endian { 1 } else { 2 },
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let push_u16 = |header: &mut Vec<u8>, value: u16| {
+        if little_endian {
+            header.extend_from_slice(&value.to_le_bytes());
+        } else {
+            header.extend_from_slice(&value.to_be_bytes());
+        }
+    };
+    push_u16(&mut header, 2);
+    push_u16(&mut header, machine);
+    let push_h32 = |header: &mut Vec<u8>, value: u32| {
+        if little_endian {
+            header.extend_from_slice(&value.to_le_bytes());
+        } else {
+            header.extend_from_slice(&value.to_be_bytes());
+        }
+    };
+    push_h32(&mut header, 1);
+    push_h32(&mut header, text_address);
+    push_h32(&mut header, 0);
+    push_h32(&mut header, shoff as u32);
+    push_h32(&mut header, 0);
+    push_u16(&mut header, 52);
+    push_u16(&mut header, 0);
+    push_u16(&mut header, 0);
+    push_u16(&mut header, 40);
+    push_u16(&mut header, 3);
+    push_u16(&mut header, 2);
+    bytes[..52].copy_from_slice(&header);
+    bytes
+}
+
+fn compare_tiny_elf_disassembly(
+    left_name: &str,
+    left: &[u8],
+    right_name: &str,
+    right: &[u8],
+) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join(left_name);
+    let right_path = dir.path().join(right_name);
+    std::fs::write(&left_path, left).unwrap();
+    std::fs::write(&right_path, right).unwrap();
+    let mut options = DiffOptions::default();
+    options.decompile = Some(diff_core::engine::DecompileOptions::default());
+    let report = DiffEngine::new(options)
+        .compare(&left_path, &right_path)
+        .unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    let decompiled = report.decompiled.expect("embedded disassembly");
+    assert_eq!(decompiled.tool, "embedded");
+    decompiled
+        .text
+        .hunks
+        .iter()
+        .flat_map(|hunk| hunk.lines.iter())
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn compares_riscv_and_powerpc_elf_disassembly_semantically() {
+    let riscv_left = tiny_elf32(243, &0x0015_0513u32.to_le_bytes(), 0x1_0000, true);
+    let riscv_right = tiny_elf32(243, &0x0025_0513u32.to_le_bytes(), 0x1_0000, true);
+    let riscv_diff =
+        compare_tiny_elf_disassembly("left-rv.elf", &riscv_left, "right-rv.elf", &riscv_right);
+    assert!(riscv_diff.contains("addi a0, a0, 1"), "{riscv_diff}");
+    assert!(riscv_diff.contains("addi a0, a0, 2"), "{riscv_diff}");
+
+    let powerpc_left = tiny_elf32(20, &0x3863_0001u32.to_be_bytes(), 0x1_0000, false);
+    let powerpc_right = tiny_elf32(20, &0x3863_0002u32.to_be_bytes(), 0x1_0000, false);
+    let powerpc_diff = compare_tiny_elf_disassembly(
+        "left-ppc.elf",
+        &powerpc_left,
+        "right-ppc.elf",
+        &powerpc_right,
+    );
+    assert!(powerpc_diff.contains("addi r3, r3, 1"), "{powerpc_diff}");
+    assert!(powerpc_diff.contains("addi r3, r3, 2"), "{powerpc_diff}");
+}
+
 #[test]
 fn compares_macho_executables_semantically() {
     let report = engine()

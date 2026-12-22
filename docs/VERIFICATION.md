@@ -6,6 +6,57 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Native RISC-V and PowerPC Disassembly (post v2.0.0-indev1222-fastup working tree)
+
+Extended the embedded full-detail native disassembly pipeline with bounded,
+panic-safe RISC-V and PowerPC/PowerPC64 support:
+
+- **Architecture recognition**: ELF machine types 243 (RISC-V 32/64 by ELF
+  class), 20 (PowerPC) and 21 (PowerPC/PowerPC64, big or little endian from
+  `EI_DATA`) map through `object` to the existing architecture match; Mach-O
+  and COFF PowerPC variants use the same object mapping. Executable symbol
+  records now include their `architecture` field alongside the root metadata.
+- **RISC-V decoder** (`crates/diff-core/src/disassembly/riscv.rs`): RV32I/RV64I
+  base integer ALU/immediates, loads/stores, branches, `jal`/`jalr`, `lui`,
+  `auipc`, fence/fence.i, CSR/system basics, RV64 word ops, M multiply/divide,
+  A atomics (word/doubleword with `aq`/`rl` suffixes where width is valid), and
+  common compressed RVC 16-bit instructions expanded to canonical mnemonics.
+- **PowerPC/PowerPC64 decoder**
+  (`crates/diff-core/src/disassembly/powerpc.rs`): big/little endian integer
+  load/store (including update/indexed, DS-form `ld`/`std`/`lwa` in 64-bit
+  mode), arithmetic/logical immediates, rotate/shift, multiply/divide, compare,
+  `b`/`ba`/`bl`/`bla`, `bc`/`bca`/`bcl`/`bcla`, `blr`/`bctr`/`bctrl`/`bclr`/
+  `bcctr`, CR logical/move, SPR moves, traps and system basics. Unknown
+  encodings return raw endian-aware `.word`/`.hword` fallback data.
+- **Semantic integration**: absolute direct branch/call targets are normalized
+  to `0xADDR`, RISC-V/PowerPC branch and call mnemonics feed function/call/block
+  classification and symbol resolution, RISC-V ABI/register memory operands are
+  preserved by the normalizer, and existing ARM/AArch64/x86/x64 behavior and
+  external `--objdump` paths remain unchanged.
+- **Tests added**: `decodes_riscv_base_m_and_system_instructions`,
+  `decodes_riscv_compressed_instructions_and_unknown_halfwords`,
+  `disassembles_riscv_elf_with_symbols_and_address_independence`,
+  `decodes_powerpc_instructions_big_and_little_endian`,
+  `disassembles_powerpc_and_powerpc64_elf_with_symbols`,
+  `recovers_after_unknown_powerpc_word`,
+  `normalizes_riscv_targets_and_memory_operands`,
+  `normalizes_powerpc_targets_and_memory_operands`,
+  `classifies_riscv_and_powerpc_calls_blocks_and_address_independence`, and
+  integration `compares_riscv_and_powerpc_elf_disassembly_semantically`.
+
+Targeted verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo test -p diff-core --lib disassembly::tests                         passed: 16 tests
+cargo test -p diff-core --lib diff::native_semantic::tests              passed: 16 tests
+cargo test -p diff-core --lib                                           passed: 694 tests
+cargo test -p diff-core --test integration compares_riscv_and_powerpc_elf_disassembly_semantically passed: 1 test
+cargo test -p diff-core --test integration compares_elf_executables_semantically passed: 1 test
+cargo fmt --all -- --check                                              passed
+cargo clippy -p diff-core --all-targets -- -D warnings                  passed
+cargo clippy -p diff-cli --all-targets -- -D warnings                   passed
+```
+
 ## AI Model Diff Enhancement (post v2.0.0-indev1222-fastup working tree)
 
 Enhanced AI/model diffing (NumPy `.npy`/`.npz`, safetensors, GGUF, ONNX) from

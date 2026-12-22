@@ -15,7 +15,9 @@ const ARM_CONDITION_CODES: [&str; 14] = [
 /// change them; direct calls are resolved to symbol names when the target
 /// matches a function boundary. Embedded ARM/AArch64 branches print
 /// PC-relative offsets (`$+0x...`/`$-0x...`), which are resolved using the
-/// instruction address before symbol lookup.
+/// instruction address before symbol lookup; embedded RISC-V and PowerPC
+/// branches print absolute targets, which are normalized to `0xADDR` before
+/// block hashing and resolved directly against function starts.
 pub fn summarize(disassembly: &str) -> String {
     let starts = function_starts(disassembly);
     let mut functions: Vec<FunctionSummary> = Vec::new();
@@ -118,7 +120,7 @@ impl FunctionSummary {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if is_block_end(&mnemonic) {
+        if is_block_end_instruction(raw_instruction, &mnemonic) {
             self.finish_block();
         }
     }
@@ -288,11 +290,54 @@ impl CallTarget {
 fn call_target(instruction: &str) -> Option<CallTarget> {
     let split = instruction.find(char::is_whitespace)?;
     let mnemonic = instruction[..split].to_ascii_lowercase();
-    if !is_call_mnemonic(&mnemonic) {
-        return None;
-    }
     let operand = instruction[split..].trim();
     if operand.is_empty() {
+        return None;
+    }
+    let parts = split_operands(operand);
+    if mnemonic == "jal" {
+        let target_operand = if parts.len() >= 2 && is_riscv_link_register(parts[0]) {
+            parts[1]
+        } else if parts.len() == 1 {
+            parts[0]
+        } else {
+            return None;
+        };
+        let token = target_operand
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if token.is_empty() {
+            return None;
+        }
+        return Some(CallTarget::Direct {
+            token: token.to_string(),
+            symbolic: symbolic_target(operand),
+        });
+    }
+    if mnemonic == "jalr" {
+        if parts.len() >= 2 && is_riscv_link_register(parts[0]) {
+            return Some(CallTarget::Indirect(normalize_operand(parts[1])));
+        }
+        return None;
+    }
+    if matches!(mnemonic.as_str(), "bcl" | "bcla") {
+        let target_operand = parts.get(2)?;
+        let token = target_operand
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if token.is_empty() {
+            return None;
+        }
+        return Some(CallTarget::Direct {
+            token: token.to_string(),
+            symbolic: symbolic_target(operand),
+        });
+    }
+    if !is_call_mnemonic(&mnemonic) {
         return None;
     }
     let token = operand.split_whitespace().next().unwrap_or_default().trim();
@@ -300,12 +345,7 @@ fn call_target(instruction: &str) -> Option<CallTarget> {
         return None;
     }
     // Prefer a symbolic target if the disassembler printed one.
-    let symbolic = operand
-        .find('<')
-        .and_then(|start| operand[start + 1..].split('>').next())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
+    let symbolic = symbolic_target(operand);
     if symbolic.is_some() {
         return Some(CallTarget::Direct {
             token: token.to_string(),
@@ -319,6 +359,49 @@ fn call_target(instruction: &str) -> Option<CallTarget> {
         token: token.to_string(),
         symbolic: None,
     })
+}
+
+fn symbolic_target(operand: &str) -> Option<String> {
+    operand
+        .find('<')
+        .and_then(|start| operand[start + 1..].split('>').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn is_riscv_link_register(register: &str) -> bool {
+    matches!(
+        register.trim().to_ascii_lowercase().as_str(),
+        "ra" | "x1" | "t0" | "x5"
+    )
+}
+
+fn is_riscv_jal_call(instruction: &str) -> bool {
+    let Some(split) = instruction.find(char::is_whitespace) else {
+        return false;
+    };
+    let operand = instruction[split..].trim();
+    if operand.is_empty() {
+        return false;
+    }
+    let parts = split_operands(operand);
+    if parts.len() == 1 {
+        return true;
+    }
+    parts.len() >= 2 && is_riscv_link_register(parts[0])
+}
+
+fn is_riscv_jalr_call(instruction: &str) -> bool {
+    let Some(split) = instruction.find(char::is_whitespace) else {
+        return false;
+    };
+    let operand = instruction[split..].trim();
+    if operand.is_empty() {
+        return false;
+    }
+    let parts = split_operands(operand);
+    parts.len() >= 2 && is_riscv_link_register(parts[0])
 }
 
 fn is_indirect_operand(operand: &str, token: &str) -> bool {
@@ -391,6 +474,9 @@ fn is_call_mnemonic(mnemonic: &str) -> bool {
             | "bl"
             | "blx"
             | "blr"
+            | "bla"
+            | "bcl"
+            | "bcla"
             | "blraa"
             | "blrab"
             | "blraaz"
@@ -400,7 +486,35 @@ fn is_call_mnemonic(mnemonic: &str) -> bool {
 }
 
 fn is_conditional_branch(mnemonic: &str) -> bool {
-    if matches!(mnemonic, "b" | "bx" | "bxj" | "br" | "blr") {
+    if matches!(
+        mnemonic,
+        "b" | "ba"
+            | "bx"
+            | "bxj"
+            | "br"
+            | "blr"
+            | "bc"
+            | "bca"
+            | "bclr"
+            | "bcctr"
+            | "bctr"
+            | "beq"
+            | "bne"
+            | "blt"
+            | "bge"
+            | "bltu"
+            | "bgeu"
+            | "beqz"
+            | "bnez"
+            | "blez"
+            | "bgez"
+            | "bltz"
+            | "bgtz"
+            | "bgt"
+            | "ble"
+            | "bgtu"
+            | "bleu"
+    ) {
         return true;
     }
     mnemonic.strip_prefix('b').is_some_and(is_arm_condition)
@@ -410,12 +524,47 @@ fn is_conditional_branch(mnemonic: &str) -> bool {
         || mnemonic.starts_with("bc.")
 }
 
+fn is_block_end_instruction(raw_instruction: &str, mnemonic: &str) -> bool {
+    if mnemonic == "jal" {
+        return !is_riscv_jal_call(raw_instruction);
+    }
+    if mnemonic == "jalr" {
+        return !is_riscv_jalr_call(raw_instruction);
+    }
+    if matches!(
+        mnemonic,
+        "bcl" | "bcla" | "bctrl" | "bcctrl" | "blrl" | "bclrl"
+    ) {
+        return false;
+    }
+    is_block_end(mnemonic)
+}
+
 fn is_block_end(mnemonic: &str) -> bool {
     mnemonic.starts_with("ret")
         || mnemonic.starts_with("iret")
         || matches!(
             mnemonic,
-            "eret" | "eretaa" | "eretab" | "rfe" | "rti" | "hlt" | "ud2" | "int3" | "brk"
+            "eret"
+                | "eretaa"
+                | "eretab"
+                | "rfe"
+                | "rti"
+                | "hlt"
+                | "ud2"
+                | "int3"
+                | "brk"
+                | "mret"
+                | "sret"
+                | "uret"
+                | "ecall"
+                | "ebreak"
+                | "wfi"
+                | "rfi"
+                | "sc"
+                | "trap"
+                | "tw"
+                | "twi"
         )
         || is_conditional_branch(mnemonic)
         || mnemonic == "jmp"
@@ -442,8 +591,10 @@ pub(crate) fn normalize_instruction(instruction: &str) -> String {
         return mnemonic.to_string();
     }
     let lower = mnemonic.to_ascii_lowercase();
-    let branch_target = branch_target_index(&lower);
-    let normalized = split_operands(operands)
+    let operands = split_operands(operands);
+    let operand_count = operands.len();
+    let branch_target = branch_target_index(&lower, operand_count);
+    let normalized = operands
         .into_iter()
         .enumerate()
         .map(|(index, operand)| {
@@ -458,15 +609,45 @@ pub(crate) fn normalize_instruction(instruction: &str) -> String {
     format!("{mnemonic} {normalized}")
 }
 
-fn branch_target_index(mnemonic: &str) -> Option<usize> {
+fn branch_target_index(mnemonic: &str, operand_count: usize) -> Option<usize> {
     if mnemonic == "cbz" || mnemonic == "cbnz" {
         return Some(1);
     }
     if mnemonic == "tbz" || mnemonic == "tbnz" {
         return Some(2);
     }
-    if mnemonic == "adr" || mnemonic == "adrp" {
+    if matches!(mnemonic, "adr" | "adrp" | "auipc") {
         return Some(1);
+    }
+    if matches!(mnemonic, "bcl" | "bcla" | "bc" | "bca") {
+        return if operand_count >= 3 { Some(2) } else { Some(0) };
+    }
+    if matches!(mnemonic, "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu") && operand_count >= 3 {
+        return Some(2);
+    }
+    if matches!(mnemonic, "bgt" | "ble") && operand_count == 2 {
+        return Some(1);
+    }
+    if matches!(
+        mnemonic,
+        "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" | "bgtu" | "bleu"
+    ) {
+        return Some(1);
+    }
+    if mnemonic == "jal" {
+        return Some(if operand_count >= 2 { 1 } else { 0 });
+    }
+    if mnemonic == "jalr" {
+        return None;
+    }
+    if matches!(
+        mnemonic,
+        "bclr" | "bclrl" | "bcctr" | "bcctrl" | "bctr" | "blr" | "blrl" | "bctrl"
+    ) {
+        return None;
+    }
+    if mnemonic == "tail" {
+        return Some(0);
     }
     (is_call_mnemonic(mnemonic)
         || mnemonic == "jmp"
@@ -640,6 +821,10 @@ fn has_memory_register(text: &str) -> bool {
                     | "lr"
                     | "fp"
                     | "sl"
+                    | "zero"
+                    | "ra"
+                    | "gp"
+                    | "tp"
             ) || token.strip_prefix('r').is_some_and(|rest| {
                 let rest = rest
                     .strip_suffix('d')
@@ -656,7 +841,18 @@ fn has_memory_register(text: &str) -> bool {
                 || token.strip_prefix('v').is_some_and(|rest| {
                     !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
                 })
+                || is_numbered_register(token, 'a', 7)
+                || is_numbered_register(token, 's', 11)
+                || is_numbered_register(token, 't', 6)
         })
+}
+
+fn is_numbered_register(token: &str, prefix: char, max: u32) -> bool {
+    token
+        .strip_prefix(prefix)
+        .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|rest| rest.parse::<u32>().ok())
+        .is_some_and(|index| index <= max)
 }
 
 fn is_address_token(token: &str) -> bool {

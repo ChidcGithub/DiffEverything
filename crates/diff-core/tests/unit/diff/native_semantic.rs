@@ -213,3 +213,111 @@ fn normalizes_tabs_uppercase_hex_and_indirect_call_targets() {
         "mov eax, [0xADDR]"
     );
 }
+
+#[test]
+fn normalizes_riscv_targets_and_memory_operands() {
+    assert_eq!(normalize_instruction("addi a0, a0, 1"), "addi a0, a0, 1");
+    assert_eq!(
+        normalize_instruction("addi a0, a0, 0x1"),
+        "addi a0, a0, 0x1"
+    );
+    assert_eq!(normalize_instruction("lw a0, 16(a0)"), "lw a0, 16(a0)");
+    assert_eq!(normalize_instruction("sw a1, 0x18(sp)"), "sw a1, 0x18(sp)");
+    assert_eq!(normalize_instruction("jal ra, 0x10010"), "jal ra, 0xADDR");
+    assert_eq!(
+        normalize_instruction("beq a0, a1, 0x10010"),
+        "beq a0, a1, 0xADDR"
+    );
+    assert_eq!(
+        normalize_instruction("bne a0, zero, 0x10010"),
+        "bne a0, zero, 0xADDR"
+    );
+    assert_eq!(normalize_instruction("jalr ra, 0(t0)"), "jalr ra, 0(t0)");
+    assert_eq!(
+        normalize_instruction("auipc a0, 0x12345"),
+        "auipc a0, 0xADDR"
+    );
+}
+
+#[test]
+fn normalizes_powerpc_targets_and_memory_operands() {
+    assert_eq!(normalize_instruction("addi r3, r3, 1"), "addi r3, r3, 1");
+    assert_eq!(
+        normalize_instruction("lwz r3, 0x10(r3)"),
+        "lwz r3, 0x10(r3)"
+    );
+    assert_eq!(normalize_instruction("stw r3, -4(r1)"), "stw r3, -4(r1)");
+    assert_eq!(normalize_instruction("b 0x10008"), "b 0xADDR");
+    assert_eq!(normalize_instruction("bl 0x10008"), "bl 0xADDR");
+    assert_eq!(
+        normalize_instruction("bc 12, 2, 0x10008"),
+        "bc 12, 2, 0xADDR"
+    );
+    assert_eq!(
+        normalize_instruction("bcl 12, 2, 0x10008"),
+        "bcl 12, 2, 0xADDR"
+    );
+    assert_eq!(normalize_instruction("bclr 20, 0"), "bclr 20, 0");
+    assert_eq!(normalize_instruction("bcctr 20, 0"), "bcctr 20, 0");
+}
+
+#[test]
+fn classifies_riscv_and_powerpc_calls_blocks_and_address_independence() {
+    let riscv = "Disassembly of section .text:\n\
+        <caller>:\n\
+        1000: jal ra, 0x1010\n\
+        1004: ret\n\
+        <callee>:\n\
+        1010: ret\n";
+    let summary = summarize(riscv);
+    assert!(
+        summary.contains("// fn caller insns=2 blocks=1 calls=callee"),
+        "{summary}"
+    );
+
+    let riscv_jump = "Disassembly of section .text:\n\
+        <jump>:\n\
+        1000: j 0x1010\n\
+        1004: ret\n";
+    let jump_summary = summarize(riscv_jump);
+    assert!(
+        jump_summary.contains("// fn jump insns=2 blocks=2"),
+        "{jump_summary}"
+    );
+
+    let powerpc = "Disassembly of section .text:\n\
+        <caller>:\n\
+        1000: bl 0x1010\n\
+        1004: blr\n\
+        <callee>:\n\
+        1010: blr\n";
+    let summary = summarize(powerpc);
+    assert!(
+        summary.contains("// fn caller insns=2 blocks=1 calls=callee"),
+        "{summary}"
+    );
+
+    let powerpc_branch = "Disassembly of section .text:\n\
+        <jump>:\n\
+        1000: b 0x1010\n\
+        1004: blr\n";
+    let branch_summary = summarize(powerpc_branch);
+    assert!(
+        branch_summary.contains("// fn jump insns=2 blocks=2"),
+        "{branch_summary}"
+    );
+
+    let riscv_shifted = riscv
+        .replace("1000:", "4000:")
+        .replace("1004:", "4004:")
+        .replace("1010:", "4010:")
+        .replace("0x1010", "0x4010");
+    assert_eq!(summarize(riscv), summarize(&riscv_shifted));
+
+    let powerpc_shifted = powerpc
+        .replace("1000:", "5000:")
+        .replace("1004:", "5004:")
+        .replace("1010:", "5010:")
+        .replace("0x1010", "0x5010");
+    assert_eq!(summarize(powerpc), summarize(&powerpc_shifted));
+}

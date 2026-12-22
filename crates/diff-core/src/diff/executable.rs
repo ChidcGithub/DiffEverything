@@ -214,11 +214,12 @@ fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
     let file = object::File::parse(bytes).map_err(|error| error.to_string())?;
     let format = format!("{:?}", file.format()).to_ascii_lowercase();
 
+    let architecture = format!("{:?}", file.architecture());
     let mut root = Map::new();
     root.insert("format".to_string(), Value::String(format.clone()));
     root.insert(
         "architecture".to_string(),
-        Value::String(format!("{:?}", file.architecture())),
+        Value::String(architecture.clone()),
     );
     root.insert(
         "endianness".to_string(),
@@ -384,6 +385,7 @@ fn parse_thin_executable(bytes: &[u8]) -> Result<Value, String> {
             }
             Some(json!({
                 "name": name,
+                "architecture": architecture.clone(),
                 "address": symbol.address(),
                 "size": symbol.size(),
                 "kind": symbol_kind_label(symbol.kind()),

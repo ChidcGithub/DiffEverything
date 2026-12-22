@@ -10,7 +10,17 @@ use std::process::Command;
 use yaxpeax_arch::{DecodeError as _, Decoder, Reader, U8Reader};
 use zip::ZipArchive;
 
+mod powerpc;
+mod riscv;
+
 const DEFAULT_MAX_LINES: usize = 20_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DecodeStep {
+    Instruction { len: usize, text: String },
+    Unknown { len: usize },
+    Truncated,
+}
 
 #[derive(Debug, Clone)]
 pub struct DisassemblyOptions {
@@ -171,13 +181,25 @@ enum ArmMode {
 }
 
 fn emit_unknown(output: &mut String, address: u64, bytes: &[u8]) {
+    emit_unknown_endian(output, address, bytes, true);
+}
+
+fn emit_unknown_endian(output: &mut String, address: u64, bytes: &[u8], little_endian: bool) {
     match bytes {
         [low, high] => {
-            let value = u16::from_le_bytes([*low, *high]);
+            let value = if little_endian {
+                u16::from_le_bytes([*low, *high])
+            } else {
+                u16::from_be_bytes([*low, *high])
+            };
             let _ = writeln!(output, "{address:x}: .hword 0x{value:04x}");
         }
         [a, b, c, d] => {
-            let value = u32::from_le_bytes([*a, *b, *c, *d]);
+            let value = if little_endian {
+                u32::from_le_bytes([*a, *b, *c, *d])
+            } else {
+                u32::from_be_bytes([*a, *b, *c, *d])
+            };
             let _ = writeln!(output, "{address:x}: .word 0x{value:08x}");
         }
         _ => {
@@ -187,6 +209,45 @@ fn emit_unknown(output: &mut String, address: u64, bytes: &[u8]) {
                     "{:x}: .byte 0x{byte:02x}",
                     address.saturating_add(index as u64)
                 );
+            }
+        }
+    }
+}
+
+/// Emit a section using one of the bounded in-tree decoders. Every decode
+/// step is panic-isolated; invalid or truncated encodings become raw data.
+fn decode_custom_section(
+    data: &[u8],
+    address: u64,
+    symbols: &BTreeMap<u64, String>,
+    output: &mut String,
+    little_endian: bool,
+    fallback_len: impl Fn(&[u8]) -> usize,
+    decode: impl Fn(&[u8], u64) -> DecodeStep,
+) {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let address = address.saturating_add(offset as u64);
+        if let Some(name) = symbols.get(&address) {
+            let _ = writeln!(output, "<{name}>:");
+        }
+        let slice = &data[offset..];
+        let decoded = catch_embedded_decode_panic(|| decode(slice, address));
+        match decoded {
+            Some(DecodeStep::Instruction { len, text }) if len > 0 && len <= slice.len() => {
+                let _ = writeln!(output, "{address:x}: {text}");
+                offset += len;
+            }
+            Some(DecodeStep::Unknown { len }) if len > 0 => {
+                let skip = len.min(slice.len());
+                emit_unknown_endian(output, address, &slice[..skip], little_endian);
+                offset += skip;
+            }
+            Some(DecodeStep::Truncated) => break,
+            Some(DecodeStep::Instruction { .. }) | Some(DecodeStep::Unknown { .. }) | None => {
+                let skip = fallback_len(slice).max(1).min(slice.len());
+                emit_unknown_endian(output, address, &slice[..skip], little_endian);
+                offset += skip;
             }
         }
     }
@@ -545,6 +606,32 @@ fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
             object::Architecture::Arm => {
                 let modes = arm_modes.get(&section_index).unwrap_or(&empty_modes);
                 decode_arm_section!(data, address, symbols, modes, output);
+            }
+            object::Architecture::Riscv32 | object::Architecture::Riscv64 => {
+                let is_64 = architecture == object::Architecture::Riscv64;
+                let little_endian = file.is_little_endian();
+                decode_custom_section(
+                    data,
+                    address,
+                    symbols,
+                    &mut output,
+                    little_endian,
+                    |slice| riscv::fallback_len(slice, little_endian),
+                    |slice, address| riscv::decode(slice, address, is_64, little_endian),
+                );
+            }
+            object::Architecture::PowerPc | object::Architecture::PowerPc64 => {
+                let is_64 = architecture == object::Architecture::PowerPc64;
+                let little_endian = file.is_little_endian();
+                decode_custom_section(
+                    data,
+                    address,
+                    symbols,
+                    &mut output,
+                    little_endian,
+                    |_| 4,
+                    |slice, address| powerpc::decode(slice, address, is_64, little_endian),
+                );
             }
             other => {
                 return Err(format!("embedded disassembler does not support {other:?}"));

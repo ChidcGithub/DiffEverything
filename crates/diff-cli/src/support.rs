@@ -514,7 +514,7 @@ const FORMATS: &[FormatInfo] = &[
             "Optional `--mapping mapping.txt` restores ProGuard/R8 names",
             "Large one-sided class sets summarized by descriptor",
             "Generated R$*/synthetic DEX classes folded by default; `--include-dex-generated` / `--ignore-dex-generated` control them",
-            "Panic-safe embedded native disassembly with raw-word fallback",
+            "Panic-safe embedded native disassembly (ARM/AArch64/x86/x64/RISC-V/PowerPC) with raw-word fallback",
             "Packed/APK-shell detection with legal confirmation",
         ],
         notes: &[
@@ -771,11 +771,16 @@ const FORMATS: &[FormatInfo] = &[
         summary: "Native executables and shared libraries.",
         features: &[
             "Architecture, entry point, section digest, symbols and imports",
+            "Symbols include their architecture (RISC-V/PowerPC/PowerPC64 included)",
             "Fat Mach-O slices",
-            "Full mode normalized disassembly via embedded pure-Rust decoders",
+            "Full mode normalized disassembly via embedded pure-Rust decoders for x86/x64, ARM/AArch64, RISC-V and PowerPC/PowerPC64",
+            "Bounded panic-safe decoders with endian-aware raw `.hword`/`.word` fallback",
             "Packed-application detection and legal confirmation",
         ],
-        notes: &["Optional `--objdump` override; `-y` accepts decompilation prompts."],
+        notes: &[
+            "Optional `--objdump` override; `-y` accepts decompilation prompts.",
+            "Embedded RISC-V covers RV32I/RV64I plus M/A and common compressed RVC; PowerPC/PowerPC64 covers common integer/control-flow instructions.",
+        ],
     },
     FormatInfo {
         name: "binary",
