@@ -500,6 +500,38 @@ const FORMATS: &[FormatInfo] = &[
         notes: &[],
     },
     FormatInfo {
+        name: "xps",
+        category: "Documents and mail",
+        aliases: &["xps", "oxps", "openxps"],
+        summary: "XPS and OpenXPS fixed-document packages.",
+        features: &[
+            "OPC `[Content_Types].xml`, root relationships and `FixedDocumentSequence.fdseq` validation",
+            "FixedDocument (`*.fd`) / FixedPage (`*.fxml`) page order with relationship and deterministic entry fallbacks",
+            "Page dimensions, positioned `Glyphs` text runs, `Path` geometry and image references",
+            "Core metadata and SHA-256/size hashes for referenced fonts and images",
+        ],
+        notes: &[
+            "Bounded ZIP and XML readers; malformed or over-limit packages fall back to binary diff.",
+            "Glyph outlines are not rasterized or decoded; referenced resources are hashed.",
+        ],
+    },
+    FormatInfo {
+        name: "visio",
+        category: "Documents and mail",
+        aliases: &["visio", "vsdx", "vsdm", "vssx", "vstx"],
+        summary: "Visio Drawing packages (.vsdx / .vsdm).",
+        features: &[
+            "`visio/document.xml` metadata, style sheets, document sheet cells and sections",
+            "`visio/pages/pages.xml` page order, IDs, names and page sizes",
+            "Per-page shapes with cells, Line/Char/Paragraph/Geometry sections, rows and decoded text",
+            "Connectors, connects, theme and masters summaries plus `visio/media/*` hashes",
+        ],
+        notes: &[
+            "Bounded XML depth/element caps; malformed or over-limit packages fall back to binary diff.",
+            "Geometry is compared as cell/row data rather than rendered paths; masters/theme are summarized.",
+        ],
+    },
+    FormatInfo {
         name: "rtf",
         category: "Documents and mail",
         aliases: &["rtf"],

@@ -7389,6 +7389,8 @@ impl FormatParser for StructuredParser {
             FileKind::Ico,
             FileKind::Psd,
             FileKind::Ora,
+            FileKind::Xps,
+            FileKind::Visio,
             FileKind::Exr,
             FileKind::SshPublicKey,
             FileKind::Structured,
@@ -9147,6 +9149,8 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::BerkeleyDb
         | FileKind::Psd
         | FileKind::Ora
+        | FileKind::Xps
+        | FileKind::Visio
         | FileKind::Exr
         | FileKind::Pyc
         | FileKind::LuaBytecode

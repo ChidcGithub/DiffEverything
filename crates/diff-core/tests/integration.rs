@@ -60,3 +60,6 @@ mod robustness;
 
 #[path = "cases/rar_filesystems.rs"]
 mod rar_filesystems;
+
+#[path = "cases/xps_visio.rs"]
+mod xps_visio;

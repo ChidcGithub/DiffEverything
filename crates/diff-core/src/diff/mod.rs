@@ -62,5 +62,7 @@ pub mod text;
 pub mod text_formats;
 pub mod tokens;
 pub mod tree_diff;
+pub mod visio;
 pub mod wasm;
 pub mod workbook;
+pub mod xps;

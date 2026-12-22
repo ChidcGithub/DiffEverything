@@ -226,6 +226,12 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if is_ora(bytes) {
         return FileKind::Ora;
     }
+    if is_xps(bytes) {
+        return FileKind::Xps;
+    }
+    if is_visio(bytes) {
+        return FileKind::Visio;
+    }
     if crate::diff::cfb::is_cfb(bytes) {
         return detect_cfb_kind(bytes);
     }
@@ -457,6 +463,8 @@ fn is_container_extension(kind: FileKind) -> bool {
             | FileKind::Odt
             | FileKind::Odp
             | FileKind::Ora
+            | FileKind::Xps
+            | FileKind::Visio
             | FileKind::Epub
             | FileKind::Gzip
             | FileKind::Zstd
@@ -615,6 +623,8 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "ico" | "cur" => FileKind::Ico,
         "psd" | "psb" => FileKind::Psd,
         "ora" => FileKind::Ora,
+        "xps" | "oxps" => FileKind::Xps,
+        "vsdx" | "vsdm" | "vssdx" | "vssx" | "vstx" => FileKind::Visio,
         "exr" => FileKind::Exr,
         "mp3" | "flac" | "ogg" | "oga" | "m4a" | "wav" | "aac" | "opus" | "wma" | "aiff"
         | "ape" => FileKind::Audio,
@@ -1000,6 +1010,50 @@ fn is_ora(bytes: &[u8]) -> bool {
     header
         .windows(b"image/openraster".len())
         .any(|window| window == b"image/openraster")
+}
+
+fn header_contains(header: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && header.len() >= needle.len()
+        && header.windows(needle.len()).any(|window| window == needle)
+}
+
+fn is_xps(bytes: &[u8]) -> bool {
+    if !is_zip(bytes) {
+        return false;
+    }
+    let header = &bytes[..bytes.len().min(DETECT_HEADER_BYTES)];
+    // OpenXPS namespaces are unambiguous even if `[Content_Types].xml` is
+    // compressed later in the package. Otherwise require the OPC content-types
+    // part plus a FixedDocumentSequence/FixedDocument/FixedPage marker.
+    if header_contains(header, b"schemas.openxps.org/oxps")
+        || header_contains(header, b"schemas.microsoft.com/xps")
+    {
+        return true;
+    }
+    if !header_contains(header, b"[Content_Types].xml") {
+        return false;
+    }
+    header_contains(header, b"FixedDocumentSequence")
+        || header_contains(header, b"FixedDocument")
+        || header_contains(header, b"FixedPage")
+        || header_contains(header, b".fdseq")
+        || header_contains(header, b".fxml")
+}
+
+fn is_visio(bytes: &[u8]) -> bool {
+    if !is_zip(bytes) {
+        return false;
+    }
+    let header = &bytes[..bytes.len().min(DETECT_HEADER_BYTES)];
+    header_contains(header, b"visio/document.xml")
+        || header_contains(header, b"visio/pages/pages.xml")
+        || header_contains(header, b"visio/pages/page")
+        || (header_contains(header, b"visio/")
+            && header_contains(header, b"[Content_Types].xml")
+            && (header_contains(header, b"visio/masters")
+                || header_contains(header, b"visio/theme")
+                || header_contains(header, b"visio/media")))
 }
 
 fn is_font(bytes: &[u8]) -> bool {

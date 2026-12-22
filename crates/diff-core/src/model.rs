@@ -36,6 +36,8 @@ pub enum FileKind {
     Ico,
     Psd,
     Ora,
+    Xps,
+    Visio,
     Exr,
     SshPublicKey,
     Dex,
@@ -157,6 +159,8 @@ impl FileKind {
             Self::Ico => "ico",
             Self::Psd => "psd",
             Self::Ora => "ora",
+            Self::Xps => "xps",
+            Self::Visio => "visio",
             Self::Exr => "exr",
             Self::SshPublicKey => "openssh-key",
             Self::Dex => "dex",
@@ -296,6 +300,8 @@ impl FileKind {
                 | Self::Erofs
                 | Self::Psd
                 | Self::Ora
+                | Self::Xps
+                | Self::Visio
                 | Self::Exr
                 | Self::Parquet
                 | Self::Avro
@@ -385,6 +391,8 @@ impl FileKind {
                 | Self::Aab
                 | Self::Ext4
                 | Self::Epub
+                | Self::Xps
+                | Self::Visio
         )
     }
 }

@@ -717,3 +717,47 @@ fn detects_photoshop_openraster_and_openexr_formats() {
         );
     }
 }
+
+#[test]
+fn detects_xps_oxps_and_visio_packages_but_not_generic_zip() {
+    for (ext, kind) in [
+        ("xps", FileKind::Xps),
+        ("oxps", FileKind::Xps),
+        ("vsdx", FileKind::Visio),
+        ("vsdm", FileKind::Visio),
+    ] {
+        assert_eq!(
+            detect_bytes(&format!("file.{ext}"), b"PK\x03\x04plain"),
+            kind
+        );
+        assert_eq!(
+            detect_bytes(&format!("file.{ext}"), b"plain text bytes"),
+            kind
+        );
+    }
+
+    let mut xps_zip = b"PK\x03\x04\x00\x00".to_vec();
+    xps_zip.extend_from_slice(b"[Content_Types].xmlFixedDocumentSequence.fdseq");
+    assert_eq!(detect_bytes("unknown", &xps_zip), FileKind::Xps);
+
+    let mut xps_page_zip = b"PK\x03\x04\x00\x00".to_vec();
+    xps_page_zip.extend_from_slice(b"[Content_Types].xmlDocuments/1/Pages/1.fxml");
+    assert_eq!(detect_bytes("unknown", &xps_page_zip), FileKind::Xps);
+
+    let mut oxps_zip = b"PK\x03\x04\x00\x00".to_vec();
+    oxps_zip.extend_from_slice(b"http://schemas.openxps.org/oxps/v1.0");
+    assert_eq!(detect_bytes("unknown", &oxps_zip), FileKind::Xps);
+
+    let mut visio_zip = b"PK\x03\x04\x00\x00".to_vec();
+    visio_zip.extend_from_slice(b"[Content_Types].xmlvisio/document.xmlvisio/pages/pages.xml");
+    assert_eq!(detect_bytes("unknown", &visio_zip), FileKind::Visio);
+
+    let mut opc_only = b"PK\x03\x04\x00\x00".to_vec();
+    opc_only.extend_from_slice(b"[Content_Types].xmlword/document.xml");
+    assert_eq!(detect_bytes("unknown", &opc_only), FileKind::Zip);
+
+    assert_eq!(
+        detect_bytes("unknown", b"PK\x03\x04ordinary-zip-entry"),
+        FileKind::Zip
+    );
+}
