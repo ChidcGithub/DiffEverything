@@ -53,6 +53,7 @@ pub mod psd;
 pub mod pyc;
 pub mod rar;
 pub mod redis_rdb;
+pub mod rocksdb;
 pub mod safetensors;
 pub mod serialization;
 pub mod sqlite;

@@ -612,6 +612,60 @@ fn detects_columnar_and_data_store_formats() {
 }
 
 #[test]
+fn detects_rocksdb_sstables_by_tail_magic_and_extension() {
+    let sst_magic = 0x88e2_41b7_85f4_cff7u64.to_le_bytes();
+    let legacy_magic = 0xdb47_7524_8b80_fb57u64.to_le_bytes();
+    let mut sst = b"block-prefix".to_vec();
+    sst.extend_from_slice(&sst_magic);
+    let mut legacy = b"legacy-prefix".to_vec();
+    legacy.extend_from_slice(&legacy_magic);
+
+    assert_eq!(
+        detect_bytes("archive.sst", b"anything"),
+        FileKind::RocksDbSstable
+    );
+    assert_eq!(
+        detect_bytes("archive.ldb", b"anything"),
+        FileKind::RocksDbSstable
+    );
+    assert_eq!(detect_bytes("unknown.bin", &sst), FileKind::RocksDbSstable);
+    assert_eq!(
+        detect_bytes("unknown.bin", &legacy),
+        FileKind::RocksDbSstable
+    );
+    assert_eq!(
+        detect_bytes("data.db", b"SQLite format 3\0rest"),
+        FileKind::Sqlite
+    );
+    let mut bdb = vec![0u8; 512];
+    bdb[12..16].copy_from_slice(&0x0005_3162u32.to_le_bytes());
+    bdb[16..20].copy_from_slice(&9u32.to_le_bytes());
+    bdb[20..24].copy_from_slice(&512u32.to_le_bytes());
+    bdb[25] = 9;
+    assert_eq!(detect_bytes("legacy.db", &bdb), FileKind::BerkeleyDb);
+
+    let dir = tempfile::tempdir().unwrap();
+    let small_path = dir.path().join("renamed.dat");
+    let mut small = vec![0u8; 64];
+    small.extend_from_slice(&sst_magic);
+    std::fs::write(&small_path, &small).unwrap();
+    assert_eq!(detect_file(&small_path), FileKind::RocksDbSstable);
+
+    // Tail magic is read even when the header window does not include EOF.
+    let large_path = dir.path().join("large.dat");
+    let mut large = vec![0u8; 5000];
+    large.extend_from_slice(&sst_magic);
+    std::fs::write(&large_path, &large).unwrap();
+    assert_eq!(detect_file(&large_path), FileKind::RocksDbSstable);
+
+    let mut sqlite = b"SQLite format 3\0".to_vec();
+    sqlite.resize(1000, 0);
+    let sqlite_path = dir.path().join("plain.db");
+    std::fs::write(&sqlite_path, &sqlite).unwrap();
+    assert_eq!(detect_file(&sqlite_path), FileKind::Sqlite);
+}
+
+#[test]
 fn detects_open_ssh_keys_with_authorized_keys_options() {
     const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
     assert_eq!(

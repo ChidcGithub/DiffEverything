@@ -1,4 +1,4 @@
-use crate::diff::{arrow_ipc, berkeley_db, duckdb, hdf5, lmdb, redis_rdb};
+use crate::diff::{arrow_ipc, berkeley_db, duckdb, hdf5, lmdb, redis_rdb, rocksdb};
 use crate::model::FileKind;
 use std::path::Path;
 
@@ -27,15 +27,52 @@ pub fn detect_file(path: &Path) -> FileKind {
     }
 
     let mut header = vec![0u8; DETECT_HEADER_BYTES];
-    let read = std::fs::File::open(path)
-        .map(|mut file| read_header(&mut file, &mut header))
-        .unwrap_or(0);
-    let kind = detect_bytes(&name, &header[..read]);
+    let mut tail = [0u8; 8];
+    let (read, tail_magic) = match std::fs::File::open(path) {
+        Ok(mut file) => {
+            let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let read = read_header(&mut file, &mut header);
+            let tail_read =
+                if len >= 8 && std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-8)).is_ok() {
+                    read_header(&mut file, &mut tail)
+                } else {
+                    0
+                };
+            (read, tail_read == 8 && rocksdb::is_sstable_tail(&tail))
+        }
+        Err(_) => (0, false),
+    };
+    let content_kind = detect_bytes("", &header[..read]);
+    let mut kind = detect_bytes(&name, &header[..read]);
+    if tail_magic
+        && !is_protected_content_magic(content_kind)
+        && matches!(
+            kind,
+            FileKind::Unknown
+                | FileKind::Text
+                | FileKind::Binary
+                | FileKind::Sqlite
+                | FileKind::RocksDbSstable
+        )
+    {
+        kind = FileKind::RocksDbSstable;
+    }
     if kind != FileKind::Unknown {
         return kind;
     }
 
     kind_from_name(&name).unwrap_or(kind)
+}
+
+fn is_protected_content_magic(kind: FileKind) -> bool {
+    matches!(
+        kind,
+        FileKind::Sqlite
+            | FileKind::BerkeleyDb
+            | FileKind::DuckDb
+            | FileKind::Lmdb
+            | FileKind::RedisRdb
+    )
 }
 
 fn read_header(file: &mut std::fs::File, buffer: &mut [u8]) -> usize {
@@ -61,7 +98,21 @@ pub(crate) fn extension_kind(name: &str) -> Option<FileKind> {
 /// identical without opening the file a second time.
 pub(crate) fn detect_header_bytes(name: &str, bytes: &[u8]) -> FileKind {
     let header = &bytes[..bytes.len().min(DETECT_HEADER_BYTES)];
-    detect_bytes(name, header)
+    let mut kind = detect_bytes(name, header);
+    if rocksdb::is_sstable_tail(bytes)
+        && !is_protected_content_magic(detect_bytes("", header))
+        && matches!(
+            kind,
+            FileKind::Unknown
+                | FileKind::Text
+                | FileKind::Binary
+                | FileKind::Sqlite
+                | FileKind::RocksDbSstable
+        )
+    {
+        kind = FileKind::RocksDbSstable;
+    }
+    kind
 }
 
 /// Detect a file kind from a name and its leading bytes.
@@ -329,6 +380,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if is_xml(bytes) {
         return FileKind::Xml;
+    }
+    if rocksdb::is_sstable_tail(bytes) {
+        return FileKind::RocksDbSstable;
     }
 
     if let Some(kind) = kind_from_name(&lower)
@@ -680,6 +734,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "rdb" => FileKind::RedisRdb,
         "lmdb" => FileKind::Lmdb,
         "bdb" => FileKind::BerkeleyDb,
+        "sst" | "ldb" => FileKind::RocksDbSstable,
         "cbor" => FileKind::Cbor,
         "msgpack" | "mpack" => FileKind::MessagePack,
         "pb" | "protobuf" | "pbf" => FileKind::Protobuf,

@@ -344,6 +344,23 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "rocksdb-sstable",
+        category: "Tables and spreadsheets",
+        aliases: &["rocksdb-sstable", "rocksdb", "sst", "ldb", "rocksdb-sst"],
+        summary: "RocksDB block-based SSTable and legacy LevelDB-compatible .ldb files.",
+        features: &[
+            "Legacy 48-byte and 53-byte v1-v8 footer validation with table magic, checksum and index type metadata",
+            "Metaindex, properties, range deletion, index and data block traversal including two-level indexes",
+            "Prefix-compressed blocks, restart validation, optional index value delta encoding and CRC32C block/footer verification",
+            "None, Snappy, zlib/deflate, bzip2, LZ4/LZ4HC and zstd block decompression with size caps",
+            "Sorted logical key/value summaries, SHA-256 digests, bounded properties and truncation markers",
+        ],
+        notes: &[
+            "Custom index builders, compressed-block dictionaries, format_version 8 common-prefix blocks and Xpress compression fall back to binary comparison.",
+            "Physical block layout, checksums, block counts and compression histograms are excluded from semantic comparison.",
+        ],
+    },
+    FormatInfo {
         name: "pdf",
         category: "Documents and mail",
         aliases: &["pdf"],

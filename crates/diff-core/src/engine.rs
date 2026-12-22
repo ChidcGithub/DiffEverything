@@ -7406,6 +7406,7 @@ impl FormatParser for StructuredParser {
             FileKind::RedisRdb,
             FileKind::Lmdb,
             FileKind::BerkeleyDb,
+            FileKind::RocksDbSstable,
             FileKind::Rtf,
             FileKind::Eml,
             FileKind::Msg,
@@ -9092,7 +9093,7 @@ fn structured_collection_ratio(
                                 })
                     })
             }
-            FileKind::Lmdb | FileKind::BerkeleyDb => value
+            FileKind::Lmdb | FileKind::BerkeleyDb | FileKind::RocksDbSstable => value
                 .get("logical")
                 .and_then(|v| v.get("entries"))
                 .and_then(serde_json::Value::as_array)
@@ -9153,6 +9154,7 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::RedisRdb
         | FileKind::Lmdb
         | FileKind::BerkeleyDb
+        | FileKind::RocksDbSstable
         | FileKind::Psd
         | FileKind::Ora
         | FileKind::Xps

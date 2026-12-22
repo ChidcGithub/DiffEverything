@@ -347,6 +347,11 @@ pub fn strip_model_layout_fields(kind: FileKind, value: &mut Value) {
         FileKind::Lmdb | FileKind::BerkeleyDb => {
             strip_object_key(value, "physical");
         }
+        FileKind::RocksDbSstable => {
+            strip_object_key(value, "physical");
+            strip_object_key(value, "block_counts");
+            strip_object_key(value, "compression_histogram");
+        }
         _ => {}
     }
 }

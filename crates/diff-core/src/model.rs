@@ -109,6 +109,7 @@ pub enum FileKind {
     RedisRdb,
     Lmdb,
     BerkeleyDb,
+    RocksDbSstable,
     Cbor,
     MessagePack,
     Protobuf,
@@ -232,6 +233,7 @@ impl FileKind {
             Self::RedisRdb => "redis-rdb",
             Self::Lmdb => "lmdb",
             Self::BerkeleyDb => "berkeley-db",
+            Self::RocksDbSstable => "rocksdb-sstable",
             Self::Cbor => "cbor",
             Self::MessagePack => "messagepack",
             Self::Protobuf => "protobuf",
@@ -318,6 +320,7 @@ impl FileKind {
                 | Self::RedisRdb
                 | Self::Lmdb
                 | Self::BerkeleyDb
+                | Self::RocksDbSstable
                 | Self::Cbor
                 | Self::MessagePack
                 | Self::Protobuf

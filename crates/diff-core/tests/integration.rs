@@ -64,5 +64,8 @@ mod udf_exfat_android_lp;
 #[path = "cases/rar_filesystems.rs"]
 mod rar_filesystems;
 
+#[path = "cases/rocksdb_sstable.rs"]
+mod rocksdb_sstable;
+
 #[path = "cases/xps_visio.rs"]
 mod xps_visio;
