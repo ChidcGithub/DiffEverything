@@ -291,7 +291,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 
 ## Version and Build Metadata
 
-- The package/display version is `2.0.0-indev1222`, codename `Cyprus`.
+- The package/display version is `2.0.0-indev1222-fastup`, codename `Cyprus`.
 - `tools/bump-version.py <version> <codename>` updates `Cargo.toml`, `Cargo.lock`, `TOOL_CODENAME`/`TOOL_VERSION`, the CLI version constants, the version CLI test, README and this document. `python tools/bump-version.py --check` verifies they agree and runs in CI and the release preflight job.
 - `diff-cli/build.rs` captures the git commit, Cargo target/profile and `rustc --version` at compile time. Missing git data falls back to `unknown`. `SOURCE_DATE_EPOCH` pins the embedded build timestamp for reproducible builds.
 - `-V` / `version` exposes the short semantic version; `--version` / `long_version` appends commit, build profile/target, rustc, license and repository metadata. Build metadata is display-only and does not affect diff behavior.

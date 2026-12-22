@@ -6,9 +6,11 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
-## Performance and Input-Trust Pass (post v2.0.0-indev1222 working tree)
+## Performance and Input-Trust Pass (v2.0.0-indev1222-fastup)
 
-This pass keeps the feature set and version `2.0.0-indev1222` unchanged:
+This pass keeps the feature set unchanged and updates the display version to
+`2.0.0-indev1222-fastup` (Cyprus), with `v2.0.0-indev1222` as the saved
+performance baseline:
 
 - Performance: measured against the saved all-features `v2.0.0-indev1222`
   binary; full results and trade-offs are in `docs/PERFORMANCE.md`. Highlights:
