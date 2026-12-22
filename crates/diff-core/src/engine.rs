@@ -17,7 +17,7 @@ use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use zip::ZipArchive;
 
@@ -104,6 +104,16 @@ struct InflightGate {
     available: std::sync::Condvar,
 }
 
+/// Lock a mutex without propagating poison from an isolated worker panic.
+/// Comparison state is written in small critical sections; if a guarded panic
+/// unwound while a lock was held, the next worker should continue from the
+/// remaining valid state instead of aborting the whole report.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl InflightGate {
     fn new(max_bytes: u64) -> Self {
         Self {
@@ -125,9 +135,12 @@ impl InflightGate {
                 footprint: 0,
             };
         }
-        let mut used = self.used.lock().expect("in-flight gate poisoned");
+        let mut used = lock_unpoisoned(&self.used);
         while *used + footprint > self.max_bytes {
-            used = self.available.wait(used).expect("in-flight gate poisoned");
+            used = self
+                .available
+                .wait(used)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *used += footprint;
         InflightPermit {
@@ -140,8 +153,8 @@ impl InflightGate {
         if footprint == 0 {
             return;
         }
-        let mut used = self.used.lock().expect("in-flight gate poisoned");
-        *used -= footprint;
+        let mut used = lock_unpoisoned(&self.used);
+        *used = used.saturating_sub(footprint);
         self.available.notify_all();
     }
 }
@@ -259,7 +272,7 @@ impl ZipStream<'_> {
         let Some(meta) = self.entries.get(name).copied() else {
             return Ok(None);
         };
-        let mut archive = self.archive.lock().expect("zip stream poisoned");
+        let mut archive = lock_unpoisoned(&self.archive);
         let data = if meta.is_comment {
             if self.comment.len() as u64 > self.max_file_bytes {
                 drop(archive);
@@ -339,31 +352,19 @@ impl ZipStream<'_> {
         };
         drop(archive);
 
-        let already_charged = {
-            let charged = self.charged.lock().expect("zip charge set poisoned");
-            charged.contains(name)
-        };
+        let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
         if !already_charged {
             if !ctx.charge_expanded(&self.label, data.len()) {
                 self.stopped.store(true, Ordering::Relaxed);
                 return Ok(None);
             }
-            self.charged
-                .lock()
-                .expect("zip charge set poisoned")
-                .insert(name.to_string());
+            lock_unpoisoned(&self.charged).insert(name.to_string());
         }
         Ok(Some(data))
     }
 
     fn stamp(&self, name: &str, ctx: &mut Ctx) -> Result<Option<EntryStamp>> {
-        if let Some(stamp) = self
-            .stamps
-            .lock()
-            .expect("zip stamp map poisoned")
-            .get(name)
-            .cloned()
-        {
+        if let Some(stamp) = lock_unpoisoned(&self.stamps).get(name).cloned() {
             return Ok(Some(stamp));
         }
         let Some(data) = self.read(name, ctx)? else {
@@ -374,10 +375,7 @@ impl ZipStream<'_> {
             size: data.len() as u64,
             kind: detect_bytes(name, &data),
         };
-        self.stamps
-            .lock()
-            .expect("zip stamp map poisoned")
-            .insert(name.to_string(), stamp.clone());
+        lock_unpoisoned(&self.stamps).insert(name.to_string(), stamp.clone());
         Ok(Some(stamp))
     }
 }
@@ -439,31 +437,19 @@ impl SliceStream<'_> {
             ctx.omit();
             return Ok(None);
         }
-        let already_charged = {
-            let charged = self.charged.lock().expect("tar charge set poisoned");
-            charged.contains(name)
-        };
+        let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
         if !already_charged {
             if !ctx.charge_expanded(&self.label, data.len()) {
                 self.stopped.store(true, Ordering::Relaxed);
                 return Ok(None);
             }
-            self.charged
-                .lock()
-                .expect("tar charge set poisoned")
-                .insert(name.to_string());
+            lock_unpoisoned(&self.charged).insert(name.to_string());
         }
         Ok(Some(data))
     }
 
     fn stamp(&self, name: &str, ctx: &mut Ctx) -> Result<Option<EntryStamp>> {
-        if let Some(stamp) = self
-            .stamps
-            .lock()
-            .expect("tar stamp map poisoned")
-            .get(name)
-            .cloned()
-        {
+        if let Some(stamp) = lock_unpoisoned(&self.stamps).get(name).cloned() {
             return Ok(Some(stamp));
         }
         let Some(data) = self.read(name, ctx)? else {
@@ -474,10 +460,7 @@ impl SliceStream<'_> {
             size: data.len() as u64,
             kind: detect_bytes(name, &data),
         };
-        self.stamps
-            .lock()
-            .expect("tar stamp map poisoned")
-            .insert(name.to_string(), stamp.clone());
+        lock_unpoisoned(&self.stamps).insert(name.to_string(), stamp.clone());
         Ok(Some(stamp))
     }
 }
@@ -1240,6 +1223,38 @@ impl DiffEngine {
         ))
     }
 
+    /// Runs one parser in a child context. If a third-party parser panics on
+    /// malformed input, its partial summary/warnings are discarded and the
+    /// entry falls back to a byte comparison with a warning instead of
+    /// aborting the whole comparison.
+    fn compare_bytes_guarded<F>(
+        &self,
+        label: &str,
+        left: &[u8],
+        right: &[u8],
+        ctx: &mut Ctx,
+        parser_name: &str,
+        operation: F,
+    ) -> Result<DiffNode>
+    where
+        F: FnOnce(&mut Ctx) -> Result<DiffNode>,
+    {
+        let mut local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+        match crate::panic_guard::catch_silent(|| operation(&mut local)) {
+            Ok(result) => {
+                ctx.merge(local);
+                result
+            }
+            Err(()) => {
+                ctx.warn(format!(
+                    "{}: {parser_name} parser panicked; falling back to binary comparison",
+                    display_label(label)
+                ));
+                Ok(self.compare_binary_bytes(label, left, right, ctx))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn compare_bytes_internal(
         &self,
@@ -1254,7 +1269,9 @@ impl DiffEngine {
     ) -> Result<DiffNode> {
         let kind = effective_kind(left_kind, right_kind);
         if is_arsc_name(hint) {
-            return self.compare_arsc_bytes(label, left, right, ctx);
+            return self.compare_bytes_guarded(label, left, right, ctx, "arsc", |local| {
+                self.compare_arsc_bytes(label, left, right, local)
+            });
         }
         if left == right {
             return Ok(equal_node(label, kind, "contents are byte-identical"));
@@ -1273,7 +1290,11 @@ impl DiffEngine {
             depth,
         };
         match parser_for(kind) {
-            Some(parser) => parser.compare_bytes(self, args, ctx),
+            Some(parser) => {
+                self.compare_bytes_guarded(label, left, right, ctx, parser.name(), |local| {
+                    parser.compare_bytes(self, args, local)
+                })
+            }
             None => Ok(self.compare_binary_bytes(label, left, right, ctx)),
         }
     }
@@ -2835,7 +2856,26 @@ impl DiffEngine {
         let budget = ctx.budget.clone();
         let process = |key: &String| {
             let mut local = Ctx::child(excludes.clone(), budget.clone());
-            let node = compare_one(key, &mut local);
+            let node = match crate::panic_guard::catch_silent(|| compare_one(key, &mut local)) {
+                Ok(result) => result,
+                Err(()) => {
+                    local = Ctx::child(excludes.clone(), budget.clone());
+                    local.warn(format!(
+                        "{display}: {key}: comparison panicked; entry marked unsupported"
+                    ));
+                    local.summary.files_compared += 1;
+                    local.summary.files_changed += 1;
+                    Ok(DiffNode::new(
+                        key.clone(),
+                        DiffStatus::Unsupported,
+                        DiffBody::Unsupported(UnsupportedInfo {
+                            note: "internal comparison error; entry could not be compared"
+                                .to_string(),
+                        }),
+                    )
+                    .with_completeness(ComparisonCompleteness::Truncated))
+                }
+            };
             if let Some(progress) = &self.progress
                 && progress.enabled()
             {
@@ -3498,14 +3538,33 @@ impl DiffEngine {
                         progress.handle().add_entry_bytes(total);
                     }
                     let mut local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-                    let node = self.compare_archive_pair(
-                        key,
-                        left_data,
-                        right_data,
-                        renames.get(key).map(String::as_str),
-                        depth,
-                        &mut local,
-                    );
+                    let node = match crate::panic_guard::catch_silent(|| {
+                        self.compare_archive_pair(
+                            key,
+                            left_data,
+                            right_data,
+                            renames.get(key).map(String::as_str),
+                            depth,
+                            &mut local,
+                        )
+                    }) {
+                        Ok(result) => result,
+                        Err(()) => {
+                            local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+                            local.warn(format!(
+                                "{display}: {key}: comparison panicked; falling back to binary"
+                            ));
+                            let node =
+                                self.compare_binary_bytes(key, left_data, right_data, &mut local);
+                            local.summary.files_compared += 1;
+                            if node.status == DiffStatus::Equal {
+                                local.summary.files_equal += 1;
+                            } else {
+                                local.summary.files_changed += 1;
+                            }
+                            Ok(node)
+                        }
+                    };
                     (key.clone(), node, local)
                 };
             let results: Vec<(String, Result<DiffNode>, Ctx)> = if self.options.jobs == 1 {
@@ -4694,7 +4753,10 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
         if is_arsc_name(key) {
-            let mut node = self.compare_arsc_bytes(key, left_data, right_data, ctx)?;
+            let mut node =
+                self.compare_bytes_guarded(key, left_data, right_data, ctx, "arsc", |local| {
+                    self.compare_arsc_bytes(key, left_data, right_data, local)
+                })?;
             if let Some(renamed) = renamed_from {
                 node.label = renamed.to_string();
                 node.renamed_from = Some(key.to_string());
@@ -5238,8 +5300,8 @@ trait FormatParser: Sync + Send {
     /// The file kinds dispatched to this parser.
     fn kinds(&self) -> &'static [FileKind];
 
-    /// Parser name, used by tests to pin the dispatch table.
-    #[allow(dead_code)]
+    /// Parser name, used by tests to pin the dispatch table and by panic
+    /// fallback warnings.
     fn name(&self) -> &'static str;
 
     /// Compares the two sides. Implementations must charge any data they

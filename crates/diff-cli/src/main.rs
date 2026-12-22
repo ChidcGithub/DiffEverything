@@ -65,6 +65,7 @@ Examples:
   diff-everything old.txt new.txt
   diff-everything left/ right/ --jobs 8 --progress
   diff-everything old.apk new.apk --detail full -y
+  diff-everything old.apk new.apk --detail full --no-native-disasm
   diff-everything old.docx new.docx --detail full
   diff-everything old.xlsx new.xlsx --compare-formulas
   diff-everything https://host/old.zip https://host/new.zip
@@ -713,13 +714,44 @@ fn resolve_input(
     remote::resolve_input(spec, temp_dir, auth)
 }
 
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown location".to_string());
+        let message = if let Some(message) = info.payload().downcast_ref::<&str>() {
+            (*message).to_string()
+        } else if let Some(message) = info.payload().downcast_ref::<String>() {
+            message.clone()
+        } else {
+            "unexpected internal failure".to_string()
+        };
+        eprintln!("error: internal error at {location}: {message}");
+        if std::env::var_os("RUST_BACKTRACE").is_some() {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        } else {
+            eprintln!("  hint: set RUST_BACKTRACE=1 and rerun to show a backtrace");
+        }
+    }));
+}
+
 fn main() {
-    let code = match run() {
-        Ok(code) => code,
-        Err(error) => {
+    install_panic_hook();
+    let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(code)) => code,
+        Ok(Err(error)) => {
             error_report::print(&error);
             2
         }
+        Err(_) => 2,
     };
     std::process::exit(code);
 }

@@ -6,6 +6,17 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Post-release Hardening (main after v2.0.0-indev1221)
+
+Additional stability/simplicity work merged after the release tag:
+
+- Every format parser is wrapped in a child-context panic guard; a parser panic discards partial counters/warnings and falls back to the binary comparison with a warning naming the parser.
+- Directory and archive worker closures isolate panics per entry (archive entries fall back to binary; generic entry workers return a `Truncated` `Unsupported` node), and shared ZIP/TAR/in-flight mutexes recover from poison without cascading panics.
+- The CLI installs a friendly panic hook and catches root-level unwinds, printing one `internal error` line with an optional `RUST_BACKTRACE=1` backtrace and exit code `2` instead of a raw panic/exit `101`.
+- Coverage added: `parser_panic_falls_back_to_binary_with_warning`, `worker_panic_becomes_truncated_unsupported_entry`, `lock_helper_recovers_after_a_poisoned_worker_panic`.
+
+Local checks: `cargo fmt --all -- --check`, Clippy default and all-features, `cargo test --workspace --locked` (772 tests), `cargo test --workspace --locked --all-features` (792 tests).
+
 ## Release Verification (v2.0.0-indev1221 - Cyprus)
 
 DiffEverything 2.0.0-indev1221 hardens `--detail full`, split decompilation controls, completeness semantics and DEX report noise:

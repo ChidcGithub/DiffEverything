@@ -685,6 +685,77 @@ fn xar_ignores_nested_attribute_metadata_fields() {
 }
 
 #[test]
+fn parser_panic_falls_back_to_binary_with_warning() {
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let node = engine
+        .compare_bytes_guarded("broken.bin", b"left", b"right", &mut ctx, "test", |_| {
+            panic!("simulated parser panic")
+        })
+        .unwrap();
+    assert_eq!(node.status, DiffStatus::Different);
+    assert!(matches!(node.body, DiffBody::Binary(_)), "{:?}", node.body);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("test parser panicked")),
+        "{:?}",
+        ctx.warnings
+    );
+    assert!(ctx.summary.bytes_differing > 0);
+}
+
+#[test]
+fn worker_panic_becomes_truncated_unsupported_entry() {
+    let engine = DiffEngine::new(DiffOptions {
+        jobs: 1,
+        ..DiffOptions::default()
+    });
+    let mut ctx = Ctx::default();
+    let result = engine
+        .compare_entry_sets(
+            "dir",
+            vec!["panic.bin".to_string()],
+            10,
+            "directory",
+            &mut ctx,
+            |_key, _local| -> Result<DiffNode> { panic!("simulated worker panic") },
+        )
+        .unwrap();
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].status, DiffStatus::Unsupported);
+    assert_eq!(
+        result.entries[0].completeness,
+        ComparisonCompleteness::Truncated
+    );
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("comparison panicked")),
+        "{:?}",
+        ctx.warnings
+    );
+    assert_eq!(ctx.summary.files_compared, 1);
+}
+
+#[test]
+fn lock_helper_recovers_after_a_poisoned_worker_panic() {
+    let mutex = Arc::new(Mutex::new(1usize));
+    let worker_mutex = Arc::clone(&mutex);
+    std::thread::spawn(move || {
+        let _ = crate::panic_guard::catch_silent(|| {
+            let _guard = worker_mutex.lock().unwrap();
+            panic!("simulated panic while holding lock");
+        });
+    })
+    .join()
+    .unwrap();
+    assert!(mutex.is_poisoned());
+    *lock_unpoisoned(&mutex) = 2;
+    assert_eq!(*lock_unpoisoned(&mutex), 2);
+}
+
+#[test]
 fn archive_readers_handle_unlimited_file_size_setting() {
     let engine = DiffEngine::new(DiffOptions {
         max_file_bytes: u64::MAX,
