@@ -134,6 +134,32 @@ scripts/smoke-test.ps1 (full release binary)                                 pas
 python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
 ```
 
+## Disk Image Container Extensions (post v2.0.0-indev1222-fastup working tree)
+
+Added bounded structured semantic parsers for disk/image container metadata and
+tables (`crates/diff-core/src/diff/disk_images.rs`):
+
+- **WIM/ESD**: validates `MSWIM\0\0\0`, parses header version/flags/compression/chunk size/GUID/part/image counts/boot index, resource headers, uncompressed blob-table entries (offsets, sizes, flags, SHA-1, reference counts, unique-hash digest) and UTF-16LE/BE XML image metadata (name, directory/file counts, sizes, timestamps, Windows fields/languages); ESD/LZMS variant is flagged. Compressed XML and XPRESS/LZX/LZMS payload decompression are documented limitations.
+- **VHD**: footer copy-at-start/end detection, one's-complement checksum reporting, fixed/dynamic/differencing metadata, geometry, creator/UUID/timestamp/saved state, dynamic header checksum, parent UUID/name/locators and bounded BAT allocation counts (out-of-range blocks counted).
+- **VHDX**: `vhdxfile`/`head`/`regi`/`metadata` validation with CRC-32C selection of active header/region table, region entries, metadata items (file parameters/block size, virtual disk size, logical/physical sector sizes, parent locator, page83), and bounded BAT state counts/out-of-range entries.
+- **VMDK**: KDMV sparse header, COWD/VMDK3 header, and descriptor-only files; descriptor text parsing for createType/CID/parentCID/parent hint/geometry/adapter/extents; bounded grain directory and grain table allocation summary without payload extraction.
+- **QCOW2**: version 2/3 headers, cluster bits validation without cluster allocation, backing file range/decode, crypt method, feature bits, refcount order, bounded L1/refcount table summaries, snapshot table/headers (id/name/clock metadata) and snapshot count checks.
+- **Android sparse**: header validation, bounded RAW/FILL/DONT_CARE/CRC32 chunk table with offsets/counts, raw/fill summaries, bounded expanded-image SHA-256 (4 MiB cap), fill-value histogram and optional checksum validation.
+- **EROFS**: superblock at 1024 with magic/block size/root NID/feature flags/UUID/volume name, compact and extended root inodes, and bounded root directory entry extraction (names/NIDs/file types) for flat-plain and flat-inline layouts; compressed/chunk layouts are summarized without decoding.
+- All parsers use checked arithmetic, explicit caps and no `unwrap`/`expect`/`unreachable!` in parser paths; malformed inputs return errors so the engine falls back to binary comparison with a warning (including lazy mode).
+
+Regression coverage added: `diff::disk_images` 19 unit tests and integration cases
+`compares_disk_image_formats_semantically_and_handles_equality`,
+`malformed_disk_images_fall_back_to_binary` and
+`disk_image_formats_work_in_lazy_mode` (3 integration tests).
+
+Local targeted verification (Windows x86_64, shared workspace target):
+
+```text
+cargo test -p diff-core --lib disk_images --locked                 passed: 19 tests
+cargo test -p diff-core --test integration disk_images --locked    passed: 3 tests
+```
+
 ## Lazy Mode (post v2.0.0-indev1222-fastup working tree)
 
 `--lazy` (also accepted as `-lazy`) adds a minimal-memory execution path that

@@ -638,6 +638,107 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "wim",
+        category: "Disk images",
+        aliases: &["wim", "esd", "swm", "esf"],
+        summary: "Windows Imaging (WIM) and ESD/ESF containers.",
+        features: &[
+            "Header version, compression flags, chunk size, GUID, part and image counts",
+            "Blob table resource entries with offsets, sizes, flags, reference counts and SHA-1 digests",
+            "UTF-16 XML metadata decoding for image names, directory/file counts, sizes and Windows fields",
+        ],
+        notes: &[
+            "WIM resource payloads (XPRESS/LZX/LZMS) are not decompressed; compressed XML is summarized but not decoded.",
+            "Malformed WIM headers fall back to binary comparison.",
+        ],
+    },
+    FormatInfo {
+        name: "vhd",
+        category: "Disk images",
+        aliases: &["vhd", "vpc"],
+        summary: "Microsoft Virtual PC / Hyper-V VHD images.",
+        features: &[
+            "Fixed, dynamic and differencing footer metadata with checksum validation",
+            "Disk geometry, virtual/original sizes, creator, timestamp, unique ID and saved state",
+            "Dynamic header, parent locator/name and bounded BAT allocation summary",
+        ],
+        notes: &[
+            "Fixed VHDs are detected by `.vhd` extension; dynamic VHDs also by `conectix`/`cxsparse` magic.",
+        ],
+    },
+    FormatInfo {
+        name: "vhdx",
+        category: "Disk images",
+        aliases: &["vhdx"],
+        summary: "Hyper-V VHDX virtual hard disks.",
+        features: &[
+            "File identifier, dual header selection and CRC-32C checksum validation",
+            "Region table entries (BAT/metadata) with bounds validation",
+            "Metadata table items: block size, virtual disk size, logical/physical sector size, parent locator",
+            "Bounded BAT region state summary and digest",
+        ],
+        notes: &["Malformed or truncated VHDX regions fall back to binary comparison."],
+    },
+    FormatInfo {
+        name: "vmdk",
+        category: "Disk images",
+        aliases: &["vmdk", "vmware"],
+        summary: "VMware VMDK sparse extents and disk descriptors.",
+        features: &[
+            "Sparse header version, flags, capacity, grain size and descriptor offsets",
+            "Descriptor text parsing: createType, CID/parentCID, geometry, extents and parent hints",
+            "Bounded grain directory/grain table allocation summary",
+        ],
+        notes: &[
+            "COWD/VMDK3 and descriptor-only files are supported at metadata level.",
+            "External extent files are not opened; grain payloads are not decompressed.",
+        ],
+    },
+    FormatInfo {
+        name: "qcow2",
+        category: "Disk images",
+        aliases: &["qcow2", "qcow", "qemu"],
+        summary: "QEMU QCOW2 (and QCOW) virtual disk images.",
+        features: &[
+            "Version 2/3 header fields, cluster geometry, virtual size and crypt method",
+            "Bounded backing file name, L1 table, refcount table and snapshot parsing",
+            "Incompatible/compatible/autoclear feature flags and refcount order",
+        ],
+        notes: &[
+            "Cluster payloads are not read; huge cluster sizes never trigger cluster allocations.",
+        ],
+    },
+    FormatInfo {
+        name: "android-sparse",
+        category: "Disk images",
+        aliases: &["android-sparse", "sparse", "simg"],
+        summary: "Android sparse system images.",
+        features: &[
+            "Header validation: versions, block size, block/chunk counts and image checksum",
+            "Bounded RAW/FILL/DONT_CARE/CRC32 chunk table with counts and offsets",
+            "Bounded expanded-image digest, fill-value histogram and optional checksum verification",
+        ],
+        notes: &[
+            "Chunk payloads are hashed within limits and never expanded into full image memory.",
+            "CRC32 chunk verification is reported as stored metadata.",
+        ],
+    },
+    FormatInfo {
+        name: "erofs",
+        category: "Disk images",
+        aliases: &["erofs"],
+        summary: "EROFS read-only filesystem images.",
+        features: &[
+            "Superblock metadata: block size, root inode NID, feature flags, UUID and volume name",
+            "Compact/extended root inode fields and data layout",
+            "Bounded root directory extraction with entry names, NIDs and file types",
+        ],
+        notes: &[
+            "Compressed and chunk-based root directory layouts are summarized without decoding data.",
+            "Bounded directory entry/name limits report `truncated: true`.",
+        ],
+    },
+    FormatInfo {
         name: "parquet",
         category: "Serialized data",
         aliases: &["parquet"],

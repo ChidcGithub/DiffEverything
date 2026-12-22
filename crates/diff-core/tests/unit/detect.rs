@@ -194,6 +194,24 @@ fn detect_file_keeps_content_kind_for_unknown_names() {
 }
 
 #[test]
+fn detects_disk_image_container_formats() {
+    assert_eq!(detect_bytes("unknown", b"MSWIM\0\0\0"), FileKind::Wim);
+    assert_eq!(detect_bytes("image.esd", b"anything"), FileKind::Wim);
+    assert_eq!(detect_bytes("unknown", b"conectix"), FileKind::Vhd);
+    assert_eq!(detect_bytes("disk.vhd", b"anything"), FileKind::Vhd);
+    assert_eq!(detect_bytes("unknown", b"vhdxfile"), FileKind::Vhdx);
+    assert_eq!(detect_bytes("unknown", b"KDMV"), FileKind::Vmdk);
+    assert_eq!(detect_bytes("unknown", b"QFI\xfb"), FileKind::Qcow2);
+    assert_eq!(
+        detect_bytes("unknown", &[0x3a, 0xff, 0x26, 0xed]),
+        FileKind::AndroidSparse
+    );
+    let mut erofs = vec![0u8; 1028];
+    erofs[1024..1028].copy_from_slice(b"\xe2\xe1\xf5\xe0");
+    assert_eq!(detect_bytes("unknown", &erofs), FileKind::Erofs);
+}
+
+#[test]
 fn detects_ext4_magic_beyond_512_byte_header() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("disk-image");

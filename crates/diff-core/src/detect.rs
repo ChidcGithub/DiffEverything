@@ -107,6 +107,30 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"GGUF") {
         return FileKind::Gguf;
     }
+    if bytes.starts_with(b"MSWIM\0\0\0") {
+        return FileKind::Wim;
+    }
+    if bytes.starts_with(b"vhdxfile") {
+        return FileKind::Vhdx;
+    }
+    if bytes.starts_with(b"conectix") || (bytes.len() >= 520 && &bytes[512..520] == b"cxsparse") {
+        return FileKind::Vhd;
+    }
+    if bytes.starts_with(b"KDMV")
+        || bytes.starts_with(b"COWD")
+        || bytes.starts_with(b"# Disk DescriptorFile")
+    {
+        return FileKind::Vmdk;
+    }
+    if bytes.starts_with(b"QFI\xfb") {
+        return FileKind::Qcow2;
+    }
+    if bytes.starts_with(&[0x3a, 0xff, 0x26, 0xed]) {
+        return FileKind::AndroidSparse;
+    }
+    if bytes.len() >= 1028 && bytes[1024..1028] == [0xe2, 0xe1, 0xf5, 0xe0] {
+        return FileKind::Erofs;
+    }
     if bytes.starts_with(b"\x93NUMPY") {
         return FileKind::Numpy;
     }
@@ -377,6 +401,13 @@ fn is_container_extension(kind: FileKind) -> bool {
             | FileKind::Msix
             | FileKind::Aab
             | FileKind::Ext4
+            | FileKind::Wim
+            | FileKind::Vhd
+            | FileKind::Vhdx
+            | FileKind::Vmdk
+            | FileKind::Qcow2
+            | FileKind::AndroidSparse
+            | FileKind::Erofs
             | FileKind::Odt
             | FileKind::Odp
             | FileKind::Epub
@@ -464,6 +495,13 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "msix" | "appx" => FileKind::Msix,
         "aab" => FileKind::Aab,
         "ext4" => FileKind::Ext4,
+        "wim" | "swm" | "esd" | "esf" => FileKind::Wim,
+        "vhd" => FileKind::Vhd,
+        "vhdx" => FileKind::Vhdx,
+        "vmdk" => FileKind::Vmdk,
+        "qcow2" | "qcow" => FileKind::Qcow2,
+        "simg" => FileKind::AndroidSparse,
+        "erofs" => FileKind::Erofs,
         "parquet" => FileKind::Parquet,
         "avro" => FileKind::Avro,
         "orc" => FileKind::Orc,

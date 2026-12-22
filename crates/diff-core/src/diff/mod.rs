@@ -7,6 +7,7 @@ pub mod compression_extra;
 pub mod config_formats;
 pub mod dex;
 pub mod dex_semantic;
+pub mod disk_images;
 pub mod documents;
 pub mod documents_extra;
 pub mod executable;

@@ -6629,6 +6629,13 @@ impl FormatParser for StructuredParser {
             FileKind::Fat,
             FileKind::Ntfs,
             FileKind::Hfs,
+            FileKind::Wim,
+            FileKind::Vhd,
+            FileKind::Vhdx,
+            FileKind::Vmdk,
+            FileKind::Qcow2,
+            FileKind::AndroidSparse,
+            FileKind::Erofs,
             FileKind::JsonLines,
             FileKind::Properties,
             FileKind::Subtitle,
@@ -8025,7 +8032,14 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::Rar
         | FileKind::Fat
         | FileKind::Ntfs
-        | FileKind::Hfs => true,
+        | FileKind::Hfs
+        | FileKind::Wim
+        | FileKind::Vhd
+        | FileKind::Vhdx
+        | FileKind::Vmdk
+        | FileKind::Qcow2
+        | FileKind::AndroidSparse
+        | FileKind::Erofs => true,
         FileKind::Certificate => !std::str::from_utf8(bytes)
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,

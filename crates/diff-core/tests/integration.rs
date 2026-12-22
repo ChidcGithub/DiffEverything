@@ -19,6 +19,9 @@ macro_rules! options {
     (@value $field:ident) => { $field };
 }
 
+#[path = "cases/disk_images.rs"]
+mod disk_images;
+
 #[path = "cases/engine.rs"]
 mod engine;
 

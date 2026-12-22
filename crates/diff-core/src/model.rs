@@ -82,6 +82,13 @@ pub enum FileKind {
     Fat,
     Ntfs,
     Hfs,
+    Wim,
+    Vhd,
+    Vhdx,
+    Vmdk,
+    Qcow2,
+    AndroidSparse,
+    Erofs,
     Parquet,
     Avro,
     Orc,
@@ -176,6 +183,13 @@ impl FileKind {
             Self::Fat => "fat",
             Self::Ntfs => "ntfs",
             Self::Hfs => "hfs",
+            Self::Wim => "wim",
+            Self::Vhd => "vhd",
+            Self::Vhdx => "vhdx",
+            Self::Vmdk => "vmdk",
+            Self::Qcow2 => "qcow2",
+            Self::AndroidSparse => "android-sparse",
+            Self::Erofs => "erofs",
             Self::Parquet => "parquet",
             Self::Avro => "avro",
             Self::Orc => "orc",
@@ -239,6 +253,13 @@ impl FileKind {
                 | Self::Pickle
                 | Self::Sqlite
                 | Self::Notebook
+                | Self::Wim
+                | Self::Vhd
+                | Self::Vhdx
+                | Self::Vmdk
+                | Self::Qcow2
+                | Self::AndroidSparse
+                | Self::Erofs
                 | Self::Parquet
                 | Self::Avro
                 | Self::Orc
