@@ -251,6 +251,18 @@ fn detects_extended_semantic_compression_and_media_formats() {
     );
     assert_eq!(detect_bytes("archive.sz", b"anything"), FileKind::Snappy);
     assert_eq!(detect_bytes("archive.lzma", b"anything"), FileKind::Lzma);
+    assert_eq!(
+        detect_bytes("unknown", b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"),
+        FileKind::Pdb
+    );
+    assert_eq!(
+        detect_bytes(
+            "unknown",
+            b"Microsoft C/C++ program database 2.00\r\n\x1aJG\0\0"
+        ),
+        FileKind::Pdb
+    );
+    assert_eq!(detect_bytes("symbols.pdb", b"not a pdb"), FileKind::Pdb);
 }
 
 #[test]

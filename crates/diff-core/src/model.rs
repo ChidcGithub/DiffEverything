@@ -130,6 +130,7 @@ pub enum FileKind {
     Gguf,
     Onnx,
     Certificate,
+    Pdb,
     Unknown,
 }
 
@@ -247,6 +248,7 @@ impl FileKind {
             Self::Gguf => "gguf",
             Self::Onnx => "onnx",
             Self::Certificate => "certificate",
+            Self::Pdb => "pdb",
             Self::Unknown => "unknown",
         }
     }
@@ -330,6 +332,7 @@ impl FileKind {
                 | Self::Fat
                 | Self::Ntfs
                 | Self::Hfs
+                | Self::Pdb
         )
     }
 

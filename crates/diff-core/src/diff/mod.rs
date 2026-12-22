@@ -46,6 +46,7 @@ pub mod openssh_key;
 pub mod ora;
 pub mod package;
 pub mod packages;
+pub mod pdb;
 pub mod psd;
 pub mod pyc;
 pub mod rar;

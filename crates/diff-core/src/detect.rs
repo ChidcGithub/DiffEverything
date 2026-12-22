@@ -117,6 +117,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if crate::diff::lua_bytecode::looks_like_lua_bytecode(bytes) {
         return FileKind::LuaBytecode;
     }
+    if crate::diff::pdb::looks_like_pdb(bytes) {
+        return FileKind::Pdb;
+    }
     if bytes.starts_with(b"MThd") {
         return FileKind::Midi;
     }
@@ -585,6 +588,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "gguf" => FileKind::Gguf,
         "onnx" => FileKind::Onnx,
         "pem" | "crt" | "cer" | "der" => FileKind::Certificate,
+        "pdb" => FileKind::Pdb,
         "lzma" => FileKind::Lzma,
         "sz" | "snappy" => FileKind::Snappy,
         "ipynb" => FileKind::Notebook,

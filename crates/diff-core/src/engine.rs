@@ -7442,6 +7442,7 @@ impl FormatParser for StructuredParser {
             FileKind::Gguf,
             FileKind::Onnx,
             FileKind::Certificate,
+            FileKind::Pdb,
         ]
     }
 
@@ -9153,7 +9154,8 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::Msg
         | FileKind::Msi
         | FileKind::LegacyDoc
-        | FileKind::LegacyPpt => true,
+        | FileKind::LegacyPpt
+        | FileKind::Pdb => true,
         FileKind::Certificate => !std::str::from_utf8(bytes)
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,

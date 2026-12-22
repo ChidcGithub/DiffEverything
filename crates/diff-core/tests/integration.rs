@@ -52,6 +52,9 @@ mod media_formats;
 #[path = "cases/ole_cfb_formats.rs"]
 mod ole_cfb_formats;
 
+#[path = "cases/pdb.rs"]
+mod pdb;
+
 #[path = "cases/robustness.rs"]
 mod robustness;
 

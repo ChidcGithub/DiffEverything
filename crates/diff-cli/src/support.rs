@@ -1127,6 +1127,24 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "pdb",
+        category: "Other formats",
+        aliases: &["pdb", "msf", "program-database"],
+        summary: "Microsoft Program Database (.pdb) MSF containers.",
+        features: &[
+            "Bounded MSF 7.00 superblock, free page map, block map pages and stream directory with checked block reads",
+            "Per-stream names, sizes, block counts and SHA-256 digests plus PDB info header, GUID, age and named stream map",
+            "DBI header, substream sizes, optional debug header, module/object names, source files and section contributions",
+            "TPI/IPI headers with type index ranges, record counts/kind histograms and record digests; `/names` string table",
+            "MSF 2.00 container/stream directory summary",
+        ],
+        notes: &[
+            "CodeView type records and module symbol records are counted and hashed, not semantically decoded.",
+            "MSF 2.00 legacy stream payloads are summarized by size/digest only.",
+            "Malformed or truncated PDB/MSF files fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
         name: "dex",
         category: "Other formats",
         aliases: &["dex", "dalvik"],
