@@ -377,6 +377,62 @@ fn detects_xml_with_utf8_or_utf16_bom() {
 }
 
 #[test]
+fn detects_columnar_and_data_store_formats() {
+    assert_eq!(
+        detect_bytes("a.arrow", b"ARROW1\0\0rest"),
+        FileKind::ArrowIpc
+    );
+    assert_eq!(
+        detect_bytes("a.arrow", b"not really arrow"),
+        FileKind::ArrowIpc
+    );
+    assert_eq!(
+        detect_bytes("a.h5", b"\x89HDF\r\n\x1a\nrest"),
+        FileKind::Hdf5
+    );
+    let mut user_block = vec![0u8; 512];
+    user_block.extend_from_slice(b"\x89HDF\r\n\x1a\nrest");
+    assert_eq!(detect_bytes("blob.bin", &user_block), FileKind::Hdf5);
+
+    let mut duck = vec![0u8; 64];
+    duck[8..12].copy_from_slice(b"DUCK");
+    assert_eq!(detect_bytes("legacy.db", &duck), FileKind::DuckDb);
+    assert_eq!(detect_bytes("a.duckdb", b"anything"), FileKind::DuckDb);
+
+    assert_eq!(
+        detect_bytes("dump.rdb", b"REDIS0011rest"),
+        FileKind::RedisRdb
+    );
+    assert_eq!(
+        detect_bytes("notes.txt", b"REDIS is a database"),
+        FileKind::Text
+    );
+    assert_eq!(detect_bytes("notes.txt", b"REDISxxxxrest"), FileKind::Text);
+
+    // LMDB 64-bit meta page header: page 0, P_META flags, magic/version/page size.
+    let mut lmdb = vec![0u8; 512];
+    lmdb[10..12].copy_from_slice(&8u16.to_le_bytes());
+    lmdb[16..20].copy_from_slice(&0xBEEF_C0DEu32.to_le_bytes());
+    lmdb[20..24].copy_from_slice(&1u32.to_le_bytes());
+    lmdb[40..44].copy_from_slice(&4096u32.to_le_bytes());
+    assert_eq!(detect_bytes("data.mdb", &lmdb), FileKind::Lmdb);
+    let mut bad_lmdb = lmdb.clone();
+    bad_lmdb[20..24].copy_from_slice(&2u32.to_le_bytes());
+    assert_ne!(detect_bytes("data.mdb", &bad_lmdb), FileKind::Lmdb);
+
+    // Berkeley DB btree meta page magic/version/page size/type at offset 12.
+    let mut bdb = vec![0u8; 512];
+    bdb[12..16].copy_from_slice(&0x0005_3162u32.to_le_bytes());
+    bdb[16..20].copy_from_slice(&9u32.to_le_bytes());
+    bdb[20..24].copy_from_slice(&512u32.to_le_bytes());
+    bdb[25] = 9;
+    assert_eq!(detect_bytes("legacy.db", &bdb), FileKind::BerkeleyDb);
+    let mut bad_bdb = bdb.clone();
+    bad_bdb[16..20].copy_from_slice(&0u32.to_le_bytes());
+    assert_ne!(detect_bytes("legacy.db", &bad_bdb), FileKind::BerkeleyDb);
+}
+
+#[test]
 fn detects_open_ssh_keys_with_authorized_keys_options() {
     const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
     assert_eq!(

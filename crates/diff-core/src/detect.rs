@@ -1,3 +1,4 @@
+use crate::diff::{arrow_ipc, berkeley_db, duckdb, hdf5, lmdb, redis_rdb};
 use crate::model::FileKind;
 use std::path::Path;
 
@@ -218,6 +219,24 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if is_orc(bytes) {
         return FileKind::Orc;
+    }
+    if arrow_ipc::is_arrow_file_header(bytes) || arrow_ipc::is_arrow_stream_header(bytes) {
+        return FileKind::ArrowIpc;
+    }
+    if hdf5::is_hdf5_header(bytes) {
+        return FileKind::Hdf5;
+    }
+    if duckdb::is_duckdb_header(bytes) {
+        return FileKind::DuckDb;
+    }
+    if redis_rdb::is_redis_rdb_header(bytes) {
+        return FileKind::RedisRdb;
+    }
+    if lmdb::is_lmdb_header(bytes) {
+        return FileKind::Lmdb;
+    }
+    if berkeley_db::is_berkeley_db_header(bytes) {
+        return FileKind::BerkeleyDb;
     }
     if bytes.starts_with(b"hsqs") || bytes.starts_with(b"sqsh") {
         return FileKind::Squashfs;
@@ -505,6 +524,12 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "parquet" => FileKind::Parquet,
         "avro" => FileKind::Avro,
         "orc" => FileKind::Orc,
+        "arrow" | "arrows" | "ipc" => FileKind::ArrowIpc,
+        "h5" | "hdf5" | "hdf" | "he5" => FileKind::Hdf5,
+        "duckdb" | "ddb" => FileKind::DuckDb,
+        "rdb" => FileKind::RedisRdb,
+        "lmdb" => FileKind::Lmdb,
+        "bdb" => FileKind::BerkeleyDb,
         "cbor" => FileKind::Cbor,
         "msgpack" | "mpack" => FileKind::MessagePack,
         "pb" | "protobuf" | "pbf" => FileKind::Protobuf,

@@ -6614,6 +6614,12 @@ impl FormatParser for StructuredParser {
             FileKind::Parquet,
             FileKind::Avro,
             FileKind::Orc,
+            FileKind::ArrowIpc,
+            FileKind::Hdf5,
+            FileKind::DuckDb,
+            FileKind::RedisRdb,
+            FileKind::Lmdb,
+            FileKind::BerkeleyDb,
             FileKind::Rtf,
             FileKind::Eml,
             FileKind::Epub,
@@ -8006,6 +8012,24 @@ fn structured_collection_ratio(
                                 })
                     })
             }
+            FileKind::Lmdb | FileKind::BerkeleyDb => value
+                .get("logical")
+                .and_then(|v| v.get("entries"))
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            FileKind::RedisRdb => value
+                .get("databases")
+                .and_then(serde_json::Value::as_object)
+                .map(|databases| {
+                    databases
+                        .values()
+                        .filter_map(|db| {
+                            db.get("keys")
+                                .and_then(serde_json::Value::as_array)
+                                .map(Vec::len)
+                        })
+                        .sum()
+                }),
             _ => None,
         }
     };
@@ -8039,7 +8063,13 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::Vmdk
         | FileKind::Qcow2
         | FileKind::AndroidSparse
-        | FileKind::Erofs => true,
+        | FileKind::Erofs
+        | FileKind::ArrowIpc
+        | FileKind::Hdf5
+        | FileKind::DuckDb
+        | FileKind::RedisRdb
+        | FileKind::Lmdb
+        | FileKind::BerkeleyDb => true,
         FileKind::Certificate => !std::str::from_utf8(bytes)
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,

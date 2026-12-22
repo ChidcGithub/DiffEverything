@@ -344,6 +344,9 @@ pub fn strip_model_layout_fields(kind: FileKind, value: &mut Value) {
         FileKind::Onnx => {
             strip_object_key(value, "raw_data_offset");
         }
+        FileKind::Lmdb | FileKind::BerkeleyDb => {
+            strip_object_key(value, "physical");
+        }
         _ => {}
     }
 }

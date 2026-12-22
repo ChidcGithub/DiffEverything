@@ -39,6 +39,7 @@ This project is based on **studying the features and algorithms** of the open-so
 - **openapi-diff**: semantic OpenAPI diff; DiffEverything detects OpenAPI automatically and marks breaking changes on the structured diff.
 - **csvdiff / daff**: CSV table diff, primary-key alignment and cell differences.
 - **diffsitter**: tree-sitter structural diff; cross-reference for token/tree modes.
+- **Format specifications**: Apache Arrow IPC FlatBuffers schemas (`format/Message.fbs`, `Schema.fbs`, `File.fbs`); HDF5 File Format Specification v3 (superblock, object headers, header messages); DuckDB storage source (`storage_info.hpp`, `single_file_block_manager.cpp`); Redis RDB source (`src/rdb.h`, `src/rdb.c`); LMDB `mdb.c` meta/page/node layout; Berkeley DB `dbinc/db_page.h` metadata/page layout. These were used as format references only; the parsers are independent pure-Rust implementations.
 
 ## Specific Borrowed Ideas
 

@@ -92,6 +92,12 @@ pub enum FileKind {
     Parquet,
     Avro,
     Orc,
+    ArrowIpc,
+    Hdf5,
+    DuckDb,
+    RedisRdb,
+    Lmdb,
+    BerkeleyDb,
     Cbor,
     MessagePack,
     Protobuf,
@@ -193,6 +199,12 @@ impl FileKind {
             Self::Parquet => "parquet",
             Self::Avro => "avro",
             Self::Orc => "orc",
+            Self::ArrowIpc => "arrow-ipc",
+            Self::Hdf5 => "hdf5",
+            Self::DuckDb => "duckdb",
+            Self::RedisRdb => "redis-rdb",
+            Self::Lmdb => "lmdb",
+            Self::BerkeleyDb => "berkeley-db",
             Self::Cbor => "cbor",
             Self::MessagePack => "messagepack",
             Self::Protobuf => "protobuf",
@@ -263,6 +275,12 @@ impl FileKind {
                 | Self::Parquet
                 | Self::Avro
                 | Self::Orc
+                | Self::ArrowIpc
+                | Self::Hdf5
+                | Self::DuckDb
+                | Self::RedisRdb
+                | Self::Lmdb
+                | Self::BerkeleyDb
                 | Self::Cbor
                 | Self::MessagePack
                 | Self::Protobuf

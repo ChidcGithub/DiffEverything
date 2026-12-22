@@ -283,6 +283,67 @@ const FORMATS: &[FormatInfo] = &[
         notes: &["Equal databases with different page sizes or layouts compare equal."],
     },
     FormatInfo {
+        name: "duckdb",
+        category: "Tables and spreadsheets",
+        aliases: &["duckdb", "ddb"],
+        summary: "DuckDB single-file database headers and storage metadata.",
+        features: &[
+            "Bounded main-header validation (DUCK magic, version, flags, git metadata, encryption state)",
+            "Dual database-header slot decoding and active checkpoint selection",
+            "Block allocation/vector size, block count and file-size consistency summary",
+        ],
+        notes: &[
+            "Catalog/checkpoint blocks and column data are not decoded; scope is reported in the JSON output.",
+            "Malformed/truncated headers fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "redis-rdb",
+        category: "Tables and spreadsheets",
+        aliases: &["redis-rdb", "rdb"],
+        summary: "Redis RDB snapshot files.",
+        features: &[
+            "Bounded header, AUX, module-aux, SELECTDB/RESIZEDB and expiry/idle/frequency metadata parsing",
+            "Strings with integer and LZF encodings, lists, sets, zsets, hashes (including field expiry), quicklists and streams",
+            "Digest/preview summaries for compact encodings (listpack, ziplist, intset, zipmap) with canonical value digests",
+            "Per-database key/type counts, sorted keys and safe fallback on truncation or unsupported types",
+        ],
+        notes: &[
+            "Keys are sorted canonically and values carry SHA-256/digest summaries for layout-independent comparison.",
+            "RDB CRC64 footer is recorded but not verified; key-metadata and pre-GA module opcodes fall back.",
+        ],
+    },
+    FormatInfo {
+        name: "lmdb",
+        category: "Tables and spreadsheets",
+        aliases: &["lmdb"],
+        summary: "LMDB data files (MDB_MAGIC 0xBEEFC0DE).",
+        features: &[
+            "Bounded 64-bit/32-bit meta-page parsing and active transaction selection",
+            "B+tree branch/leaf traversal with cycle, depth, page and entry caps",
+            "Overflow and named sub-database handling; sorted logical key/value summaries",
+        ],
+        notes: &[
+            "Physical meta-page/page-layout fields are excluded from semantic comparison so logical entries compare equal across layouts.",
+            "LEAF2 duplicate-fixed pages and sub-pages are not decoded; files using them fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "berkeley-db",
+        category: "Tables and spreadsheets",
+        aliases: &["berkeley-db", "bdb"],
+        summary: "Berkeley DB 4.x/5.x btree and hash files.",
+        features: &[
+            "Metadata page validation (magic, version, page size, type, free/last page, key/record counts)",
+            "Btree internal/leaf traversal and hash bucket page entry extraction with overflow handling",
+            "Per-entry key/value digests plus bounded cycle/page/depth caps",
+        ],
+        notes: &[
+            "Encrypted databases, legacy 1.85/1.86 headers, off-page duplicate leaves/items and recno/queue data pages are not decoded.",
+            "Physical metadata and page visitation are stripped before semantic entry comparison.",
+        ],
+    },
+    FormatInfo {
         name: "pdf",
         category: "Documents and mail",
         aliases: &["pdf"],
@@ -764,6 +825,38 @@ const FORMATS: &[FormatInfo] = &[
         summary: "Apache ORC files.",
         features: &["Metadata, stripe statistics and payload-hash comparison"],
         notes: &[],
+    },
+    FormatInfo {
+        name: "arrow-ipc",
+        category: "Serialized data",
+        aliases: &["arrow-ipc", "arrow", "ipc", "arrows"],
+        summary: "Apache Arrow IPC files and streams.",
+        features: &[
+            "Bounded minimal FlatBuffers reader for footer, schema and message metadata",
+            "Schema fields, logical types, nullability, dictionaries and custom metadata",
+            "Record batch row counts, field nodes, column buffer metadata and body SHA-256 digests",
+            "Streaming message header parsing with end-of-stream detection",
+        ],
+        notes: &[
+            "Column values are not decoded; record-batch/dictionary body payloads are hashed for change detection.",
+            "Malformed FlatBuffers metadata or truncated bodies fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "hdf5",
+        category: "Serialized data",
+        aliases: &["hdf5", "h5", "hdf", "he5"],
+        summary: "HDF5 files (superblock and object header metadata).",
+        features: &[
+            "Superblock versions 0-3 including lookup3 checksum validation for versions 2/3",
+            "Object header v1/v2 parsing with continuation chunks and cycle/size caps",
+            "Root group links/link-info, compact link messages, dataspace/datatype and attribute metadata",
+            "Bounded traversal of linked child object headers",
+        ],
+        notes: &[
+            "Old-style group B-tree/local-heap entry enumeration and dense-link fractal heap/B-tree decoding are not performed.",
+            "Dataset raw data and chunk/filter decoding are out of scope; malformed metadata falls back to binary diff.",
+        ],
     },
     FormatInfo {
         name: "cbor",
