@@ -99,6 +99,15 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     {
         return FileKind::Ico;
     }
+    if bytes.len() >= 6
+        && bytes.starts_with(b"8BPS")
+        && matches!(u16::from_be_bytes([bytes[4], bytes[5]]), 1 | 2)
+    {
+        return FileKind::Psd;
+    }
+    if bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+        return FileKind::Exr;
+    }
     if bytes.starts_with(b"dex\n") {
         return FileKind::Dex;
     }
@@ -201,6 +210,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if bytes.starts_with(b"!<arch>\n") {
         return FileKind::Ar;
+    }
+    if is_ora(bytes) {
+        return FileKind::Ora;
     }
     if is_zip(bytes) {
         return FileKind::Zip;
@@ -429,6 +441,7 @@ fn is_container_extension(kind: FileKind) -> bool {
             | FileKind::Erofs
             | FileKind::Odt
             | FileKind::Odp
+            | FileKind::Ora
             | FileKind::Epub
             | FileKind::Gzip
             | FileKind::Zstd
@@ -492,6 +505,9 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "avif" | "heic"
         | "heif" => FileKind::Image,
         "ico" | "cur" => FileKind::Ico,
+        "psd" | "psb" => FileKind::Psd,
+        "ora" => FileKind::Ora,
+        "exr" => FileKind::Exr,
         "mp3" | "flac" | "ogg" | "oga" | "m4a" | "wav" | "aac" | "opus" | "wma" | "aiff"
         | "ape" => FileKind::Audio,
         "pdf" => FileKind::Pdf,
@@ -864,6 +880,16 @@ fn is_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04")
         || bytes.starts_with(b"PK\x05\x06")
         || bytes.starts_with(b"PK\x07\x08")
+}
+
+fn is_ora(bytes: &[u8]) -> bool {
+    if !is_zip(bytes) {
+        return false;
+    }
+    let header = &bytes[..bytes.len().min(DETECT_HEADER_BYTES)];
+    header
+        .windows(b"image/openraster".len())
+        .any(|window| window == b"image/openraster")
 }
 
 fn is_font(bytes: &[u8]) -> bool {

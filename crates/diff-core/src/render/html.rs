@@ -1,7 +1,8 @@
 use crate::model::*;
 use crate::render::{
-    changed_entries, display_node_label, human_size, input_truncation_details, marker_for,
-    summary_parts_for, truncate_chars,
+    changed_entries, display_node_label, human_size, image_animation_summary,
+    image_changed_frame_lines, input_truncation_details, marker_for, summary_parts_for,
+    truncate_chars,
 };
 use std::fmt::Write;
 
@@ -1072,6 +1073,22 @@ fn render_body(node: &DiffNode, out: &mut String) {
                     esc(field.left.as_deref().unwrap_or("-")),
                     esc(field.right.as_deref().unwrap_or("-"))
                 );
+            }
+            if diff.metadata_only {
+                let _ = writeln!(
+                    out,
+                    "<dt>Comparison</dt><dd>metadata only (pixel decoding unavailable)</dd>"
+                );
+            }
+            if let Some(animation) = &diff.animation {
+                let _ = writeln!(
+                    out,
+                    "<dt>Animation</dt><dd>{}</dd>",
+                    esc(&image_animation_summary(animation))
+                );
+                for line in image_changed_frame_lines(animation, 8) {
+                    let _ = writeln!(out, "<dt>Frame</dt><dd>{}</dd>", esc(&line));
+                }
             }
             out.push_str("</dl>\n");
         }

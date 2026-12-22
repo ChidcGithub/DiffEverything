@@ -1,7 +1,7 @@
 use crate::model::*;
 use crate::render::{
-    RenderOptions, display_path, human_size, input_truncation_details, marker_for,
-    sanitize_controls, summary_parts_for, truncate_chars,
+    RenderOptions, display_path, human_size, image_animation_summary, image_changed_frame_lines,
+    input_truncation_details, marker_for, sanitize_controls, summary_parts_for, truncate_chars,
 };
 use std::fmt::Write;
 
@@ -1002,6 +1002,19 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                     truncate_chars(field.left.as_deref().unwrap_or("-"), 300),
                     truncate_chars(field.right.as_deref().unwrap_or("-"), 300)
                 );
+            }
+            if diff.metadata_only {
+                let _ = writeln!(out, "{pad}  ! metadata only (pixel decoding unavailable)");
+            }
+            if let Some(animation) = &diff.animation {
+                let _ = writeln!(
+                    out,
+                    "{pad}  animation: {}",
+                    truncate_chars(&image_animation_summary(animation), 300)
+                );
+                for line in image_changed_frame_lines(animation, 8) {
+                    let _ = writeln!(out, "{pad}    {}", truncate_chars(&line, 300));
+                }
             }
         }
         DiffBody::Audio(diff) => {

@@ -43,6 +43,9 @@ mod folder_patch;
 #[path = "cases/formats.rs"]
 mod formats;
 
+#[path = "cases/media_formats.rs"]
+mod media_formats;
+
 #[path = "cases/robustness.rs"]
 mod robustness;
 

@@ -52,6 +52,20 @@ Markdown, HTML and unified reports place an input-truncation notice and the
 first limit warning next to the summary so a partial count cannot be mistaken
 for a complete comparison.
 
+## Additive media fields
+
+`image` bodies keep the existing pixel fields; new optional fields are omitted
+when unused so still-image reports are unchanged:
+
+- `metadata_only: true` when pixels could not be decoded (AVIF/HEIC/HEIF) and
+  the result comes from parsed container metadata plus payload digests.
+- `animation` for animated GIF/APNG/WebP: frame counts, frames compared,
+  changed frame count, total pixel deltas, `decode_mode`
+  (`decoded`/`partial`/`metadata-only`), `truncated`, and per-frame `frames`
+  entries with frame metadata (`width`, `height`, `offset_x`, `offset_y`,
+  `duration_ms`, `disposal`, `blend`, `transparent`, container `digest`,
+  optional `decoded_sha256`), pixel deltas and `metadata` field changes.
+
 ## Rust API stability
 
 The following public model types are `#[non_exhaustive]` in 2.0 so new fields or

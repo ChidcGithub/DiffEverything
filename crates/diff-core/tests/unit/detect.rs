@@ -577,3 +577,47 @@ fn filesystem_detection_rejects_lookalikes_and_bad_geometry() {
         FileKind::Text
     );
 }
+
+#[test]
+fn detects_photoshop_openraster_and_openexr_formats() {
+    assert_eq!(detect_bytes("blob", b"8BPS\x00\x01rest"), FileKind::Psd);
+    assert_eq!(
+        detect_bytes("drawing.psd", b"8BPS\x00\x01rest"),
+        FileKind::Psd
+    );
+    assert_eq!(
+        detect_bytes("drawing.psb", b"8BPS\x00\x02rest"),
+        FileKind::Psd
+    );
+    assert_ne!(detect_bytes("blob", b"8BPS\x00\x03rest"), FileKind::Psd);
+    assert_eq!(
+        detect_bytes("layer.exr", &[0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]),
+        FileKind::Exr
+    );
+    assert_eq!(
+        detect_bytes("scan", &[0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]),
+        FileKind::Exr
+    );
+    assert_eq!(
+        detect_bytes("picture.ora", b"PK\x03\x04not-actually-read"),
+        FileKind::Ora
+    );
+    let mut ora_zip = b"PK\x03\x04\x00\x00".to_vec();
+    ora_zip.extend_from_slice(b"mimetypeimage/openraster");
+    assert_eq!(detect_bytes("unknown", &ora_zip), FileKind::Ora);
+    assert_eq!(
+        detect_bytes("unknown", b"PK\x03\x04ordinary-zip-entry"),
+        FileKind::Zip
+    );
+    for (ext, kind) in [
+        ("psd", FileKind::Psd),
+        ("psb", FileKind::Psd),
+        ("ora", FileKind::Ora),
+        ("exr", FileKind::Exr),
+    ] {
+        assert_eq!(
+            detect_bytes(&format!("file.{ext}"), b"plain text bytes"),
+            kind
+        );
+    }
+}

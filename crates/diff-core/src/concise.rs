@@ -66,6 +66,9 @@ fn apply_node(node: &mut DiffNode, limit: usize) {
         }
         DiffBody::Image(diff) => {
             cap(&mut diff.regions, limit, &mut diff.regions_truncated);
+            if let Some(animation) = &mut diff.animation {
+                cap(&mut animation.frames, limit, &mut animation.truncated);
+            }
         }
         DiffBody::Audio(diff) => {
             if diff.tags.len() > limit {

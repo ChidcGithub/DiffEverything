@@ -3512,20 +3512,42 @@ impl DiffEngine {
                     &right_image,
                     self.options.image_threshold,
                 );
+                drop(left_image);
+                drop(right_image);
                 attach_image_metadata(&mut diff, left, right);
-                let status = if diff.differing_pixels == 0 && diff.metadata.is_empty() {
-                    DiffStatus::Equal
-                } else {
-                    DiffStatus::Different
-                };
+                if let Some(animation) = crate::diff::image_animation::compare_animations(
+                    left,
+                    right,
+                    self.options.image_threshold,
+                ) {
+                    diff.animation = Some(animation);
+                }
+                let animation_changed = diff
+                    .animation
+                    .as_ref()
+                    .is_some_and(crate::diff::image_animation::animation_has_differences);
+                let animation_truncated = diff
+                    .animation
+                    .as_ref()
+                    .is_some_and(|animation| animation.truncated);
+                let status =
+                    if diff.differing_pixels == 0 && diff.metadata.is_empty() && !animation_changed
+                    {
+                        DiffStatus::Equal
+                    } else {
+                        DiffStatus::Different
+                    };
                 let detail_truncated = diff.regions_truncated;
                 mark_truncation(
                     DiffNode::new(label, status, DiffBody::Image(diff)),
-                    false,
+                    animation_truncated,
                     detail_truncated,
                 )
             }
             (left_result, right_result) => {
+                if let Some(node) = self.compare_image_metadata_only(label, left, right, ctx) {
+                    return node;
+                }
                 let reason = left_result
                     .err()
                     .or_else(|| right_result.err())
@@ -3537,6 +3559,75 @@ impl DiffEngine {
                 self.compare_binary_bytes(label, left, right, ctx)
             }
         }
+    }
+
+    /// AVIF/HEIC/HEIF have no pixel decoder in the standard dependency set.
+    /// Compare their parsed ISOBMFF metadata (including payload digests) so
+    /// structural changes remain visible instead of falling back to raw bytes.
+    fn compare_image_metadata_only(
+        &self,
+        label: &str,
+        left: &[u8],
+        right: &[u8],
+        ctx: &mut Ctx,
+    ) -> Option<DiffNode> {
+        let left_meta = crate::diff::image_meta::inspect_image(left).ok()?;
+        let right_meta = crate::diff::image_meta::inspect_image(right).ok()?;
+        let format_of = |meta: &serde_json::Value| {
+            meta.get("format")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let left_format = format_of(&left_meta);
+        let right_format = format_of(&right_meta);
+        let is_isobmff_image = |format: &str| matches!(format, "avif" | "heic" | "heif");
+        if !is_isobmff_image(&left_format) || !is_isobmff_image(&right_format) {
+            return None;
+        }
+        let dimension = |meta: &serde_json::Value, key: &str| {
+            meta.get(key)
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        let mut diff = ImageDiff {
+            left_width: dimension(&left_meta, "width"),
+            left_height: dimension(&left_meta, "height"),
+            right_width: dimension(&right_meta, "width"),
+            right_height: dimension(&right_meta, "height"),
+            differing_pixels: 0,
+            total_pixels: 0,
+            diff_ratio: 0.0,
+            max_channel_delta: 0,
+            bounding_box: None,
+            regions: Vec::new(),
+            regions_truncated: false,
+            metadata: Vec::new(),
+            metadata_only: true,
+            animation: None,
+        };
+        if let (Some(left_map), Some(right_map)) = (left_meta.as_object(), right_meta.as_object()) {
+            append_image_metadata_changes(&mut diff, left_map, right_map);
+        }
+        ctx.warn(format!(
+            "{}: pixel decoding unavailable for {}; compared container metadata only",
+            display_label(label),
+            left_format
+        ));
+        let status = if diff.left_width == diff.right_width
+            && diff.left_height == diff.right_height
+            && diff.metadata.is_empty()
+        {
+            DiffStatus::Equal
+        } else {
+            DiffStatus::Different
+        };
+        Some(mark_truncation(
+            DiffNode::new(label, status, DiffBody::Image(diff)),
+            false,
+            false,
+        ))
     }
 
     fn compare_arsc_bytes(
@@ -6606,6 +6697,9 @@ impl FormatParser for StructuredParser {
             FileKind::AndroidXml,
             FileKind::GitIndex,
             FileKind::Ico,
+            FileKind::Psd,
+            FileKind::Ora,
+            FileKind::Exr,
             FileKind::SshPublicKey,
             FileKind::Structured,
             FileKind::Cbor,
@@ -7963,6 +8057,14 @@ fn attach_image_metadata(diff: &mut ImageDiff, left: &[u8], right: &[u8]) {
     let (Some(left_map), Some(right_map)) = (left_meta.as_object(), right_meta.as_object()) else {
         return;
     };
+    append_image_metadata_changes(diff, left_map, right_map);
+}
+
+fn append_image_metadata_changes(
+    diff: &mut ImageDiff,
+    left_map: &serde_json::Map<String, serde_json::Value>,
+    right_map: &serde_json::Map<String, serde_json::Value>,
+) {
     let mut keys: BTreeSet<&String> = left_map.keys().chain(right_map.keys()).collect();
     keys.retain(|key| key.as_str() != "width" && key.as_str() != "height");
     for key in keys {
@@ -8069,7 +8171,10 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::DuckDb
         | FileKind::RedisRdb
         | FileKind::Lmdb
-        | FileKind::BerkeleyDb => true,
+        | FileKind::BerkeleyDb
+        | FileKind::Psd
+        | FileKind::Ora
+        | FileKind::Exr => true,
         FileKind::Certificate => !std::str::from_utf8(bytes)
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,

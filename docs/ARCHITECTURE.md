@@ -73,6 +73,8 @@ crates/
    └─ tests/unit/            unit tests mounted by each source module via #[path]
 ```
 
+Additional media parsers under `crates/diff-core/src/diff/`: `image_animation.rs` (bounded frame-level comparison for animated GIF/APNG/WebP), `psd.rs` (PSD/PSB header, resources, layers and pixel-data digests), `ora.rs` (OpenRaster `stack.xml` layer tree and ZIP image hashes) and `exr.rs` (OpenEXR headers, attributes and offset-table summary). `image_meta.rs` also parses AVIF/HEIC/HEIF ISOBMFF metadata and animation frame metadata.
+
 ## Data Flow
 
 ```text

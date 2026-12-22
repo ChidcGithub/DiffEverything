@@ -144,6 +144,50 @@ where
         regions,
         regions_truncated,
         metadata: Vec::new(),
+        metadata_only: false,
+        animation: None,
+    }
+}
+
+/// Pixel comparison summary used for animated frame comparison. Unlike
+/// [`compare_rgba_with_threshold`] it does not allocate changed-region grids.
+pub(crate) struct FramePixelStats {
+    pub differing_pixels: u64,
+    pub total_pixels: u64,
+    pub max_channel_delta: u8,
+}
+
+pub(crate) fn compare_frame_buffers(
+    left: &RgbaImage,
+    right: &RgbaImage,
+    threshold: f64,
+) -> FramePixelStats {
+    let width = left.width().max(right.width());
+    let height = left.height().max(right.height());
+    let total_pixels = u64::from(width).saturating_mul(u64::from(height));
+    let normalized_threshold = normalize_threshold(threshold);
+    let max_delta = 35_215.0 * normalized_threshold * normalized_threshold;
+    let mut differing_pixels = 0u64;
+    let mut max_channel_delta = 0u8;
+    for y in 0..height {
+        for x in 0..width {
+            let left_pixel = (x < left.width() && y < left.height()).then(|| *left.get_pixel(x, y));
+            let right_pixel =
+                (x < right.width() && y < right.height()).then(|| *right.get_pixel(x, y));
+            let (differing, channel_delta) = match (left_pixel, right_pixel) {
+                (Some(a), Some(b)) => (a.yiq_delta(b) > max_delta, a.channel_delta(b)),
+                _ => (true, 255),
+            };
+            if differing {
+                differing_pixels += 1;
+                max_channel_delta = max_channel_delta.max(channel_delta);
+            }
+        }
+    }
+    FramePixelStats {
+        differing_pixels,
+        total_pixels,
+        max_channel_delta,
     }
 }
 

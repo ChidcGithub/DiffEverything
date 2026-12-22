@@ -592,7 +592,18 @@ fn filter_image(diff: &mut ImageDiff, filter: &ContentFilter, keep_all: bool) ->
             )
         },
     );
-    metadata_matched || matched || keep_all || !filter.has_patterns()
+    let animation_matched = if let Some(animation) = &mut diff.animation {
+        select_items(
+            &mut animation.frames,
+            filter,
+            keep_all,
+            &mut animation.truncated,
+            crate::render::image_frame_line,
+        )
+    } else {
+        false
+    };
+    metadata_matched || matched || animation_matched || keep_all || !filter.has_patterns()
 }
 
 fn filter_audio(diff: &mut AudioDiff, filter: &ContentFilter, keep_all: bool) -> bool {

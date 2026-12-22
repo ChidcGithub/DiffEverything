@@ -4,7 +4,10 @@ pub mod json;
 pub mod markdown;
 pub mod unified;
 
-use crate::model::{ComparisonCompleteness, DiffBody, DiffNode, DiffReport, Summary};
+use crate::model::{
+    AnimatedImageDiff, ComparisonCompleteness, DiffBody, DiffNode, DiffReport, ImageFrameDiff,
+    ImageFrameInfo, Summary,
+};
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy)]
@@ -297,4 +300,100 @@ pub fn marker_for(status: crate::model::DiffStatus) -> char {
         crate::model::DiffStatus::Different => '~',
         crate::model::DiffStatus::Unsupported | crate::model::DiffStatus::Error => '!',
     }
+}
+
+pub fn image_frame_description(info: Option<&ImageFrameInfo>) -> String {
+    let Some(info) = info else {
+        return "missing".to_string();
+    };
+    let mut out = format!(
+        "{}x{} at ({}, {}) {}ms",
+        info.width, info.height, info.offset_x, info.offset_y, info.duration_ms
+    );
+    if let Some(disposal) = info.disposal {
+        out.push_str(&format!(" disposal={disposal}"));
+    }
+    if let Some(blend) = info.blend {
+        out.push_str(&format!(" blend={blend}"));
+    }
+    if info.transparent == Some(true) {
+        out.push_str(" transparent");
+    }
+    out
+}
+
+pub fn image_frame_line(frame: &ImageFrameDiff) -> String {
+    let mut out = format!(
+        "frame {}: {} -> {}",
+        frame.index + 1,
+        image_frame_description(frame.left.as_ref()),
+        image_frame_description(frame.right.as_ref())
+    );
+    if let (Some(differing), Some(total), Some(ratio)) =
+        (frame.differing_pixels, frame.total_pixels, frame.diff_ratio)
+    {
+        out.push_str(&format!(
+            "; pixels {differing}/{total} ({:.2}%)",
+            ratio * 100.0
+        ));
+    }
+    if !frame.metadata.is_empty() {
+        let paths: Vec<&str> = frame
+            .metadata
+            .iter()
+            .take(4)
+            .map(|field| field.path.as_str())
+            .collect();
+        out.push_str(&format!("; metadata changes: {}", paths.join(", ")));
+        if frame.metadata.len() > paths.len() {
+            out.push_str(&format!(" (+{})", frame.metadata.len() - paths.len()));
+        }
+    }
+    out
+}
+
+pub fn image_animation_summary(animation: &AnimatedImageDiff) -> String {
+    let formats = match (&animation.left_format, &animation.right_format) {
+        (Some(left), Some(right)) if left != right => format!(" ({left} -> {right})"),
+        (Some(left), _) => format!(" ({left})"),
+        _ => String::new(),
+    };
+    format!(
+        "{} frame(s) -> {} frame(s){}, {} compared, {} changed, decode mode {}, pixels {}/{}{}",
+        animation.left_frame_count,
+        animation.right_frame_count,
+        formats,
+        animation.frames_compared,
+        animation.frames_changed,
+        animation.decode_mode,
+        animation.total_differing_pixels,
+        animation.total_pixels,
+        if animation.truncated {
+            ", truncated"
+        } else {
+            ""
+        }
+    )
+}
+
+pub fn image_changed_frame_lines(animation: &AnimatedImageDiff, max_frames: usize) -> Vec<String> {
+    let changed_count = animation
+        .frames
+        .iter()
+        .filter(|frame| frame.changed)
+        .count();
+    let mut lines: Vec<String> = animation
+        .frames
+        .iter()
+        .filter(|frame| frame.changed)
+        .take(max_frames)
+        .map(image_frame_line)
+        .collect();
+    if changed_count > lines.len() {
+        lines.push(format!(
+            "{} more changed frame(s) omitted",
+            changed_count - lines.len()
+        ));
+    }
+    lines
 }

@@ -31,6 +31,9 @@ pub enum FileKind {
     AndroidXml,
     GitIndex,
     Ico,
+    Psd,
+    Ora,
+    Exr,
     SshPublicKey,
     Dex,
     Sqlite,
@@ -141,6 +144,9 @@ impl FileKind {
             Self::AndroidXml => "android-xml",
             Self::GitIndex => "git-index",
             Self::Ico => "ico",
+            Self::Psd => "psd",
+            Self::Ora => "ora",
+            Self::Exr => "exr",
             Self::SshPublicKey => "openssh-key",
             Self::Dex => "dex",
             Self::Sqlite => "sqlite",
@@ -272,6 +278,9 @@ impl FileKind {
                 | Self::Qcow2
                 | Self::AndroidSparse
                 | Self::Erofs
+                | Self::Psd
+                | Self::Ora
+                | Self::Exr
                 | Self::Parquet
                 | Self::Avro
                 | Self::Orc
@@ -1287,6 +1296,77 @@ pub struct ImageDiff {
     /// count, bit depth, animation timing digest, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<FieldChange>,
+    /// True when pixels could not be decoded (for example AVIF/HEIC without a
+    /// decoder) and the comparison is based on parsed container metadata.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub metadata_only: bool,
+    /// Frame-by-frame comparison for animated images (GIF, APNG, animated
+    /// WebP). Absent for still images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation: Option<AnimatedImageDiff>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Bounded frame-level comparison for animated images. Frame entries are
+/// capped by the engine; `truncated` marks when frames or pixels were omitted.
+#[derive(Debug, Clone, Serialize)]
+pub struct AnimatedImageDiff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_format: Option<String>,
+    pub left_frame_count: u64,
+    pub right_frame_count: u64,
+    pub frames_compared: usize,
+    pub frames_changed: usize,
+    pub total_differing_pixels: u64,
+    pub total_pixels: u64,
+    pub changed_ratio: f64,
+    /// `decoded`, `partial` or `metadata-only`.
+    pub decode_mode: String,
+    pub truncated: bool,
+    pub frames: Vec<ImageFrameDiff>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageFrameDiff {
+    pub index: usize,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<ImageFrameInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<ImageFrameInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differing_pixels: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_pixels: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_channel_delta: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<FieldChange>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageFrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

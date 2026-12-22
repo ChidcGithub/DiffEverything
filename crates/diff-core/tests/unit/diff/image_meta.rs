@@ -1091,3 +1091,439 @@ fn metadata_is_deterministic() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// AVIF / HEIC / HEIF (ISOBMFF metadata)
+// ---------------------------------------------------------------------------
+
+fn iso_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(typ);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn iso_fullbox(typ: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut data = vec![
+        version,
+        ((flags >> 16) & 0xff) as u8,
+        ((flags >> 8) & 0xff) as u8,
+        (flags & 0xff) as u8,
+    ];
+    data.extend_from_slice(payload);
+    iso_box(typ, &data)
+}
+
+fn iso_ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(major);
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    for brand in compatible {
+        payload.extend_from_slice(*brand);
+    }
+    iso_box(b"ftyp", &payload)
+}
+
+fn iso_infe(item_id: u16, item_type: &[u8; 4], name: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&item_id.to_be_bytes());
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(item_type);
+    payload.extend_from_slice(name.as_bytes());
+    payload.push(0);
+    iso_fullbox(b"infe", 2, 0, &payload)
+}
+
+fn iso_iinf(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(items.len() as u16).to_be_bytes());
+    for item in items {
+        payload.extend_from_slice(item);
+    }
+    iso_fullbox(b"iinf", 0, 0, &payload)
+}
+
+fn iso_ispe(width: u32, height: u32) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&width.to_be_bytes());
+    payload.extend_from_slice(&height.to_be_bytes());
+    iso_fullbox(b"ispe", 0, 0, &payload)
+}
+
+fn iso_pixi(bits: &[u8]) -> Vec<u8> {
+    let mut payload = vec![bits.len() as u8];
+    payload.extend_from_slice(bits);
+    iso_fullbox(b"pixi", 0, 0, &payload)
+}
+
+fn iso_av1c(flags: u8) -> Vec<u8> {
+    iso_box(b"av1C", &[0x81, 0x00, flags, 0x00])
+}
+
+fn iso_ipma(version: u8, entries: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (item_id, indices) in entries {
+        if version == 0 {
+            payload.extend_from_slice(&(*item_id as u16).to_be_bytes());
+        } else {
+            payload.extend_from_slice(&item_id.to_be_bytes());
+        }
+        payload.push(indices.len() as u8);
+        payload.extend_from_slice(indices);
+    }
+    iso_fullbox(b"ipma", version, 0, &payload)
+}
+
+fn iso_auxc(aux_type: &str) -> Vec<u8> {
+    let mut payload = aux_type.as_bytes().to_vec();
+    payload.push(0);
+    iso_fullbox(b"auxC", 0, 0, &payload)
+}
+
+fn iso_colr_nclx() -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"nclx");
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&13u16.to_be_bytes());
+    payload.extend_from_slice(&6u16.to_be_bytes());
+    payload.push(0x80);
+    iso_box(b"colr", &payload)
+}
+
+fn avif_metadata_builder(mdat: &[u8]) -> Vec<u8> {
+    let mut ipco_payload = Vec::new();
+    // Property order matters: ipma uses 1-based indices.
+    ipco_payload.extend_from_slice(&iso_ispe(100, 50));
+    ipco_payload.extend_from_slice(&iso_pixi(&[8, 8, 8]));
+    ipco_payload.extend_from_slice(&iso_av1c(0x0c));
+    ipco_payload.extend_from_slice(&iso_box(b"irot", &[1]));
+    ipco_payload.extend_from_slice(&iso_box(b"imir", &[0]));
+    ipco_payload.extend_from_slice(&iso_colr_nclx());
+    ipco_payload.extend_from_slice(&iso_auxc("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"));
+    let ipco = iso_box(b"ipco", &ipco_payload);
+    let ipma = iso_ipma(0, &[(1, &[1, 2, 3, 4, 5, 6]), (2, &[7])]);
+    let mut iref_payload = Vec::new();
+    let mut auxl_payload = Vec::new();
+    auxl_payload.extend_from_slice(&2u16.to_be_bytes());
+    auxl_payload.extend_from_slice(&1u16.to_be_bytes());
+    auxl_payload.extend_from_slice(&1u16.to_be_bytes());
+    iref_payload.extend_from_slice(&iso_box(b"auxl", &auxl_payload));
+    let iref = iso_fullbox(b"iref", 0, 0, &iref_payload);
+    let iprp = iso_box(b"iprp", &[ipco, ipma].concat());
+
+    let mut meta_payload = Vec::new();
+    meta_payload.extend_from_slice(&iso_fullbox(b"pitm", 0, 0, &1u16.to_be_bytes()));
+    meta_payload.extend_from_slice(&iso_iinf(&[
+        iso_infe(1, b"av01", "Primary"),
+        iso_infe(2, b"auxl", "Alpha"),
+    ]));
+    meta_payload.extend_from_slice(&iprp);
+    meta_payload.extend_from_slice(&iref);
+    let meta = iso_fullbox(b"meta", 0, 0, &meta_payload);
+
+    let mut out = iso_ftyp(b"avif", &[b"mif1", b"avif"]);
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&iso_box(b"mdat", mdat));
+    out
+}
+
+fn visual_sample_entry(codec: &[u8; 4], auxc: Option<&Vec<u8>>) -> Vec<u8> {
+    let mut payload = vec![0u8; 78];
+    if let Some(auxc) = auxc {
+        payload.extend_from_slice(auxc);
+    }
+    iso_box(codec, &payload)
+}
+
+fn iso_stsd(entry: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_be_bytes());
+    payload.extend_from_slice(entry);
+    iso_fullbox(b"stsd", 0, 0, &payload)
+}
+
+fn avif_sequence_builder() -> Vec<u8> {
+    // Minimal meta without ispe: dimensions come from the video track tkhd.
+    let mut meta_payload = Vec::new();
+    meta_payload.extend_from_slice(&iso_fullbox(b"pitm", 0, 0, &1u16.to_be_bytes()));
+    meta_payload.extend_from_slice(&iso_iinf(&[iso_infe(1, b"av01", "")]));
+    let meta = iso_fullbox(b"meta", 0, 0, &meta_payload);
+
+    let mut mvhd_payload = vec![0u8; 32];
+    let timescale = 1000u32;
+    let duration = 2000u32;
+    mvhd_payload[8..12].copy_from_slice(&timescale.to_be_bytes());
+    mvhd_payload[12..16].copy_from_slice(&duration.to_be_bytes());
+    let mvhd = iso_fullbox(b"mvhd", 0, 0, &mvhd_payload);
+
+    let make_tkhd = |width: u32, height: u32| -> Vec<u8> {
+        let mut payload = vec![0u8; 84];
+        let fixed = |value: u32| -> u32 { value.saturating_mul(65_536) };
+        let len = payload.len();
+        payload[len - 8..len - 4].copy_from_slice(&fixed(width).to_be_bytes());
+        payload[len - 4..len].copy_from_slice(&fixed(height).to_be_bytes());
+        iso_fullbox(b"tkhd", 0, 0, &payload)
+    };
+    let make_mdhd = || -> Vec<u8> {
+        let mut payload = vec![0u8; 20];
+        payload[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        payload[12..16].copy_from_slice(&2000u32.to_be_bytes());
+        iso_fullbox(b"mdhd", 0, 0, &payload)
+    };
+    let make_hdlr = |handler: &[u8; 4]| -> Vec<u8> {
+        let mut payload = vec![0u8; 12];
+        payload[4..8].copy_from_slice(handler);
+        iso_fullbox(b"hdlr", 0, 0, &payload)
+    };
+    let make_stsz = |count: u32| -> Vec<u8> {
+        let mut payload = vec![0u8; 12];
+        payload[4..8].copy_from_slice(&count.to_be_bytes());
+        iso_fullbox(b"stsz", 0, 0, &payload)
+    };
+
+    let video_trak = iso_box(
+        b"trak",
+        &[
+            make_tkhd(64, 48),
+            iso_box(
+                b"mdia",
+                &[
+                    make_mdhd(),
+                    make_hdlr(b"vide"),
+                    iso_box(b"minf", &iso_box(b"stbl", &make_stsz(3))),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let auxc = iso_auxc("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha");
+    let aux_trak = iso_box(
+        b"trak",
+        &[
+            make_tkhd(64, 48),
+            iso_box(
+                b"mdia",
+                &[
+                    make_mdhd(),
+                    make_hdlr(b"auxv"),
+                    iso_box(
+                        b"minf",
+                        &iso_box(
+                            b"stbl",
+                            &[
+                                make_stsz(1),
+                                iso_stsd(&visual_sample_entry(b"hvc1", Some(&auxc))),
+                            ]
+                            .concat(),
+                        ),
+                    ),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let moov = iso_box(b"moov", &[mvhd, video_trak, aux_trak].concat());
+
+    let mut out = iso_ftyp(b"avis", &[b"avif", b"msf1"]);
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&moov);
+    out.extend_from_slice(&iso_box(b"mdat", b"animation-payload"));
+    out
+}
+
+#[test]
+fn inspects_avif_isobmff_metadata() {
+    let mdat = b"pixeldata-xyz";
+    let bytes = avif_metadata_builder(mdat);
+    let value = inspect_image(&bytes).unwrap();
+    assert_eq!(value["format"], "avif");
+    assert_eq!(value["width"], 100);
+    assert_eq!(value["height"], 50);
+    assert_eq!(value["frames"], 1);
+    assert_eq!(value["animated"], false);
+    assert_eq!(value["brand"], "avif");
+    assert_eq!(value["compatible_brands"][0], "mif1");
+    assert_eq!(value["has_alpha"], true);
+    assert_eq!(value["bit_depth"], 8);
+    assert_eq!(value["bits_per_channel"][0], 8);
+    assert_eq!(value["chroma_format"], "4:2:0");
+    assert_eq!(value["pixel_format"], "av1");
+    assert_eq!(value["primary_item_type"], "av01");
+    assert_eq!(value["item_count"], 2);
+    assert_eq!(value["items"][0]["id"], 1);
+    assert_eq!(value["items"][0]["type"], "av01");
+    assert_eq!(value["items"][0]["name"], "Primary");
+    assert_eq!(value["property_count"], 7);
+    assert_eq!(value["ipma_association_count"], 7);
+    assert_eq!(value["auxiliary_items"], 1);
+    assert_eq!(value["auxiliary_tracks"], 0);
+    assert_eq!(value["track_count"], 0);
+    assert_eq!(value["sequence"], false);
+    assert_eq!(value["transforms"]["irot_degrees"], 90);
+    assert_eq!(value["transforms"]["imir_axis"], 0);
+    assert_eq!(value["color"]["primaries"], 1);
+    assert_eq!(value["color"]["full_range"], true);
+    assert_eq!(
+        value["aux_types"][0],
+        "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(mdat);
+    assert_eq!(value["payload_sha256"], sha256_hex(&hasher));
+    assert_eq!(inspect_image(&bytes).unwrap(), value);
+}
+
+#[test]
+fn inspects_avif_sequence_tracks_alpha_and_duration() {
+    let bytes = avif_sequence_builder();
+    let value = inspect_image(&bytes).unwrap();
+    assert_eq!(value["format"], "avif");
+    assert_eq!(value["width"], 64);
+    assert_eq!(value["height"], 48);
+    assert_eq!(value["frames"], 3);
+    assert_eq!(value["animated"], true);
+    assert_eq!(value["sequence"], true);
+    assert_eq!(value["track_count"], 2);
+    assert_eq!(value["frame_count_hint"], 3);
+    assert_eq!(value["duration_ms"], 2000);
+    assert_eq!(value["has_alpha"], true);
+    assert_eq!(value["auxiliary_tracks"], 1);
+    assert_eq!(value["pixel_format"], "av1");
+    let tracks = value["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0]["handler"], "vide");
+    assert_eq!(tracks[0]["width"], 64);
+    assert_eq!(tracks[0]["height"], 48);
+    assert_eq!(tracks[0]["duration_ms"], 2000);
+    assert_eq!(tracks[0]["sample_count"], 3);
+    assert_eq!(tracks[1]["handler"], "auxv");
+    assert_eq!(tracks[1]["auxiliary"], true);
+    assert_eq!(tracks[1]["alpha"], true);
+    assert_eq!(tracks[1]["codec"], "hvc1");
+    assert!(tracks[1]["aux_type"].as_str().unwrap().contains("alpha"));
+}
+
+#[test]
+fn isobmff_image_rejects_non_image_and_malformed_boxes() {
+    let audio = iso_ftyp(b"M4A ", &[b"isom"]);
+    assert!(inspect_image(&audio).is_err());
+
+    let valid = avif_metadata_builder(b"payload");
+    assert!(inspect_image(&valid[..12]).is_err());
+    let mut bad_signature = valid.clone();
+    bad_signature[0..4].copy_from_slice(b"notf");
+    assert!(inspect_image(&bad_signature).is_err());
+
+    let mut box_too_small = iso_ftyp(b"avif", &[]);
+    box_too_small[0..4].copy_from_slice(&4u32.to_be_bytes());
+    assert!(inspect_image(&box_too_small).is_err());
+
+    let mut box_exceeds_parent = iso_ftyp(b"avif", &[]);
+    box_exceeds_parent[0..4].copy_from_slice(&1000u32.to_be_bytes());
+    assert!(inspect_image(&box_exceeds_parent).is_err());
+
+    // AVIF ftyp with no meta/data: dimensions are missing.
+    assert!(inspect_image(&iso_ftyp(b"avif", &[b"mif1"])).is_err());
+
+    // Truncated meta fullbox header.
+    let mut truncated_meta = iso_ftyp(b"avif", &[b"mif1"]);
+    truncated_meta.extend_from_slice(&iso_box(b"meta", &[0, 0]));
+    assert!(inspect_image(&truncated_meta).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Animation frame metadata scanner
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scans_animation_frame_metadata_for_gif_apng_and_webp() {
+    let gif = gif_bytes(&[10, 20], Some(3), true);
+    let info = inspect_animation(&gif).unwrap();
+    assert_eq!(info.format, "gif");
+    assert_eq!((info.width, info.height), (5, 4));
+    assert_eq!(info.frame_count, 2);
+    assert!(info.animated);
+    assert_eq!(info.frames.len(), 2);
+    assert_eq!(info.frames[0].width, 2);
+    assert_eq!(info.frames[0].height, 2);
+    assert_eq!(info.frames[0].offset_x, 0);
+    assert_eq!(info.frames[0].duration_ms, 100);
+    assert_eq!(info.frames[0].disposal, Some(0));
+    assert_eq!(info.frames[0].transparent, Some(true));
+    assert_eq!(info.frames[1].duration_ms, 200);
+    assert_eq!(info.frames[0].digest.len(), 64);
+    assert_ne!(info.frames[0].digest, info.frames[1].digest);
+    assert!(!info.frames_truncated);
+
+    let apng = apng_bytes(200, 0);
+    let info = inspect_animation(&apng).unwrap();
+    assert_eq!(info.format, "apng");
+    assert_eq!((info.width, info.height), (4, 3));
+    assert_eq!(info.frame_count, 2);
+    assert!(info.animated);
+    assert_eq!(info.frames.len(), 2);
+    assert_eq!(info.frames[0].duration_ms, 100);
+    assert_eq!(info.frames[1].duration_ms, 200);
+    assert_eq!(info.frames[0].disposal, Some(0));
+    assert_eq!(info.frames[0].blend, Some(0));
+    assert_eq!(info.frames[0].width, 4);
+    assert_eq!(info.frames[0].height, 3);
+    assert_eq!(info.frames[0].digest.len(), 64);
+
+    let webp = animated_webp(&[100, 250], 7, true);
+    let info = inspect_animation(&webp).unwrap();
+    assert_eq!(info.format, "webp");
+    assert_eq!((info.width, info.height), (10, 20));
+    assert_eq!(info.frame_count, 2);
+    assert!(info.animated);
+    assert_eq!(info.frames[0].duration_ms, 100);
+    assert_eq!(info.frames[1].duration_ms, 250);
+    assert_eq!(info.frames[0].disposal, Some(0));
+    assert_eq!(info.frames[0].blend, Some(0));
+    assert_eq!(info.frames[0].width, 1);
+    assert_eq!(info.frames[0].height, 1);
+    assert_eq!(info.frames[0].digest.len(), 64);
+}
+
+#[test]
+fn scans_static_animation_info_and_rejects_malformed() {
+    let png = simple_png(4, 3, 8, 6);
+    let info = inspect_animation(&png).unwrap();
+    assert_eq!(info.format, "png");
+    assert!(!info.animated);
+    assert_eq!(info.frame_count, 1);
+    assert_eq!(info.frames.len(), 1);
+    assert_eq!(info.frames[0].digest.len(), 64);
+
+    let webp = webp_bytes(&[webp_chunk(b"VP8L", &vp8l_data(5, 7, true))]);
+    let info = inspect_animation(&webp).unwrap();
+    assert_eq!(info.format, "webp");
+    assert!(!info.animated);
+    assert_eq!(info.frame_count, 1);
+    assert_eq!(info.frames.len(), 1);
+
+    assert!(inspect_animation(b"not an animation").is_err());
+    let mut truncated_gif = gif_bytes(&[10], None, false);
+    truncated_gif.pop();
+    assert!(inspect_animation(&truncated_gif).is_err());
+    let mut truncated_webp = animated_webp(&[100], 0, false);
+    truncated_webp.pop();
+    assert!(inspect_animation(&truncated_webp).is_err());
+    let mismatched_apng = png_bytes(&[
+        png_chunk(b"IHDR", &ihdr_data(2, 2, 8, 6)),
+        png_chunk(b"acTL", &{
+            let mut data = Vec::new();
+            data.extend_from_slice(&2u32.to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+            data
+        }),
+        png_chunk(b"fcTL", &fctl_data(0, 2, 2, 10, 100, 0, 0)),
+        png_chunk(b"IDAT", &[0x00]),
+        png_chunk(b"IEND", &[]),
+    ]);
+    assert!(inspect_animation(&mismatched_apng).is_err());
+}

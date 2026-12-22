@@ -482,18 +482,22 @@ const FORMATS: &[FormatInfo] = &[
         name: "image",
         category: "Images and media",
         aliases: &[
-            "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif", "image",
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif", "avif", "heic", "heif",
+            "image",
         ],
         summary: "Raster images.",
         features: &[
             "Pixel difference ratio and changed-region bounding boxes",
             "YIQ perceptual tolerance with `--image-threshold`",
             "Container/animation metadata (format, frame count, loop count, bit depth, animation timing digest)",
+            "Bounded frame-level diff for animated GIF, APNG and animated WebP (frame timing/disposal/rect metadata, decoded pixel differences and payload digests)",
+            "AVIF/HEIC/HEIF ISOBMFF metadata (boxes, ispe dimensions, pixel format/depth, items, tracks, alpha/auxiliary items, irot/imir transforms, payload digest)",
             "Heatmap and side-by-side image output",
             "Optional OCR text comparison",
         ],
         notes: &[
-            "Pixel comparison uses the first decoded frame; animation/container metadata is compared separately.",
+            "Still pixel comparison uses the first decoded frame; animated images add a frame-by-frame comparison with bounded frame/pixel caps and a truncation marker.",
+            "AVIF/HEIC/HEIF have no pixel decoder in the standard build, so they compare parsed ISOBMFF metadata only (reported as metadata-only with a warning).",
             "OCR requires Tesseract.",
         ],
     },
@@ -504,6 +508,52 @@ const FORMATS: &[FormatInfo] = &[
         summary: "Windows icon and cursor containers.",
         features: &["Image entry semantics, dimensions and payload comparison"],
         notes: &[],
+    },
+    FormatInfo {
+        name: "psd",
+        category: "Images and media",
+        aliases: &["psd", "psb", "photoshop"],
+        summary: "Adobe Photoshop PSD and PSB layered images.",
+        features: &[
+            "Header, color mode, bit depth, dimensions and channel count",
+            "Bounded image resource table with IDs, names and SHA-256 digests",
+            "Layers with bounds, channels, blend mode, opacity, visibility, names, section dividers and layer IDs",
+            "Compressed layer/merged pixel data digests without decompression",
+        ],
+        notes: &[
+            "Layer pixel payloads are hashed, not decoded or decompressed.",
+            "Malformed files fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "ora",
+        category: "Images and media",
+        aliases: &["ora", "openraster"],
+        summary: "OpenRaster layered image ZIP archives.",
+        features: &[
+            "ZIP mimetype (`image/openraster`) and `stack.xml` validation",
+            "Layer/stack tree with name, opacity, visibility, composite-op, position and source paths",
+            "Referenced image entry presence, size and SHA-256 digests",
+        ],
+        notes: &[
+            "Layer bitmaps are hashed, not decoded.",
+            "Malformed archives fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "exr",
+        category: "Images and media",
+        aliases: &["exr", "openexr"],
+        summary: "OpenEXR high-dynamic-range images.",
+        features: &[
+            "Magic/version flags including tiled, long names, multipart and deep data",
+            "Bounded multipart headers with channels (pixel type, pLinear, sampling), compression, data/display windows, line order, aspect ratio, screen window and standard/custom attributes",
+            "Chunk offset-table summary with entry and bounds caps",
+        ],
+        notes: &[
+            "Header and offset-table metadata only; pixel chunks are not decoded.",
+            "Malformed files fall back to binary diff.",
+        ],
     },
     FormatInfo {
         name: "audio",
