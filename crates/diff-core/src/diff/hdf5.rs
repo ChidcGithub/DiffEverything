@@ -26,6 +26,14 @@ const MAX_LINK_DEPTH: usize = 4;
 const MAX_RANK: usize = 32;
 const MAX_STRING_BYTES: usize = 64 * 1024;
 const MAX_COMMENT_BYTES: usize = 4096;
+const MAX_TYPE_DEPTH: usize = 8;
+const MAX_TYPE_MEMBERS: usize = 1024;
+const MAX_DECODED_ELEMENTS: u64 = 65_536;
+const MAX_DECODED_BYTES: usize = 1024 * 1024;
+const MAX_SAMPLE_ELEMENTS: usize = 32;
+const MAX_FILTERS: usize = 64;
+const MAX_FILTER_CLIENT_VALUES: usize = 64;
+const MAX_DATASET_ELEMENT_BYTES: usize = 1024 * 1024;
 
 /// Detection helper for the HDF5 signature at one of the standard
 /// user-block power-of-two offsets visible in the 4 KiB detection window.
@@ -330,6 +338,41 @@ impl<'a> Hdf5<'a> {
     }
 }
 
+#[derive(Clone)]
+struct DataspaceInfo {
+    rank: usize,
+    dimensions: Vec<u64>,
+    null_space: bool,
+}
+
+impl DataspaceInfo {
+    fn from_json(value: &Value) -> Self {
+        let rank = value.get("rank").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let dimensions = value
+            .get("dimensions")
+            .and_then(Value::as_array)
+            .map(|dims| dims.iter().filter_map(Value::as_u64).collect::<Vec<u64>>())
+            .unwrap_or_default();
+        let null_space = value.get("type").and_then(Value::as_str) == Some("null");
+        Self {
+            rank,
+            dimensions,
+            null_space,
+        }
+    }
+}
+
+enum LayoutStorage {
+    Compact(Vec<u8>),
+    Contiguous { address: u64, size: u64 },
+    None,
+}
+
+struct LayoutInfo {
+    json: Value,
+    storage: LayoutStorage,
+}
+
 struct ObjectAccumulator {
     messages: Vec<Value>,
     messages_truncated: bool,
@@ -339,7 +382,12 @@ struct ObjectAccumulator {
     attributes: Vec<Value>,
     attributes_truncated: bool,
     dataspace: Option<Value>,
+    dataspace_info: Option<DataspaceInfo>,
     datatype: Option<Value>,
+    datatype_info: Option<Hdf5Type>,
+    data_layout: Option<Value>,
+    layout_storage: Option<LayoutStorage>,
+    filter_pipeline: Option<Value>,
     link_info: Option<Value>,
     symbol_table: Option<Value>,
     comment: Option<String>,
@@ -509,7 +557,95 @@ fn datatype_class_name(class: u8) -> &'static str {
     }
 }
 
-fn parse_datatype(data: &[u8]) -> Result<Value, String> {
+#[derive(Clone)]
+struct CompoundMember {
+    name: String,
+    offset: u32,
+    datatype: Hdf5Type,
+}
+
+#[derive(Clone)]
+struct Hdf5Type {
+    class: u8,
+    size: u32,
+    little_endian: bool,
+    signed: bool,
+    bit_offset: u16,
+    bit_precision: u16,
+    padding: u8,
+    charset: u8,
+    enum_members: Vec<(String, Vec<u8>)>,
+    compound_members: Vec<CompoundMember>,
+    base: Option<Box<Hdf5Type>>,
+}
+
+impl Hdf5Type {
+    fn new(class: u8, size: u32) -> Self {
+        Self {
+            class,
+            size,
+            little_endian: true,
+            signed: false,
+            bit_offset: 0,
+            bit_precision: 0,
+            padding: 0,
+            charset: 0,
+            enum_members: Vec::new(),
+            compound_members: Vec::new(),
+            base: None,
+        }
+    }
+
+    fn is_enum_bool(&self) -> bool {
+        if self.class != 8 || self.enum_members.len() != 2 {
+            return false;
+        }
+        let has_false = self
+            .enum_members
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("false"));
+        let has_true = self
+            .enum_members
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("true"));
+        has_false && has_true
+    }
+}
+
+fn round_up8(value: usize) -> usize {
+    value.saturating_add(7) & !7usize
+}
+
+fn read_cstring_region(
+    data: &[u8],
+    cursor: usize,
+    padded: bool,
+) -> Result<(String, usize), String> {
+    let slice = data
+        .get(cursor..)
+        .ok_or_else(|| "HDF5: truncated member name".to_string())?;
+    let end = slice
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or_else(|| "HDF5: unterminated datatype member name".to_string())?;
+    let name = String::from_utf8_lossy(&slice[..end]).into_owned();
+    let raw_len = end + 1;
+    let consumed = if padded { round_up8(raw_len) } else { raw_len };
+    if cursor
+        .checked_add(consumed)
+        .is_none_or(|next| next > data.len())
+    {
+        return Err("HDF5: truncated datatype member name padding".to_string());
+    }
+    Ok((name, consumed))
+}
+
+fn parse_datatype_full(data: &[u8], depth: usize) -> Result<(Value, Hdf5Type, usize), String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err(format!(
+            "HDF5: datatype nesting exceeds limit {MAX_TYPE_DEPTH}"
+        ));
+    }
     if data.len() < 8 {
         return Err("HDF5: truncated datatype message".to_string());
     }
@@ -518,6 +654,9 @@ fn parse_datatype(data: &[u8]) -> Result<Value, String> {
     let class = class_and_version & 0x0f;
     let bitfield = [data[1], data[2], data[3]];
     let size = read_u32_le(data, 4)?;
+    let bit_field =
+        u32::from(bitfield[0]) | (u32::from(bitfield[1]) << 8) | (u32::from(bitfield[2]) << 16);
+    let mut ty = Hdf5Type::new(class, size);
     let mut object = Map::new();
     object.insert(
         "class".to_string(),
@@ -526,46 +665,40 @@ fn parse_datatype(data: &[u8]) -> Result<Value, String> {
     object.insert("class_id".to_string(), Value::from(class));
     object.insert("version".to_string(), Value::from(version));
     object.insert("size".to_string(), Value::from(size));
-    object.insert(
-        "bit_field".to_string(),
-        Value::from(
-            u32::from(bitfield[0]) | (u32::from(bitfield[1]) << 8) | (u32::from(bitfield[2]) << 16),
-        ),
-    );
+    object.insert("bit_field".to_string(), Value::from(bit_field));
+    let mut consumed = 8usize;
     match class {
-        0 => {
-            object.insert(
-                "byte_order".to_string(),
-                Value::from(if bitfield[0] & 1 == 0 {
-                    "little"
-                } else {
-                    "big"
-                }),
-            );
-            object.insert("signed".to_string(), Value::Bool(bitfield[0] & 0x08 != 0));
-            if data.len() >= 12 {
-                object.insert("bit_offset".to_string(), Value::from(read_u16_le(data, 8)?));
+        0 | 4 => {
+            ty.little_endian = bitfield[0] & 1 == 0;
+            ty.signed = class == 0 && bitfield[0] & 0x08 != 0;
+            if class == 0 {
                 object.insert(
-                    "bit_precision".to_string(),
-                    Value::from(read_u16_le(data, 10)?),
+                    "byte_order".to_string(),
+                    Value::from(if ty.little_endian { "little" } else { "big" }),
                 );
+                object.insert("signed".to_string(), Value::Bool(ty.signed));
+            }
+            if data.len() >= 12 {
+                ty.bit_offset = read_u16_le(data, 8)?;
+                ty.bit_precision = read_u16_le(data, 10)?;
+                if class == 0 {
+                    object.insert("bit_offset".to_string(), Value::from(ty.bit_offset));
+                    object.insert("bit_precision".to_string(), Value::from(ty.bit_precision));
+                }
+                consumed = 12;
             }
         }
         1 => {
+            ty.little_endian = bitfield[0] & 1 == 0;
             object.insert(
                 "byte_order".to_string(),
-                Value::from(if bitfield[0] & 1 == 0 {
-                    "little"
-                } else {
-                    "big"
-                }),
+                Value::from(if ty.little_endian { "little" } else { "big" }),
             );
             if data.len() >= 20 {
-                object.insert("bit_offset".to_string(), Value::from(read_u16_le(data, 8)?));
-                object.insert(
-                    "bit_precision".to_string(),
-                    Value::from(read_u16_le(data, 10)?),
-                );
+                ty.bit_offset = read_u16_le(data, 8)?;
+                ty.bit_precision = read_u16_le(data, 10)?;
+                object.insert("bit_offset".to_string(), Value::from(ty.bit_offset));
+                object.insert("bit_precision".to_string(), Value::from(ty.bit_precision));
                 object.insert("exponent_location".to_string(), Value::from(data[12]));
                 object.insert("exponent_size".to_string(), Value::from(data[13]));
                 object.insert("mantissa_location".to_string(), Value::from(data[14]));
@@ -574,13 +707,18 @@ fn parse_datatype(data: &[u8]) -> Result<Value, String> {
                     "exponent_bias".to_string(),
                     Value::from(read_u32_le(data, 16)?),
                 );
+                consumed = 20;
+            } else if data.len() >= 12 {
+                consumed = 12;
             }
         }
         3 => {
+            ty.padding = bitfield[0] & 0x0f;
+            ty.charset = (bitfield[0] >> 4) & 0x0f;
             object.insert(
                 "padding".to_string(),
                 Value::String(
-                    match bitfield[0] & 0x0f {
+                    match ty.padding {
                         0 => "null_terminate",
                         1 => "null_pad",
                         2 => "space_pad",
@@ -591,14 +729,7 @@ fn parse_datatype(data: &[u8]) -> Result<Value, String> {
             );
             object.insert(
                 "charset".to_string(),
-                Value::String(
-                    if (bitfield[0] >> 4) & 0x0f == 1 {
-                        "utf8"
-                    } else {
-                        "ascii"
-                    }
-                    .to_string(),
-                ),
+                Value::String(if ty.charset == 1 { "utf8" } else { "ascii" }.to_string()),
             );
         }
         5 => {
@@ -613,10 +744,318 @@ fn parse_datatype(data: &[u8]) -> Result<Value, String> {
                     ),
                 );
             }
+            let tag_region = round_up8(tag_len.min(data.len().saturating_sub(8)));
+            consumed = 8usize.saturating_add(tag_region).min(data.len());
+        }
+        6 => {
+            let member_count = usize::from(bitfield[0]) | (usize::from(bitfield[1]) << 8);
+            if member_count > MAX_TYPE_MEMBERS {
+                return Err(format!(
+                    "HDF5: compound member count {member_count} exceeds limit {MAX_TYPE_MEMBERS}"
+                ));
+            }
+            let mut cursor = 8usize;
+            let mut members = Vec::with_capacity(member_count);
+            let mut members_json = Vec::with_capacity(member_count);
+            for _ in 0..member_count {
+                let padded_name = version < 3;
+                let (name, name_consumed) = read_cstring_region(data, cursor, padded_name)?;
+                cursor = cursor
+                    .checked_add(name_consumed)
+                    .ok_or_else(|| "HDF5: compound cursor overflow".to_string())?;
+                let member_offset = read_u32_le(data, cursor)?;
+                cursor = cursor
+                    .checked_add(4)
+                    .ok_or_else(|| "HDF5: compound cursor overflow".to_string())?;
+                if version == 1 {
+                    // Dimensionality (1), reserved (3), permutation (4),
+                    // reserved (4), dimension sizes (4 * 4 bytes).
+                    let skip = 1 + 3 + 4 + 4 + 16;
+                    cursor = cursor
+                        .checked_add(skip)
+                        .filter(|next| *next <= data.len())
+                        .ok_or_else(|| "HDF5: truncated compound v1 member".to_string())?;
+                }
+                let member_slice = data
+                    .get(cursor..)
+                    .ok_or_else(|| "HDF5: truncated compound member datatype".to_string())?;
+                let (member_json, member_type, member_consumed) =
+                    parse_datatype_full(member_slice, depth + 1)?;
+                cursor = cursor
+                    .checked_add(member_consumed)
+                    .ok_or_else(|| "HDF5: compound cursor overflow".to_string())?;
+                members_json.push(json!({
+                    "name": name,
+                    "byte_offset": member_offset,
+                    "datatype": member_json,
+                }));
+                members.push(CompoundMember {
+                    name,
+                    offset: member_offset,
+                    datatype: member_type,
+                });
+            }
+            consumed = cursor;
+            object.insert("member_count".to_string(), Value::from(member_count as u64));
+            object.insert("members".to_string(), Value::Array(members_json));
+            ty.compound_members = members;
+        }
+        8 => {
+            let member_count = usize::from(bitfield[0]) | (usize::from(bitfield[1]) << 8);
+            if member_count > MAX_TYPE_MEMBERS {
+                return Err(format!(
+                    "HDF5: enum member count {member_count} exceeds limit {MAX_TYPE_MEMBERS}"
+                ));
+            }
+            let base_slice = data
+                .get(8..)
+                .ok_or_else(|| "HDF5: truncated enum base datatype".to_string())?;
+            let (base_json, base_type, base_consumed) = parse_datatype_full(base_slice, depth + 1)?;
+            let mut cursor = 8usize
+                .checked_add(base_consumed)
+                .ok_or_else(|| "HDF5: enum cursor overflow".to_string())?;
+            let mut enum_members = Vec::with_capacity(member_count);
+            let mut members_json = Vec::with_capacity(member_count);
+            for _ in 0..member_count {
+                let padded = version < 3;
+                let (name, name_consumed) = read_cstring_region(data, cursor, padded)?;
+                cursor = cursor
+                    .checked_add(name_consumed)
+                    .ok_or_else(|| "HDF5: enum cursor overflow".to_string())?;
+                let value_len = usize::try_from(base_type.size)
+                    .map_err(|_| "HDF5: enum base size exceeds address space".to_string())?;
+                if value_len == 0 || value_len > 1024 {
+                    return Err(format!("HDF5: unsupported enum base size {value_len}"));
+                }
+                let value_bytes = data
+                    .get(cursor..cursor.saturating_add(value_len))
+                    .ok_or_else(|| "HDF5: truncated enum member value".to_string())?;
+                let value_region = if version < 3 {
+                    round_up8(value_len)
+                } else {
+                    value_len
+                };
+                cursor = cursor
+                    .checked_add(value_region)
+                    .filter(|next| *next <= data.len())
+                    .ok_or_else(|| "HDF5: truncated enum member value padding".to_string())?;
+                let value_json = decode_hdf5_value(&base_type, value_bytes, depth + 1)
+                    .unwrap_or_else(|error| {
+                        json!({
+                            "error": error,
+                            "hex": hex_lower(&value_bytes[..value_bytes.len().min(32)]),
+                        })
+                    });
+                members_json.push(json!({
+                    "name": name,
+                    "value": value_json,
+                }));
+                enum_members.push((name, value_bytes.to_vec()));
+            }
+            consumed = cursor;
+            let mut updated = ty.clone();
+            updated.base = Some(Box::new(base_type));
+            updated.enum_members = enum_members;
+            ty = updated;
+            object.insert("base".to_string(), base_json);
+            object.insert("member_count".to_string(), Value::from(member_count as u64));
+            object.insert("members".to_string(), Value::Array(members_json));
+            if ty.is_enum_bool() {
+                object.insert("logical".to_string(), Value::String("bool".to_string()));
+            }
         }
         _ => {}
     }
-    Ok(Value::Object(object))
+    Ok((Value::Object(object), ty, consumed.max(8).min(data.len())))
+}
+
+fn parse_datatype(data: &[u8]) -> Result<Value, String> {
+    parse_datatype_full(data, 0).map(|(value, _, _)| value)
+}
+
+fn hdf5_float_value(value: f64) -> Value {
+    if value.is_nan() {
+        json!({"$float": "nan"})
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            json!({"$float": "-inf"})
+        } else {
+            json!({"$float": "inf"})
+        }
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn half_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = bits & 0x03ff;
+    match exponent {
+        0 => {
+            if mantissa == 0 {
+                sign * 0.0
+            } else {
+                sign * f64::from(mantissa) * 2f64.powi(-24)
+            }
+        }
+        0x1f => {
+            if mantissa == 0 {
+                sign * f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        _ => sign * (1.0 + f64::from(mantissa) / 1024.0) * 2f64.powi(i32::from(exponent) - 15),
+    }
+}
+
+fn decode_fixed_value(ty: &Hdf5Type, raw: &[u8]) -> Option<Value> {
+    let size = usize::try_from(ty.size).ok()?;
+    if size == 0 || size > 8 || raw.len() < size {
+        return None;
+    }
+    let precision = if ty.bit_precision == 0 {
+        u16::try_from(size * 8).ok()?
+    } else {
+        ty.bit_precision
+    };
+    if ty.bit_offset != 0 || usize::from(precision) != size * 8 {
+        return None;
+    }
+    let mut value = 0u64;
+    if ty.little_endian {
+        for (index, byte) in raw[..size].iter().enumerate() {
+            value |= u64::from(*byte) << (index * 8);
+        }
+    } else {
+        for byte in &raw[..size] {
+            value = (value << 8) | u64::from(*byte);
+        }
+    }
+    if ty.signed {
+        let shift = 64usize.saturating_sub(size * 8);
+        let signed = ((value << shift) as i64) >> shift;
+        Some(Value::from(signed))
+    } else {
+        Some(Value::from(value))
+    }
+}
+
+fn decode_float_value(ty: &Hdf5Type, raw: &[u8]) -> Option<Value> {
+    let size = usize::try_from(ty.size).ok()?;
+    if raw.len() < size {
+        return None;
+    }
+    let bytes = &raw[..size];
+    let value = match size {
+        2 => {
+            let bits = if ty.little_endian {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            } else {
+                u16::from_be_bytes([bytes[0], bytes[1]])
+            };
+            half_to_f64(bits)
+        }
+        4 => {
+            let bits = if ty.little_endian {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            f64::from(f32::from_bits(bits))
+        }
+        8 => {
+            let bits = if ty.little_endian {
+                u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+            } else {
+                u64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+            };
+            f64::from_bits(bits)
+        }
+        _ => return None,
+    };
+    Some(hdf5_float_value(value))
+}
+
+fn decode_hdf5_value(ty: &Hdf5Type, raw: &[u8], depth: usize) -> Result<Value, String> {
+    if depth > MAX_TYPE_DEPTH {
+        return Err("HDF5: value decoding nesting exceeds limit".to_string());
+    }
+    let size = usize::try_from(ty.size).unwrap_or(usize::MAX);
+    let available = raw.len().min(size);
+    let bytes = &raw[..available];
+    match ty.class {
+        0 => decode_fixed_value(ty, raw)
+            .ok_or_else(|| "HDF5: unsupported fixed-point layout".to_string()),
+        1 => decode_float_value(ty, raw)
+            .ok_or_else(|| "HDF5: unsupported floating-point layout".to_string()),
+        3 => {
+            let limited = &bytes[..bytes.len().min(MAX_STRING_BYTES)];
+            let truncated = match ty.padding {
+                0 | 1 => match limited.iter().position(|byte| *byte == 0) {
+                    Some(index) => &limited[..index],
+                    None => limited,
+                },
+                2 => {
+                    let mut end = limited.len();
+                    while end > 0 && (limited[end - 1] == 0 || limited[end - 1] == b' ') {
+                        end -= 1;
+                    }
+                    match limited[..end].iter().position(|byte| *byte == 0) {
+                        Some(index) => &limited[..index],
+                        None => &limited[..end],
+                    }
+                }
+                _ => limited,
+            };
+            Ok(Value::String(
+                String::from_utf8_lossy(truncated).into_owned(),
+            ))
+        }
+        4 => decode_fixed_value(ty, raw).ok_or_else(|| "HDF5: unsupported bitfield".to_string()),
+        6 => {
+            let mut object = Map::new();
+            for member in &ty.compound_members {
+                let offset = member.offset as usize;
+                let member_size = usize::try_from(member.datatype.size).unwrap_or(usize::MAX);
+                let value = match offset.checked_add(member_size) {
+                    Some(end) if end <= raw.len() && member_size > 0 => {
+                        decode_hdf5_value(&member.datatype, &raw[offset..end], depth + 1)
+                            .unwrap_or_else(|error| json!({"error": error}))
+                    }
+                    _ => Value::Null,
+                };
+                object.insert(member.name.clone(), value);
+            }
+            Ok(Value::Object(object))
+        }
+        8 => {
+            if let Some(base) = &ty.base {
+                for (name, stored) in &ty.enum_members {
+                    if stored.as_slice() == bytes {
+                        if ty.is_enum_bool() {
+                            return Ok(Value::Bool(name.eq_ignore_ascii_case("true")));
+                        }
+                        return Ok(Value::String(name.clone()));
+                    }
+                }
+                return decode_hdf5_value(base, raw, depth + 1);
+            }
+            Err("HDF5: enum datatype has no base type".to_string())
+        }
+        _ => Ok(json!({
+            "hex": hex_lower(&bytes[..bytes.len().min(32)]),
+            "byte_length": available,
+            "unsupported_class": datatype_class_name(ty.class),
+        })),
+    }
 }
 
 fn parse_link_message(h5: &Hdf5<'_>, data: &[u8]) -> Result<Value, String> {
@@ -933,6 +1372,556 @@ fn parse_continuation_target(h5: &Hdf5<'_>, data: &[u8]) -> Result<(u64, u64), S
     Ok((address, length))
 }
 
+fn layout_class_name(class: u8) -> &'static str {
+    match class {
+        0 => "compact",
+        1 => "contiguous",
+        2 => "chunked",
+        _ => "unknown",
+    }
+}
+
+fn chunk_index_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "btree_v1",
+        1 => "single_chunk",
+        2 => "implicit",
+        3 => "fixed_array",
+        4 => "extensible_array",
+        5 => "btree_v2",
+        _ => "unknown",
+    }
+}
+
+fn parse_data_layout(h5: &Hdf5<'_>, data: &[u8]) -> Result<LayoutInfo, String> {
+    let version = *data
+        .first()
+        .ok_or_else(|| "HDF5: empty data layout message".to_string())?;
+    let mut object = Map::new();
+    object.insert("version".to_string(), Value::from(version));
+    if version < 3 {
+        // Legacy v1/v2 layouts are intentionally reported as metadata only.
+        let dimensionality = data.get(1).copied();
+        let class = data.get(2).copied();
+        object.insert(
+            "class".to_string(),
+            Value::String(
+                class
+                    .map(layout_class_name)
+                    .unwrap_or("unknown")
+                    .to_string(),
+            ),
+        );
+        if let Some(class) = class {
+            object.insert("class_id".to_string(), Value::from(class));
+        }
+        if let Some(dimensionality) = dimensionality {
+            object.insert("dimensionality".to_string(), Value::from(dimensionality));
+        }
+        object.insert(
+            "note".to_string(),
+            Value::String("legacy v1/v2 data layout reported as metadata only".to_string()),
+        );
+        return Ok(LayoutInfo {
+            json: Value::Object(object),
+            storage: LayoutStorage::None,
+        });
+    }
+    if version > 4 {
+        object.insert(
+            "note".to_string(),
+            Value::String(format!("unsupported data layout version {version}")),
+        );
+        return Ok(LayoutInfo {
+            json: Value::Object(object),
+            storage: LayoutStorage::None,
+        });
+    }
+    let class = *data
+        .get(1)
+        .ok_or_else(|| "HDF5: truncated data layout message".to_string())?;
+    object.insert("class_id".to_string(), Value::from(class));
+    object.insert(
+        "class".to_string(),
+        Value::String(layout_class_name(class).to_string()),
+    );
+    match class {
+        0 => {
+            let size = read_u16_le(data, 2)? as usize;
+            let bytes = data
+                .get(4..4usize.saturating_add(size))
+                .ok_or_else(|| "HDF5: truncated compact dataset data".to_string())?;
+            object.insert("data_size".to_string(), Value::from(size as u64));
+            object.insert("data_decoded".to_string(), Value::Bool(true));
+            Ok(LayoutInfo {
+                json: Value::Object(object),
+                storage: LayoutStorage::Compact(bytes.to_vec()),
+            })
+        }
+        1 => {
+            let address = h5.offset_at(data, 2)?;
+            let size = h5.length_at(
+                data,
+                2usize
+                    .checked_add(h5.offset_size)
+                    .ok_or_else(|| "HDF5: layout offset overflow".to_string())?,
+            )?;
+            object.insert("address".to_string(), h5.address_json(address));
+            object.insert("size".to_string(), Value::from(size));
+            object.insert("data_decoded".to_string(), Value::Bool(true));
+            Ok(LayoutInfo {
+                json: Value::Object(object),
+                storage: LayoutStorage::Contiguous { address, size },
+            })
+        }
+        2 => {
+            object.insert("data_decoded".to_string(), Value::Bool(false));
+            object.insert(
+                "note".to_string(),
+                Value::String("chunked dataset storage is reported as metadata only".to_string()),
+            );
+            if version == 3 {
+                let dimensionality = *data
+                    .get(2)
+                    .ok_or_else(|| "HDF5: truncated chunked layout".to_string())?
+                    as usize;
+                if dimensionality > MAX_RANK {
+                    return Err(format!(
+                        "HDF5: chunk dimensionality {dimensionality} exceeds limit {MAX_RANK}"
+                    ));
+                }
+                let address = h5.offset_at(data, 3)?;
+                let mut cursor = 3usize
+                    .checked_add(h5.offset_size)
+                    .ok_or_else(|| "HDF5: chunk layout cursor overflow".to_string())?;
+                let mut chunk_dims = Vec::with_capacity(dimensionality);
+                for _ in 0..dimensionality {
+                    let dim = read_u32_le(data, cursor)?;
+                    cursor = cursor
+                        .checked_add(4)
+                        .ok_or_else(|| "HDF5: chunk layout cursor overflow".to_string())?;
+                    chunk_dims.push(Value::from(dim));
+                }
+                let element_size = read_u32_le(data, cursor)?;
+                cursor = cursor
+                    .checked_add(4)
+                    .ok_or_else(|| "HDF5: chunk layout cursor overflow".to_string())?;
+                let indexing_type = *data
+                    .get(cursor)
+                    .ok_or_else(|| "HDF5: truncated chunk index type".to_string())?;
+                cursor += 1;
+                object.insert(
+                    "dimensionality".to_string(),
+                    Value::from(dimensionality as u64),
+                );
+                object.insert("address".to_string(), h5.address_json(address));
+                object.insert("chunk_dimensions".to_string(), Value::Array(chunk_dims));
+                object.insert("element_size".to_string(), Value::from(element_size));
+                object.insert("indexing_type".to_string(), Value::from(indexing_type));
+                object.insert(
+                    "indexing_type_name".to_string(),
+                    Value::String(chunk_index_name(indexing_type).to_string()),
+                );
+                if let Some(rest) = data.get(cursor..) {
+                    object.insert(
+                        "index_metadata_bytes".to_string(),
+                        Value::from(rest.len() as u64),
+                    );
+                    let prefix = &rest[..rest.len().min(32)];
+                    if !prefix.is_empty() {
+                        object.insert(
+                            "index_metadata_hex".to_string(),
+                            Value::String(hex_lower(prefix)),
+                        );
+                    }
+                }
+            } else if data.len() >= 5 {
+                object.insert("flags".to_string(), Value::from(data[2]));
+                object.insert("dimensionality".to_string(), Value::from(data[3]));
+                let encoded_len = data[4] as usize;
+                object.insert(
+                    "encoded_dimension_bytes".to_string(),
+                    Value::from(encoded_len as u64),
+                );
+                let prefix = &data[5..data.len().min(5usize.saturating_add(32))];
+                if !prefix.is_empty() {
+                    object.insert("metadata_hex".to_string(), Value::String(hex_lower(prefix)));
+                }
+            }
+            Ok(LayoutInfo {
+                json: Value::Object(object),
+                storage: LayoutStorage::None,
+            })
+        }
+        other => {
+            object.insert(
+                "note".to_string(),
+                Value::String(format!("unknown data layout class {other}")),
+            );
+            Ok(LayoutInfo {
+                json: Value::Object(object),
+                storage: LayoutStorage::None,
+            })
+        }
+    }
+}
+
+fn parse_filter_pipeline(data: &[u8]) -> Result<Value, String> {
+    if data.len() < 2 {
+        return Err("HDF5: truncated filter pipeline message".to_string());
+    }
+    let version = data[0];
+    let declared_count = data[1] as usize;
+    let mut object = Map::new();
+    object.insert("version".to_string(), Value::from(version));
+    object.insert("count".to_string(), Value::from(declared_count as u64));
+    if !matches!(version, 1 | 2) {
+        object.insert(
+            "note".to_string(),
+            Value::String(format!(
+                "unsupported filter pipeline version {version}; metadata only"
+            )),
+        );
+        object.insert("raw_bytes".to_string(), Value::from(data.len() as u64));
+        return Ok(Value::Object(object));
+    }
+    let mut cursor = if version == 1 {
+        if data.len() < 8 {
+            return Err("HDF5: truncated filter pipeline v1 header".to_string());
+        }
+        8usize
+    } else {
+        2usize
+    };
+    let parsed_count = declared_count.min(MAX_FILTERS);
+    if declared_count > parsed_count {
+        object.insert("filters_truncated".to_string(), Value::Bool(true));
+    }
+    let mut filters = Vec::with_capacity(parsed_count);
+    for _ in 0..parsed_count {
+        let header_end = cursor
+            .checked_add(8)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "HDF5: truncated filter header".to_string())?;
+        let filter_id = read_u16_le(data, cursor)?;
+        let name_len = read_u16_le(data, cursor + 2)? as usize;
+        let flags = read_u16_le(data, cursor + 4)?;
+        let client_count = read_u16_le(data, cursor + 6)? as usize;
+        cursor = header_end;
+        if name_len > MAX_STRING_BYTES {
+            return Err(format!(
+                "HDF5: filter name length {name_len} exceeds limit {MAX_STRING_BYTES}"
+            ));
+        }
+        let name_end = cursor
+            .checked_add(name_len)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "HDF5: truncated filter name".to_string())?;
+        let name = string_from_bytes(&data[cursor..name_end]);
+        let name_region = if version == 1 {
+            round_up8(name_len)
+        } else {
+            name_len
+        };
+        cursor = cursor
+            .checked_add(name_region)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "HDF5: truncated filter name padding".to_string())?;
+        let client_bytes = client_count
+            .checked_mul(4)
+            .ok_or_else(|| "HDF5: filter client data overflow".to_string())?;
+        let client_region = if version == 1 {
+            round_up8(client_bytes)
+        } else {
+            client_bytes
+        };
+        cursor = cursor
+            .checked_add(client_region)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "HDF5: truncated filter client data".to_string())?;
+        let client_start = cursor
+            .checked_sub(client_region)
+            .ok_or_else(|| "HDF5: filter cursor overflow".to_string())?;
+        let mut client_data = Vec::new();
+        for index in 0..client_count.min(MAX_FILTER_CLIENT_VALUES) {
+            let value_pos = client_start
+                .checked_add(index.saturating_mul(4))
+                .ok_or_else(|| "HDF5: filter client offset overflow".to_string())?;
+            client_data.push(Value::from(read_u32_le(data, value_pos)?));
+        }
+        if client_count > MAX_FILTER_CLIENT_VALUES {
+            object.insert("filters_truncated".to_string(), Value::Bool(true));
+        }
+        filters.push(json!({
+            "id": filter_id,
+            "name": name,
+            "flags": flags,
+            "client_data_count": client_count,
+            "client_data": client_data,
+        }));
+    }
+    object.insert("filters".to_string(), Value::Array(filters));
+    Ok(Value::Object(object))
+}
+
+fn sample_statistics(values: &[Value]) -> Value {
+    let mut numeric_count = 0usize;
+    let mut numeric_sum = 0.0f64;
+    let mut numeric_min: Option<(f64, Value)> = None;
+    let mut numeric_max: Option<(f64, Value)> = None;
+    let mut true_count = 0usize;
+    let mut false_count = 0usize;
+    let mut string_count = 0usize;
+    let mut null_count = 0usize;
+    let mut non_finite_count = 0usize;
+    for value in values {
+        match value {
+            Value::Null => null_count += 1,
+            Value::Bool(true) => true_count += 1,
+            Value::Bool(false) => false_count += 1,
+            Value::String(_) => string_count += 1,
+            Value::Number(number) => {
+                if let Some(as_f64) = number.as_f64() {
+                    numeric_count += 1;
+                    numeric_sum += as_f64;
+                    if numeric_min.as_ref().is_none_or(|(min, _)| as_f64 < *min) {
+                        numeric_min = Some((as_f64, value.clone()));
+                    }
+                    if numeric_max.as_ref().is_none_or(|(max, _)| as_f64 > *max) {
+                        numeric_max = Some((as_f64, value.clone()));
+                    }
+                }
+            }
+            Value::Object(object) if object.contains_key("$float") => non_finite_count += 1,
+            _ => {}
+        }
+    }
+    let mut stats = Map::new();
+    stats.insert("sample_size".to_string(), Value::from(values.len() as u64));
+    if numeric_count > 0 {
+        stats.insert(
+            "numeric_count".to_string(),
+            Value::from(numeric_count as u64),
+        );
+        if let Some((_, value)) = numeric_min {
+            stats.insert("min".to_string(), value);
+        }
+        if let Some((_, value)) = numeric_max {
+            stats.insert("max".to_string(), value);
+        }
+        let mean = numeric_sum / numeric_count as f64;
+        if mean.is_finite() {
+            stats.insert(
+                "mean".to_string(),
+                serde_json::Number::from_f64(mean)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
+            );
+        }
+    }
+    if true_count + false_count > 0 {
+        stats.insert("true_count".to_string(), Value::from(true_count as u64));
+        stats.insert("false_count".to_string(), Value::from(false_count as u64));
+    }
+    if string_count > 0 {
+        stats.insert("string_count".to_string(), Value::from(string_count as u64));
+    }
+    if null_count > 0 {
+        stats.insert("null_count".to_string(), Value::from(null_count as u64));
+    }
+    if non_finite_count > 0 {
+        stats.insert(
+            "non_finite_count".to_string(),
+            Value::from(non_finite_count as u64),
+        );
+    }
+    Value::Object(stats)
+}
+
+fn build_dataset_data(h5: &Hdf5<'_>, accumulator: &ObjectAccumulator) -> Value {
+    let Some(dataspace) = accumulator.dataspace_info.as_ref() else {
+        return json!({"error": "missing dataspace"});
+    };
+    let Some(datatype) = accumulator.datatype_info.as_ref() else {
+        return json!({"error": "missing datatype"});
+    };
+    let Some(layout) = accumulator.layout_storage.as_ref() else {
+        return json!({"error": "missing data layout"});
+    };
+    let layout_name = match layout {
+        LayoutStorage::Compact(_) => "compact",
+        LayoutStorage::Contiguous { .. } => "contiguous",
+        LayoutStorage::None => return json!({"error": "dataset storage is not decoded"}),
+    };
+    let mut object = Map::new();
+    object.insert("layout".to_string(), Value::String(layout_name.to_string()));
+    object.insert(
+        "datatype".to_string(),
+        Value::String(datatype_class_name(datatype.class).to_string()),
+    );
+    let element_size = datatype.size as usize;
+    object.insert("element_size".to_string(), Value::from(datatype.size));
+    object.insert("rank".to_string(), Value::from(dataspace.rank as u64));
+    object.insert(
+        "dimensions".to_string(),
+        Value::Array(
+            dataspace
+                .dimensions
+                .iter()
+                .map(|dim| Value::from(*dim))
+                .collect(),
+        ),
+    );
+    if element_size == 0 || element_size > MAX_DATASET_ELEMENT_BYTES {
+        object.insert(
+            "error".to_string(),
+            Value::String(format!(
+                "unsupported dataset element size {element_size} for value decoding"
+            )),
+        );
+        return Value::Object(object);
+    }
+    let element_count = if dataspace.null_space {
+        Some(0u64)
+    } else if dataspace.rank == 0 {
+        Some(1u64)
+    } else {
+        let mut total = 1u64;
+        let mut overflow = false;
+        for dim in &dataspace.dimensions {
+            match total.checked_mul(*dim) {
+                Some(value) => total = value,
+                None => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if overflow { None } else { Some(total) }
+    };
+    let Some(element_count) = element_count else {
+        object.insert(
+            "error".to_string(),
+            Value::String("dataset element count overflow".to_string()),
+        );
+        return Value::Object(object);
+    };
+    object.insert("element_count".to_string(), Value::from(element_count));
+    let expected_bytes = element_count.checked_mul(element_size as u64);
+    let Some(expected_bytes) = expected_bytes else {
+        object.insert(
+            "error".to_string(),
+            Value::String("dataset byte size overflow".to_string()),
+        );
+        return Value::Object(object);
+    };
+    if expected_bytes > usize::MAX as u64 {
+        object.insert(
+            "error".to_string(),
+            Value::String("dataset byte size exceeds address space".to_string()),
+        );
+        return Value::Object(object);
+    }
+    let raw: &[u8] = match layout {
+        LayoutStorage::Compact(bytes) => bytes.as_slice(),
+        LayoutStorage::Contiguous { address, size } => {
+            if h5.is_undefined(*address) {
+                if *size == 0 {
+                    &[]
+                } else {
+                    object.insert("allocated".to_string(), Value::Bool(false));
+                    object.insert(
+                        "error".to_string(),
+                        Value::String("contiguous dataset has undefined address".to_string()),
+                    );
+                    return Value::Object(object);
+                }
+            } else {
+                match h5.to_position_allow_end(*address, *size) {
+                    Ok((position, length)) => match h5.data.get(position..position + length) {
+                        Some(slice) => slice,
+                        None => {
+                            object.insert(
+                                "error".to_string(),
+                                Value::String("dataset data range is out of bounds".to_string()),
+                            );
+                            return Value::Object(object);
+                        }
+                    },
+                    Err(error) => {
+                        object.insert("error".to_string(), Value::String(error));
+                        return Value::Object(object);
+                    }
+                }
+            }
+        }
+        LayoutStorage::None => {
+            object.insert(
+                "error".to_string(),
+                Value::String("dataset storage is not decoded".to_string()),
+            );
+            return Value::Object(object);
+        }
+    };
+    object.insert("data_sha256".to_string(), Value::String(sha256_hex(raw)));
+    object.insert("byte_length".to_string(), Value::from(raw.len() as u64));
+    object.insert(
+        "expected_byte_length".to_string(),
+        Value::from(expected_bytes),
+    );
+    let mut truncated = false;
+    if (raw.len() as u64) < expected_bytes {
+        truncated = true;
+        object.insert(
+            "error".to_string(),
+            Value::String(format!(
+                "dataset data is truncated: {} bytes available, {expected_bytes} expected",
+                raw.len()
+            )),
+        );
+    }
+    let complete_elements = (raw.len() / element_size) as u64;
+    let available_elements = element_count.min(complete_elements);
+    let sampled = element_count > MAX_DECODED_ELEMENTS || expected_bytes > MAX_DECODED_BYTES as u64;
+    let target_elements = if sampled {
+        let by_bytes = (MAX_DECODED_BYTES / element_size) as u64;
+        available_elements
+            .min(MAX_SAMPLE_ELEMENTS as u64)
+            .min(by_bytes)
+    } else {
+        available_elements
+    };
+    let mut values = Vec::with_capacity(target_elements as usize);
+    for index in 0..target_elements {
+        let offset = (index as usize).saturating_mul(element_size);
+        let end = offset.saturating_add(element_size);
+        let Some(slice) = raw.get(offset..end) else {
+            truncated = true;
+            break;
+        };
+        match decode_hdf5_value(datatype, slice, 0) {
+            Ok(value) => values.push(value),
+            Err(error) => values.push(json!({"error": error})),
+        }
+    }
+    if target_elements < element_count {
+        truncated = true;
+    }
+    object.insert(
+        "decoded_count".to_string(),
+        Value::from(values.len() as u64),
+    );
+    object.insert("values".to_string(), Value::Array(values.clone()));
+    if truncated {
+        object.insert("truncated".to_string(), Value::Bool(true));
+    }
+    if sampled {
+        object.insert("sampled".to_string(), Value::Bool(true));
+        object.insert("sample_statistics".to_string(), sample_statistics(&values));
+    }
+    Value::Object(object)
+}
+
 struct Continuation {
     address: u64,
     length: u64,
@@ -973,13 +1962,17 @@ fn process_message(
     match msg_type {
         0 => {}
         1 => {
-            accumulator.dataspace = Some(parse_dataspace(h5, data)?);
+            let dataspace = parse_dataspace(h5, data)?;
+            accumulator.dataspace_info = Some(DataspaceInfo::from_json(&dataspace));
+            accumulator.dataspace = Some(dataspace);
         }
         2 => {
             accumulator.link_info = Some(parse_link_info(h5, data)?);
         }
         3 => {
-            accumulator.datatype = Some(parse_datatype(data)?);
+            let (datatype, datatype_info, _) = parse_datatype_full(data, 0)?;
+            accumulator.datatype = Some(datatype);
+            accumulator.datatype_info = Some(datatype_info);
         }
         6 => {
             if accumulator.links.len() < MAX_LINKS {
@@ -989,8 +1982,16 @@ fn process_message(
                 accumulator.links_truncated = true;
             }
         }
+        8 => {
+            let layout = parse_data_layout(h5, data)?;
+            accumulator.data_layout = Some(layout.json);
+            accumulator.layout_storage = Some(layout.storage);
+        }
         10 => {
             accumulator.has_group_info = true;
+        }
+        11 => {
+            accumulator.filter_pipeline = Some(parse_filter_pipeline(data)?);
         }
         12 => {
             if accumulator.attributes.len() < MAX_ATTRIBUTES {
@@ -1131,7 +2132,12 @@ fn parse_object_header_inner(
         attributes: Vec::new(),
         attributes_truncated: false,
         dataspace: None,
+        dataspace_info: None,
         datatype: None,
+        datatype_info: None,
+        data_layout: None,
+        layout_storage: None,
+        filter_pipeline: None,
         link_info: None,
         symbol_table: None,
         comment: None,
@@ -1309,6 +2315,22 @@ fn parse_object_header_inner(
     }
     if let Some(datatype) = &accumulator.datatype {
         header_object.insert("datatype".to_string(), datatype.clone());
+    }
+    if let Some(data_layout) = &accumulator.data_layout {
+        header_object.insert("data_layout".to_string(), data_layout.clone());
+    }
+    if let Some(filter_pipeline) = &accumulator.filter_pipeline {
+        header_object.insert("filter_pipeline".to_string(), filter_pipeline.clone());
+    }
+    if accumulator.dataspace_info.is_some()
+        && accumulator.datatype_info.is_some()
+        && matches!(
+            accumulator.layout_storage,
+            Some(LayoutStorage::Compact(_)) | Some(LayoutStorage::Contiguous { .. })
+        )
+    {
+        let dataset_data = build_dataset_data(h5, &accumulator);
+        header_object.insert("dataset_data".to_string(), dataset_data);
     }
     if let Some(link_info) = &accumulator.link_info {
         header_object.insert("link_info".to_string(), link_info.clone());

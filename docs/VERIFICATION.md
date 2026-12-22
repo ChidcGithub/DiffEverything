@@ -103,10 +103,14 @@ through the existing engine paths:
   `BSJB` metadata parser (`dotnet.rs`); malformed `.NET` metadata falls back to
   generic executable/binary comparison, preserving existing PE fixture diffs;
   `bytecode_dotnet` integration suite.
-- **Columnar and data stores**: Arrow IPC (`arrow_ipc.rs`), HDF5 (`hdf5.rs`),
-  DuckDB (`duckdb.rs`), Redis RDB (`redis_rdb.rs`), LMDB (`lmdb.rs`) and
-  Berkeley DB (`berkeley_db.rs`) bounded metadata/logical-entry parsers;
-  `columnar_stores` integration suite covers dispatch, layout-independent
+- **Columnar and data stores**: Arrow IPC (`arrow_ipc.rs`, bounded metadata and
+  flat record-batch column value prefix samples with validity/null handling and
+  dictionary/nested summaries), HDF5 (`hdf5.rs`, bounded metadata plus compact
+  and contiguous dataset value decoding with sampled statistics/filter/layout
+  summaries), DuckDB (`duckdb.rs`), Redis RDB (`redis_rdb.rs`), LMDB
+  (`lmdb.rs`) and Berkeley DB (`berkeley_db.rs`) bounded
+  metadata/logical-entry parsers; `columnar_stores` integration suite covers
+  dispatch, decoded Arrow/HDF5 column value comparison, layout-independent
   equality, malformed fallback and lazy mode.
 - **Media**: bounded animated GIF/APNG/WebP frame-level diff, AVIF/HEIC/HEIF
   ISOBMFF metadata, PSD/PSB, OpenRaster (`ora.rs`) and OpenEXR (`exr.rs`);

@@ -165,8 +165,10 @@ fn arrow_file(body: &[u8]) -> Vec<u8> {
     msg.set_offset(&batch, 1, nodes_pos);
     let mut buffers = Vec::new();
     buffers.extend_from_slice(&0i64.to_le_bytes());
+    buffers.extend_from_slice(&0i64.to_le_bytes());
+    buffers.extend_from_slice(&0i64.to_le_bytes());
     buffers.extend_from_slice(&(body.len() as i64).to_le_bytes());
-    let buffers_pos = msg.vector_bytes(1, &buffers);
+    let buffers_pos = msg.vector_bytes(2, &buffers);
     msg.set_offset(&batch, 2, buffers_pos);
     let mut meta = msg.finish();
     while !meta.len().is_multiple_of(8) {
@@ -257,6 +259,59 @@ fn hdf5_file(attribute_value: &[u8]) -> Vec<u8> {
     let root_addr = 96u64;
     let total_len = root_addr as usize + root_header.len();
     // Superblock v0 (96 bytes).
+    let mut sb = vec![0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
+    sb.extend_from_slice(&[0, 0, 0, 0, 0, 8, 8, 0]);
+    put16(&mut sb, 4);
+    put16(&mut sb, 16);
+    put32(&mut sb, 0);
+    put64(&mut sb, 0);
+    put64(&mut sb, u64::MAX);
+    put64(&mut sb, total_len as u64);
+    put64(&mut sb, u64::MAX);
+    put64(&mut sb, 0);
+    put64(&mut sb, root_addr);
+    put32(&mut sb, 0);
+    put32(&mut sb, 0);
+    sb.extend_from_slice(&[0u8; 16]);
+    sb.extend_from_slice(&root_header);
+    sb
+}
+
+fn hdf5_message_v1(msg_type: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 8];
+    out[0..2].copy_from_slice(&msg_type.to_le_bytes());
+    out[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn hdf5_compact_i32_dataset(value: i32) -> Vec<u8> {
+    // Dataspace v1: rank 1, one dimension of length 1.
+    let mut dataspace = vec![1u8, 1, 0, 0, 0, 0, 0, 0];
+    dataspace.extend_from_slice(&1u64.to_le_bytes());
+    // Fixed-point little-endian signed 32-bit datatype.
+    let datatype: [u8; 12] = [0x10, 0x08, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0];
+    // Data layout v3 compact with one 4-byte value.
+    let mut layout = vec![3u8, 0u8, 4, 0];
+    layout.extend_from_slice(&value.to_le_bytes());
+    let messages = [
+        hdf5_message_v1(1, &dataspace),
+        hdf5_message_v1(3, &datatype),
+        hdf5_message_v1(8, &layout),
+    ];
+    let mut body = Vec::new();
+    for message in &messages {
+        body.extend_from_slice(message);
+    }
+    let mut root_header = vec![1u8, 0];
+    put16(&mut root_header, messages.len() as u16);
+    put32(&mut root_header, 1);
+    put32(&mut root_header, body.len() as u32);
+    root_header.extend_from_slice(&[0; 4]);
+    root_header.extend_from_slice(&body);
+
+    let root_addr = 96u64;
+    let total_len = root_addr as usize + root_header.len();
     let mut sb = vec![0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
     sb.extend_from_slice(&[0, 0, 0, 0, 0, 8, 8, 0]);
     put16(&mut sb, 4);
@@ -633,6 +688,62 @@ fn lmdb_and_berkeley_db_compare_logical_entries_across_layouts() {
     let (left, right) = write_pair(dir.path(), "left.bdb", &bdb_left, "right.bdb", &bdb_right);
     let report = engine().compare(&left, &right).unwrap();
     assert_eq!(report.status, DiffStatus::Equal);
+}
+
+#[test]
+fn compares_decoded_arrow_and_hdf5_column_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let arrow_left = arrow_file(&1i64.to_le_bytes());
+    let arrow_right = arrow_file(&2i64.to_le_bytes());
+    let (left, right) = write_pair(
+        dir.path(),
+        "left.arrow",
+        &arrow_left,
+        "right.arrow",
+        &arrow_right,
+    );
+    let report = engine().compare(&left, &right).unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    assert!(report.warnings.is_empty());
+    match &report.root.body {
+        DiffBody::Structured(diff) => {
+            assert_eq!(diff.format, "arrow-ipc");
+            assert!(diff.changes.iter().any(|change| {
+                change.path.contains("columns[0].values")
+                    && change.left == Some(serde_json::json!(1))
+                    && change.right == Some(serde_json::json!(2))
+            }));
+        }
+        other => panic!("expected structured arrow diff, got {other:?}"),
+    }
+    let equal = engine().compare(&left, &left).unwrap();
+    assert_eq!(equal.status, DiffStatus::Equal);
+
+    let hdf5_left = hdf5_compact_i32_dataset(11);
+    let hdf5_right = hdf5_compact_i32_dataset(22);
+    let (left, right) = write_pair(
+        dir.path(),
+        "left-dataset.h5",
+        &hdf5_left,
+        "right-dataset.h5",
+        &hdf5_right,
+    );
+    let report = engine().compare(&left, &right).unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    assert!(report.warnings.is_empty());
+    match &report.root.body {
+        DiffBody::Structured(diff) => {
+            assert_eq!(diff.format, "hdf5");
+            assert!(diff.changes.iter().any(|change| {
+                change.path.contains("dataset_data.values")
+                    && change.left == Some(serde_json::json!(11))
+                    && change.right == Some(serde_json::json!(22))
+            }));
+        }
+        other => panic!("expected structured hdf5 diff, got {other:?}"),
+    }
+    let equal = engine().compare(&left, &left).unwrap();
+    assert_eq!(equal.status, DiffStatus::Equal);
 }
 
 #[test]

@@ -1,9 +1,11 @@
-//! Bounded parser for Apache Arrow IPC file and stream metadata.
+//! Bounded parser for Apache Arrow IPC file and stream metadata and columns.
 //!
 //! The parser reads the FlatBuffers `Footer`/`Schema`/`RecordBatch`/
-//! `DictionaryBatch` metadata without decoding column values. Record batch
-//! and dictionary body payloads are covered by SHA-256 digests so data changes
-//! remain visible to semantic comparison while keeping work bounded.
+//! `DictionaryBatch` metadata and decodes bounded prefix samples of flat
+//! record-batch column values (primitive, binary/string, bool, decimal and
+//! temporal types). Record batch and dictionary body payloads remain covered
+//! by SHA-256 digests, nested/dictionary-encoded columns are summarized
+//! without decoding, and all work is bounded and deterministic.
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,10 @@ const MAX_STRING_BYTES: usize = 1024 * 1024;
 const MAX_NODES_PER_BATCH: usize = 16_384;
 const MAX_BUFFERS_PER_BATCH: usize = 16_384;
 const MAX_METADATA_PAIRS: usize = 4096;
+const MAX_DECODED_ROWS_PER_BATCH: usize = 1024;
+const MAX_DECODED_VALUES_PER_BATCH: usize = 16_384;
+const MAX_DECODED_COLUMNS: usize = 256;
+const MAX_DECODED_VALUE_BYTES: usize = 256;
 
 /// Detection helper for the Arrow IPC file magic (`ARROW1` followed by the
 /// two alignment padding bytes).
@@ -661,6 +667,826 @@ fn parse_schema(fb: &Fb<'_>, pos: usize, state: &mut ParseState) -> Result<Value
     Ok(Value::Object(object))
 }
 
+fn column_type_parts(field: &Value) -> (u8, String) {
+    let ty = field.get("type");
+    let type_id = ty
+        .and_then(|value| value.get("type_id"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u8::try_from(value).ok())
+        .unwrap_or(0);
+    let type_name = ty
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    (type_id, type_name)
+}
+
+fn column_layout_counts(field: &Value) -> Option<(usize, usize)> {
+    if field.get("dictionary").is_some() {
+        return Some((1, 2));
+    }
+    let type_id = column_type_parts(field).0;
+    let ty = field.get("type")?;
+    match type_id {
+        1 => Some((1, 0)),
+        2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 18 => Some((1, 2)),
+        4 | 5 | 19 | 20 => Some((1, 3)),
+        12 | 21 | 17 => {
+            let children = field
+                .get("children")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if children.len() != 1 {
+                return None;
+            }
+            let (nodes, buffers) = column_layout_counts(&children[0])?;
+            Some((nodes.checked_add(1)?, buffers.checked_add(2)?))
+        }
+        16 => {
+            let children = field
+                .get("children")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if children.len() != 1 {
+                return None;
+            }
+            let (nodes, buffers) = column_layout_counts(&children[0])?;
+            Some((nodes.checked_add(1)?, buffers.checked_add(1)?))
+        }
+        13 => {
+            let (nodes, buffers) = column_children_counts(field)?;
+            Some((nodes.checked_add(1)?, buffers.checked_add(1)?))
+        }
+        14 => {
+            let dense = ty.get("mode").and_then(Value::as_str) == Some("dense");
+            let (nodes, buffers) = column_children_counts(field)?;
+            Some((
+                nodes.checked_add(1)?,
+                buffers.checked_add(if dense { 2 } else { 1 })?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn column_children_counts(field: &Value) -> Option<(usize, usize)> {
+    let children = field
+        .get("children")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut nodes = 0usize;
+    let mut buffers = 0usize;
+    for child in children {
+        let (child_nodes, child_buffers) = column_layout_counts(child)?;
+        nodes = nodes.checked_add(child_nodes)?;
+        buffers = buffers.checked_add(child_buffers)?;
+    }
+    Some((nodes, buffers))
+}
+
+fn column_summary(field: &Value, node: Option<&Value>, reason: &str) -> Value {
+    let (type_id, type_name) = column_type_parts(field);
+    let mut object = Map::new();
+    object.insert(
+        "name".to_string(),
+        Value::String(
+            field
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+    );
+    object.insert("type".to_string(), Value::String(type_name));
+    object.insert("type_id".to_string(), Value::from(type_id));
+    object.insert("decoded".to_string(), Value::Bool(false));
+    object.insert("reason".to_string(), Value::String(reason.to_string()));
+    if let Some(node) = node {
+        if let Some(length) = node.get("length") {
+            object.insert("length".to_string(), length.clone());
+        }
+        if let Some(null_count) = node.get("null_count") {
+            object.insert("null_count".to_string(), null_count.clone());
+        }
+    }
+    if let Some(dictionary) = field.get("dictionary") {
+        if let Some(id) = dictionary.get("id") {
+            object.insert("dictionary_id".to_string(), id.clone());
+        }
+        object.insert("dictionary".to_string(), dictionary.clone());
+    }
+    Value::Object(object)
+}
+
+fn read_column_buffer<'a>(body: &'a [u8], buffer: &Value) -> Result<&'a [u8], String> {
+    let offset = buffer
+        .get("offset")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Arrow IPC: missing column buffer offset".to_string())?;
+    let length = buffer
+        .get("length")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Arrow IPC: missing column buffer length".to_string())?;
+    if offset < 0 || length < 0 {
+        return Err("Arrow IPC: negative column buffer offset or length".to_string());
+    }
+    let offset = usize::try_from(offset)
+        .map_err(|_| "Arrow IPC: column buffer offset exceeds address space".to_string())?;
+    let length = usize::try_from(length)
+        .map_err(|_| "Arrow IPC: column buffer length exceeds address space".to_string())?;
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| "Arrow IPC: column buffer range overflow".to_string())?;
+    body.get(offset..end)
+        .ok_or_else(|| "Arrow IPC: column buffer extends past body".to_string())
+}
+
+fn read_column_uint(
+    bytes: &[u8],
+    offset: usize,
+    width: usize,
+    big_endian: bool,
+) -> Result<u64, String> {
+    let end = offset
+        .checked_add(width)
+        .ok_or_else(|| "Arrow IPC: column read overflow".to_string())?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| "Arrow IPC: column data is truncated".to_string())?;
+    let mut value = 0u64;
+    if big_endian {
+        for byte in slice {
+            value = (value << 8) | u64::from(*byte);
+        }
+    } else {
+        for (index, byte) in slice.iter().enumerate() {
+            value |= u64::from(*byte) << (index * 8);
+        }
+    }
+    Ok(value)
+}
+
+fn read_column_signed(
+    bytes: &[u8],
+    offset: usize,
+    width: usize,
+    big_endian: bool,
+) -> Result<i64, String> {
+    let value = read_column_uint(bytes, offset, width, big_endian)?;
+    let shift = 64usize.saturating_sub(width.saturating_mul(8));
+    Ok(((value << shift) as i64) >> shift)
+}
+
+fn arrow_float_value(value: f64) -> Value {
+    if value.is_nan() {
+        json!({"$float": "nan"})
+    } else if value.is_infinite() {
+        if value.is_sign_negative() {
+            json!({"$float": "-inf"})
+        } else {
+            json!({"$float": "inf"})
+        }
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn half_bits_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = bits & 0x03ff;
+    match exponent {
+        0 => {
+            if mantissa == 0 {
+                sign * 0.0
+            } else {
+                sign * f64::from(mantissa) * 2f64.powi(-24)
+            }
+        }
+        0x1f => {
+            if mantissa == 0 {
+                sign * f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        _ => sign * (1.0 + f64::from(mantissa) / 1024.0) * 2f64.powi(i32::from(exponent) - 15),
+    }
+}
+
+fn format_decimal(unscaled: i128, scale: i32) -> Result<String, String> {
+    if !(-64..=64).contains(&scale) {
+        return Err(format!("Arrow IPC: decimal scale {scale} exceeds limit"));
+    }
+    let negative = unscaled < 0;
+    let digits = unscaled.unsigned_abs().to_string();
+    let sign = if negative { "-" } else { "" };
+    if scale <= 0 {
+        let zeros = (-scale) as usize;
+        let mut output = String::with_capacity(sign.len() + digits.len() + zeros);
+        output.push_str(sign);
+        output.push_str(&digits);
+        for _ in 0..zeros {
+            output.push('0');
+        }
+        return Ok(output);
+    }
+    let scale = scale as usize;
+    let mut output = String::new();
+    output.push_str(sign);
+    if digits.len() <= scale {
+        output.push_str("0.");
+        for _ in 0..(scale - digits.len()) {
+            output.push('0');
+        }
+        output.push_str(&digits);
+    } else {
+        let split = digits.len() - scale;
+        output.push_str(&digits[..split]);
+        output.push('.');
+        output.push_str(&digits[split..]);
+    }
+    Ok(output)
+}
+
+fn validity_bit(bits: &[u8], row: usize, null_count: i64) -> Result<bool, String> {
+    if bits.is_empty() {
+        if null_count > 0 {
+            return Err("Arrow IPC: null_count is non-zero without a validity bitmap".to_string());
+        }
+        return Ok(true);
+    }
+    let byte = bits
+        .get(row / 8)
+        .ok_or_else(|| "Arrow IPC: validity bitmap is too short".to_string())?;
+    Ok((byte >> (row % 8)) & 1 != 0)
+}
+
+fn truncate_bytes_for_json(bytes: &[u8]) -> (&[u8], bool) {
+    if bytes.len() > MAX_DECODED_VALUE_BYTES {
+        (&bytes[..MAX_DECODED_VALUE_BYTES], true)
+    } else {
+        (bytes, false)
+    }
+}
+
+fn validate_validity_length(validity: &[u8], rows: usize) -> Result<(), String> {
+    if validity.is_empty() {
+        return Ok(());
+    }
+    let needed = rows
+        .checked_add(7)
+        .map(|value| value / 8)
+        .ok_or_else(|| "Arrow IPC: row count overflow".to_string())?;
+    if validity.len() < needed {
+        return Err(format!(
+            "Arrow IPC: validity bitmap length {} is smaller than required {needed}",
+            validity.len()
+        ));
+    }
+    Ok(())
+}
+
+fn flat_type_supported(type_id: u8) -> bool {
+    matches!(
+        type_id,
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 15 | 18 | 19 | 20
+    )
+}
+
+fn decode_flat_column(
+    field: &Value,
+    node: &Value,
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    max_rows: usize,
+) -> Result<Value, String> {
+    let ty = field
+        .get("type")
+        .ok_or_else(|| "Arrow IPC: schema field is missing type".to_string())?;
+    let (type_id, type_name) = column_type_parts(field);
+    let total_i64 = node
+        .get("length")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Arrow IPC: field node is missing length".to_string())?;
+    if total_i64 < 0 {
+        return Err("Arrow IPC: negative field node length".to_string());
+    }
+    let total = usize::try_from(total_i64)
+        .map_err(|_| "Arrow IPC: field node length exceeds address space".to_string())?;
+    let null_count = node.get("null_count").and_then(Value::as_i64).unwrap_or(0);
+    let limit = total.min(max_rows);
+    let mut values: Vec<Value> = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let truncated = limit < total;
+    let mut value_truncated = false;
+    let mut encoding: Option<&'static str> = None;
+    let mut validity_present = true;
+
+    if type_id == 1 {
+        values = vec![Value::Null; limit];
+        nulls_decoded = limit;
+        validity_present = false;
+    } else if matches!(type_id, 4 | 5 | 19 | 20) {
+        if buffers.len() < 3 {
+            return Err("Arrow IPC: binary/string column requires three buffers".to_string());
+        }
+        let validity = read_column_buffer(body, &buffers[0])?;
+        let offsets = read_column_buffer(body, &buffers[1])?;
+        let data = read_column_buffer(body, &buffers[2])?;
+        validate_validity_length(validity, total)?;
+        let offset_width = if matches!(type_id, 19 | 20) {
+            8usize
+        } else {
+            4usize
+        };
+        let offset_bytes = total
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(offset_width))
+            .ok_or_else(|| "Arrow IPC: offsets buffer size overflow".to_string())?;
+        if offsets.len() < offset_bytes {
+            return Err("Arrow IPC: offsets buffer is truncated".to_string());
+        }
+        let is_utf8 = matches!(type_id, 5 | 20);
+        if !is_utf8 {
+            encoding = Some("hex");
+        }
+        for row in 0..limit {
+            if !validity_bit(validity, row, null_count)? {
+                nulls_decoded += 1;
+                values.push(Value::Null);
+                continue;
+            }
+            let start_pos = row
+                .checked_mul(offset_width)
+                .ok_or_else(|| "Arrow IPC: offset position overflow".to_string())?;
+            let end_pos = row
+                .checked_add(1)
+                .and_then(|next| next.checked_mul(offset_width))
+                .ok_or_else(|| "Arrow IPC: offset position overflow".to_string())?;
+            let start = usize::try_from(read_column_uint(
+                offsets,
+                start_pos,
+                offset_width,
+                big_endian,
+            )?)
+            .map_err(|_| "Arrow IPC: offset exceeds address space".to_string())?;
+            let end = usize::try_from(read_column_uint(
+                offsets,
+                end_pos,
+                offset_width,
+                big_endian,
+            )?)
+            .map_err(|_| "Arrow IPC: offset exceeds address space".to_string())?;
+            if start > end || end > data.len() {
+                return Err(format!(
+                    "Arrow IPC: invalid string/binary offsets [{start}, {end}) for row {row}"
+                ));
+            }
+            let slice = &data[start..end];
+            let (limited, cut) = truncate_bytes_for_json(slice);
+            if cut {
+                value_truncated = true;
+            }
+            if is_utf8 {
+                let text = String::from_utf8_lossy(limited).into_owned();
+                values.push(Value::String(text));
+            } else {
+                values.push(Value::String(hex_lower(limited)));
+            }
+        }
+    } else {
+        if buffers.len() < 2 {
+            return Err("Arrow IPC: column requires validity and data buffers".to_string());
+        }
+        let validity = read_column_buffer(body, &buffers[0])?;
+        let data = read_column_buffer(body, &buffers[1])?;
+        validate_validity_length(validity, total)?;
+        match type_id {
+            2 => {
+                let bit_width = ty.get("bit_width").and_then(Value::as_i64).unwrap_or(0);
+                let width = match bit_width {
+                    8 => 1usize,
+                    16 => 2,
+                    32 => 4,
+                    64 => 8,
+                    other => {
+                        return Err(format!("Arrow IPC: unsupported integer bit width {other}"));
+                    }
+                };
+                let signed = ty.get("signed").and_then(Value::as_bool).unwrap_or(false);
+                let required = total
+                    .checked_mul(width)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: integer data buffer is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    if signed {
+                        values.push(Value::from(read_column_signed(
+                            data, offset, width, big_endian,
+                        )?));
+                    } else {
+                        values.push(Value::from(read_column_uint(
+                            data, offset, width, big_endian,
+                        )?));
+                    }
+                }
+            }
+            3 => {
+                let precision = ty
+                    .get("precision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("double");
+                let width = match precision {
+                    "half" => 2usize,
+                    "single" => 4,
+                    "double" => 8,
+                    other => {
+                        return Err(format!("Arrow IPC: unsupported floating precision {other}"));
+                    }
+                };
+                let required = total
+                    .checked_mul(width)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: floating data buffer is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    let value = match width {
+                        2 => {
+                            let bits = read_column_uint(data, offset, 2, big_endian)? as u16;
+                            half_bits_to_f64(bits)
+                        }
+                        4 => {
+                            let bits = read_column_uint(data, offset, 4, big_endian)? as u32;
+                            f64::from(f32::from_bits(bits))
+                        }
+                        _ => {
+                            let bits = read_column_uint(data, offset, 8, big_endian)?;
+                            f64::from_bits(bits)
+                        }
+                    };
+                    values.push(arrow_float_value(value));
+                }
+            }
+            6 => {
+                let needed = total
+                    .checked_add(7)
+                    .map(|value| value / 8)
+                    .ok_or_else(|| "Arrow IPC: boolean bitmap overflow".to_string())?;
+                if data.len() < needed {
+                    return Err("Arrow IPC: boolean data bitmap is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let byte = data
+                        .get(row / 8)
+                        .ok_or_else(|| "Arrow IPC: boolean data bitmap is truncated".to_string())?;
+                    values.push(Value::Bool((byte >> (row % 8)) & 1 != 0));
+                }
+            }
+            15 => {
+                let byte_width = ty.get("byte_width").and_then(Value::as_i64).unwrap_or(-1);
+                if byte_width < 0 {
+                    return Err("Arrow IPC: invalid fixed-size binary width".to_string());
+                }
+                let width = usize::try_from(byte_width).map_err(|_| {
+                    "Arrow IPC: fixed-size binary width exceeds address space".to_string()
+                })?;
+                let required = total
+                    .checked_mul(width)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: fixed-size binary data buffer is truncated".to_string());
+                }
+                encoding = Some("hex");
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    let end = offset
+                        .checked_add(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    let slice = data
+                        .get(offset..end)
+                        .ok_or_else(|| "Arrow IPC: data is truncated".to_string())?;
+                    let (limited, cut) = truncate_bytes_for_json(slice);
+                    if cut {
+                        value_truncated = true;
+                    }
+                    values.push(Value::String(hex_lower(limited)));
+                }
+            }
+            7 => {
+                let bit_width = ty.get("bit_width").and_then(Value::as_i64).unwrap_or(128);
+                if bit_width != 128 {
+                    return Err(format!(
+                        "Arrow IPC: decimal bit width {bit_width} is not decoded"
+                    ));
+                }
+                let scale = ty
+                    .get("scale")
+                    .and_then(Value::as_i64)
+                    .and_then(|value| i32::try_from(value).ok())
+                    .unwrap_or(0);
+                let required = total
+                    .checked_mul(16)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: decimal data buffer is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(16)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    let low = read_column_uint(data, offset, 8, big_endian)?;
+                    let high = read_column_uint(data, offset + 8, 8, big_endian)?;
+                    let bits = if big_endian {
+                        ((low as u128) << 64) | u128::from(high)
+                    } else {
+                        (u128::from(high) << 64) | u128::from(low)
+                    };
+                    values.push(Value::String(format_decimal(bits as i128, scale)?));
+                }
+            }
+            8 => {
+                let width = if ty.get("unit").and_then(Value::as_str) == Some("day") {
+                    4usize
+                } else {
+                    8usize
+                };
+                let required = total
+                    .checked_mul(width)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: date data buffer is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    values.push(Value::from(read_column_signed(
+                        data, offset, width, big_endian,
+                    )?));
+                }
+            }
+            9 => {
+                let bit_width = ty.get("bit_width").and_then(Value::as_i64).unwrap_or(32);
+                let width = match bit_width {
+                    32 => 4usize,
+                    64 => 8,
+                    other => {
+                        return Err(format!("Arrow IPC: unsupported time bit width {other}"));
+                    }
+                };
+                let required = total
+                    .checked_mul(width)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: time data buffer is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    values.push(Value::from(read_column_signed(
+                        data, offset, width, big_endian,
+                    )?));
+                }
+            }
+            10 | 18 => {
+                let required = total
+                    .checked_mul(8)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err(
+                        "Arrow IPC: timestamp/duration data buffer is truncated".to_string()
+                    );
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(8)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    values.push(Value::from(read_column_signed(
+                        data, offset, 8, big_endian,
+                    )?));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Arrow IPC: unsupported type id {other} for value decoding"
+                ));
+            }
+        }
+    }
+    let decoded_count = values.len();
+    let mut object = Map::new();
+    object.insert(
+        "name".to_string(),
+        Value::String(
+            field
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+    );
+    object.insert("type".to_string(), Value::String(type_name));
+    object.insert("type_id".to_string(), Value::from(type_id));
+    object.insert("decoded".to_string(), Value::Bool(true));
+    object.insert("length".to_string(), Value::from(total as u64));
+    object.insert("null_count".to_string(), Value::from(null_count));
+    object.insert(
+        "decoded_count".to_string(),
+        Value::from(decoded_count as u64),
+    );
+    object.insert(
+        "decoded_null_count".to_string(),
+        Value::from(nulls_decoded as u64),
+    );
+    object.insert(
+        "validity_present".to_string(),
+        Value::Bool(validity_present),
+    );
+    object.insert("values".to_string(), Value::Array(values));
+    if truncated || value_truncated {
+        object.insert("truncated".to_string(), Value::Bool(true));
+    }
+    if limit < total {
+        object.insert("sampled".to_string(), Value::Bool(true));
+    }
+    if let Some(encoding) = encoding {
+        object.insert("encoding".to_string(), Value::String(encoding.to_string()));
+    }
+    Ok(Value::Object(object))
+}
+
+fn decode_record_batch_columns(schema: Option<&Value>, record_batch: &Value, body: &[u8]) -> Value {
+    let Some(schema) = schema else {
+        return Value::Array(Vec::new());
+    };
+    let Some(fields) = schema.get("fields").and_then(Value::as_array) else {
+        return Value::Array(Vec::new());
+    };
+    let big_endian = schema.get("endianness").and_then(Value::as_str) == Some("big");
+    let empty = Vec::new();
+    let nodes = record_batch
+        .get("nodes")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let buffers = record_batch
+        .get("buffers")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let metadata_truncated = record_batch
+        .get("nodes_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || record_batch
+            .get("buffers_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if metadata_truncated {
+        return Value::Array(
+            fields
+                .iter()
+                .map(|field| {
+                    column_summary(field, None, "field node or buffer metadata was truncated")
+                })
+                .collect(),
+        );
+    }
+    let mut columns = Vec::with_capacity(fields.len());
+    let mut node_cursor = 0usize;
+    let mut buffer_cursor = 0usize;
+    let mut value_budget = MAX_DECODED_VALUES_PER_BATCH;
+    let mut layout_blocked = false;
+    for (index, field) in fields.iter().enumerate() {
+        if layout_blocked {
+            columns.push(column_summary(
+                field,
+                None,
+                "column layout could not be aligned after an unsupported type",
+            ));
+            continue;
+        }
+        let Some((node_count, buffer_count)) = column_layout_counts(field) else {
+            columns.push(column_summary(field, None, "unsupported type layout"));
+            layout_blocked = true;
+            continue;
+        };
+        let node = nodes.get(node_cursor);
+        let node_end = node_cursor.checked_add(node_count);
+        let buffer_end = buffer_cursor.checked_add(buffer_count);
+        let nodes_ok = node_end.is_some_and(|end| end <= nodes.len());
+        let buffers_ok = buffer_end.is_some_and(|end| end <= buffers.len());
+        let column = if !nodes_ok || !buffers_ok {
+            column_summary(field, node, "missing field node or buffer metadata")
+        } else if field.get("dictionary").is_some() {
+            column_summary(field, node, "dictionary-encoded column (digest retained)")
+        } else if index >= MAX_DECODED_COLUMNS {
+            column_summary(field, node, "column decode limit reached")
+        } else if value_budget == 0 {
+            column_summary(field, node, "value budget exhausted")
+        } else {
+            let (type_id, _) = column_type_parts(field);
+            if !flat_type_supported(type_id) {
+                column_summary(field, node, "nested or unsupported type not decoded")
+            } else {
+                let max_rows = value_budget.min(MAX_DECODED_ROWS_PER_BATCH);
+                let node_value = &nodes[node_cursor];
+                let column_buffers = match buffer_end {
+                    Some(end) => buffers.get(buffer_cursor..end).unwrap_or(&[]),
+                    None => &[],
+                };
+                match decode_flat_column(
+                    field,
+                    node_value,
+                    column_buffers,
+                    body,
+                    big_endian,
+                    max_rows,
+                ) {
+                    Ok(column) => {
+                        let decoded = column
+                            .get("decoded_count")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        value_budget = value_budget.saturating_sub(decoded);
+                        column
+                    }
+                    Err(error) => {
+                        let mut summary =
+                            column_summary(field, node, "column value decoding failed");
+                        if let Value::Object(object) = &mut summary {
+                            object.insert("error".to_string(), Value::String(error));
+                        }
+                        summary
+                    }
+                }
+            }
+        };
+        columns.push(column);
+        node_cursor = node_end.unwrap_or(node_cursor);
+        buffer_cursor = buffer_end.unwrap_or(buffer_cursor);
+    }
+    Value::Array(columns)
+}
+
 fn parse_record_batch(fb: &Fb<'_>, pos: usize) -> Result<Value, String> {
     let length = fb.scalar_i64(pos, 0, 0)?;
     if length < 0 {
@@ -865,19 +1691,20 @@ fn align8(value: usize) -> Result<usize, String> {
         .ok_or_else(|| "Arrow IPC: alignment overflow".to_string())
 }
 
-struct Encapsulated {
+struct Encapsulated<'a> {
     message: MessageInfo,
     body_start: usize,
+    body: &'a [u8],
     body_sha256: String,
     consumed: usize,
 }
 
-fn read_encapsulated(
-    data: &[u8],
+fn read_encapsulated<'a>(
+    data: &'a [u8],
     offset: usize,
     expected_metadata_length: Option<usize>,
     state: &mut ParseState,
-) -> Result<Option<Encapsulated>, String> {
+) -> Result<Option<Encapsulated<'a>>, String> {
     let mut cursor = offset;
     if cursor.checked_add(4).is_none_or(|end| end > data.len()) {
         return Err("Arrow IPC: truncated message prefix".to_string());
@@ -961,6 +1788,7 @@ fn read_encapsulated(
     Ok(Some(Encapsulated {
         message,
         body_start,
+        body,
         body_sha256,
         consumed,
     }))
@@ -1010,6 +1838,7 @@ fn parse_block_message(
     data: &[u8],
     block: &Value,
     expected_kind: u8,
+    schema: Option<&Value>,
     state: &mut ParseState,
 ) -> Result<Value, String> {
     let offset = block_field_i64(block, "offset")?;
@@ -1055,6 +1884,8 @@ fn parse_block_message(
     );
     result.insert("header".to_string(), encapsulated.message.header);
     if let Some(record_batch) = encapsulated.message.record_batch {
+        let columns = decode_record_batch_columns(schema, &record_batch, encapsulated.body);
+        result.insert("columns".to_string(), columns);
         result.insert("record_batch".to_string(), record_batch);
     }
     if let Some(dictionary_batch) = encapsulated.message.dictionary_batch {
@@ -1080,7 +1911,7 @@ fn total_record_rows(batches: &[Value]) -> Result<u64, String> {
 }
 
 /// Parse an Arrow IPC file (`ARROW1` magic at both ends) into deterministic
-/// JSON metadata. Does not decode column values; body payloads are hashed.
+/// JSON metadata with bounded flat column value samples and body digests.
 pub fn parse_arrow_ipc(bytes: &[u8]) -> Result<Value, String> {
     if bytes.len() >= 10 && &bytes[bytes.len() - 6..] == b"ARROW1" {
         parse_arrow_file(bytes)
@@ -1138,11 +1969,17 @@ fn parse_arrow_file(bytes: &[u8]) -> Result<Value, String> {
     }
     let mut dictionaries = Vec::with_capacity(dictionary_blocks.len());
     for block in &dictionary_blocks {
-        dictionaries.push(parse_block_message(bytes, block, 2, &mut state)?);
+        dictionaries.push(parse_block_message(bytes, block, 2, None, &mut state)?);
     }
     let mut record_batches = Vec::with_capacity(record_blocks.len());
     for block in &record_blocks {
-        record_batches.push(parse_block_message(bytes, block, 3, &mut state)?);
+        record_batches.push(parse_block_message(
+            bytes,
+            block,
+            3,
+            Some(&schema),
+            &mut state,
+        )?);
     }
     let total_rows = total_record_rows(&record_batches)?;
     let dictionary_ids: Vec<Value> = dictionaries
@@ -1220,6 +2057,7 @@ fn parse_arrow_stream(bytes: &[u8]) -> Result<Value, String> {
     let mut record_batch_count = 0usize;
     let mut dictionary_ids = Vec::new();
     let mut saw_eos = false;
+    let mut schema_value: Option<Value> = None;
     while offset < bytes.len() {
         if messages.len() >= MAX_MESSAGES {
             return Err(format!(
@@ -1233,7 +2071,10 @@ fn parse_arrow_stream(bytes: &[u8]) -> Result<Value, String> {
         };
         let message = &encapsulated.message;
         match message.header_type {
-            1 => schema_messages += 1,
+            1 => {
+                schema_messages += 1;
+                schema_value = Some(message.header.clone());
+            }
             2 => {
                 dictionary_count += 1;
                 if let Some(id) = encapsulated
@@ -1284,6 +2125,10 @@ fn parse_arrow_stream(bytes: &[u8]) -> Result<Value, String> {
         );
         entry.insert("header".to_string(), message.header.clone());
         if let Some(record_batch) = &message.record_batch {
+            entry.insert(
+                "columns".to_string(),
+                decode_record_batch_columns(schema_value.as_ref(), record_batch, encapsulated.body),
+            );
             entry.insert("record_batch".to_string(), record_batch.clone());
         }
         if let Some(dictionary_batch) = &message.dictionary_batch {

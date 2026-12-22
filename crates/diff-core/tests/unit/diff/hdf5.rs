@@ -296,3 +296,365 @@ fn rejects_continuation_cycles_and_bad_signatures() {
     file.extend_from_slice(&block);
     assert!(parse_hdf5(&file).is_err());
 }
+
+fn datatype_fixed_payload_order(signed: bool, size: u32, big_endian: bool) -> Vec<u8> {
+    let flags = u8::from(big_endian) | if signed { 0x08 } else { 0 };
+    let mut data = vec![0x10u8, flags, 0, 0];
+    data.extend_from_slice(&size.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&(size as u16 * 8).to_le_bytes());
+    data
+}
+
+fn datatype_fixed_order(signed: bool, size: u32, big_endian: bool) -> Vec<u8> {
+    message_v2(3, &datatype_fixed_payload_order(signed, size, big_endian))
+}
+
+fn datatype_float(size: u32, big_endian: bool) -> Vec<u8> {
+    let mut data = vec![0x11u8, u8::from(big_endian), 0, 0];
+    data.extend_from_slice(&size.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&(size as u16 * 8).to_le_bytes());
+    data.extend_from_slice(&[23u8, 8, 0, 23]);
+    data.extend_from_slice(&127u32.to_le_bytes());
+    message_v2(3, &data)
+}
+
+fn datatype_bool_enum() -> Vec<u8> {
+    let mut data = vec![0x38u8, 2, 0, 0];
+    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(&datatype_fixed_payload_order(false, 1, false));
+    data.extend_from_slice(b"FALSE\0");
+    data.push(0);
+    data.extend_from_slice(b"TRUE\0");
+    data.push(1);
+    message_v2(3, &data)
+}
+
+fn datatype_compound_v2(size: u32, members: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut data = vec![0x26u8];
+    data.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    data.push(0);
+    data.extend_from_slice(&size.to_le_bytes());
+    for (name, offset, member_type) in members {
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        while !name_bytes.len().is_multiple_of(8) {
+            name_bytes.push(0);
+        }
+        data.extend_from_slice(&name_bytes);
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.extend_from_slice(member_type);
+    }
+    message_v2(3, &data)
+}
+
+fn layout_compact_v3(data: &[u8]) -> Vec<u8> {
+    let mut layout = vec![3u8, 0u8];
+    layout.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    layout.extend_from_slice(data);
+    message_v2(8, &layout)
+}
+
+fn layout_contiguous_v3(address: u64, size: u64) -> Vec<u8> {
+    let mut layout = vec![3u8, 1u8];
+    layout.extend_from_slice(&address.to_le_bytes());
+    layout.extend_from_slice(&size.to_le_bytes());
+    message_v2(8, &layout)
+}
+
+fn layout_chunked_v3(address: u64, chunk_dims: &[u32], element_size: u32, indexing: u8) -> Vec<u8> {
+    let mut layout = vec![3u8, 2u8, chunk_dims.len() as u8];
+    layout.extend_from_slice(&address.to_le_bytes());
+    for dim in chunk_dims {
+        layout.extend_from_slice(&dim.to_le_bytes());
+    }
+    layout.extend_from_slice(&element_size.to_le_bytes());
+    layout.push(indexing);
+    layout.extend_from_slice(&[0u8; 4]);
+    message_v2(8, &layout)
+}
+
+fn filter_pipeline_v2(filters: &[(u16, &str, u16, &[u32])]) -> Vec<u8> {
+    let mut data = vec![2u8, filters.len() as u8];
+    for (id, name, flags, client) in filters {
+        data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(&(client.len() as u16).to_le_bytes());
+        data.extend_from_slice(name.as_bytes());
+        for value in *client {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    message_v2(11, &data)
+}
+
+fn file_with_dataset(messages: &[Vec<u8>], payload: Option<(u64, &[u8])>) -> Vec<u8> {
+    let child_addr = 512u64;
+    let child_header = object_header_v2(messages);
+    let root_header = object_header_v2(&[link_info_compact(), link_message("data", child_addr)]);
+    let mut total = child_addr as usize + child_header.len();
+    if let Some((address, bytes)) = payload {
+        total = total.max(address as usize + bytes.len());
+    }
+    let sb = superblock_v2(0, total as u64, 48);
+    let mut file = sb;
+    file.extend_from_slice(&root_header);
+    file.resize(child_addr as usize, 0);
+    file.extend_from_slice(&child_header);
+    if let Some((address, bytes)) = payload {
+        let address = address as usize;
+        let end = address + bytes.len();
+        if file.len() < end {
+            file.resize(end, 0);
+        }
+        file[address..end].copy_from_slice(bytes);
+    }
+    file
+}
+
+fn dataset_header(value: &serde_json::Value) -> &serde_json::Value {
+    &value["root_group"]["objects"][0]["object_header"]
+}
+
+#[test]
+fn decodes_compact_fixed_point_dataset_values() {
+    let mut raw = Vec::new();
+    for value in [1i32, -2, 3] {
+        raw.extend_from_slice(&value.to_le_bytes());
+    }
+    let file = file_with_dataset(
+        &[
+            dataspace_v2(&[3]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+        ],
+        None,
+    );
+    let value = parse_hdf5(&file).expect("valid compact dataset");
+    let header = dataset_header(&value);
+    assert_eq!(header["object_type"], "dataset");
+    assert_eq!(header["data_layout"]["version"], 3);
+    assert_eq!(header["data_layout"]["class"], "compact");
+    assert_eq!(header["data_layout"]["data_size"], 12);
+    assert_eq!(header["data_layout"]["data_decoded"], true);
+    let data = &header["dataset_data"];
+    assert_eq!(data["layout"], "compact");
+    assert_eq!(data["datatype"], "fixed_point");
+    assert_eq!(data["dimensions"], serde_json::json!([3]));
+    assert_eq!(data["element_count"], 3);
+    assert_eq!(data["element_size"], 4);
+    assert_eq!(data["byte_length"], 12);
+    assert_eq!(data["decoded_count"], 3);
+    assert_eq!(data["values"], serde_json::json!([1, -2, 3]));
+    assert_eq!(data["data_sha256"], Value::String(sha256_hex(&raw)));
+    assert!(data.get("sampled").is_none());
+    assert!(data.get("truncated").is_none());
+}
+
+#[test]
+fn decodes_contiguous_nd_big_endian_and_scalar_float_values() {
+    let mut raw = Vec::new();
+    for value in [1i16, -2, 300, -400] {
+        raw.extend_from_slice(&value.to_be_bytes());
+    }
+    let file = file_with_dataset(
+        &[
+            dataspace_v2(&[2, 2]),
+            datatype_fixed_order(true, 2, true),
+            layout_contiguous_v3(1024, raw.len() as u64),
+        ],
+        Some((1024, &raw)),
+    );
+    let value = parse_hdf5(&file).expect("valid contiguous dataset");
+    let header = dataset_header(&value);
+    assert_eq!(header["data_layout"]["class"], "contiguous");
+    assert_eq!(header["data_layout"]["address"], 1024);
+    assert_eq!(header["data_layout"]["size"], 8);
+    let data = &header["dataset_data"];
+    assert_eq!(data["layout"], "contiguous");
+    assert_eq!(data["dimensions"], serde_json::json!([2, 2]));
+    assert_eq!(data["values"], serde_json::json!([1, -2, 300, -400]));
+    assert_eq!(data["data_sha256"], Value::String(sha256_hex(&raw)));
+
+    let scalar_file = file_with_dataset(
+        &[
+            dataspace_v2(&[]),
+            datatype_float(4, true),
+            layout_compact_v3(&2.5f32.to_be_bytes()),
+        ],
+        None,
+    );
+    let scalar_value = parse_hdf5(&scalar_file).expect("valid scalar dataset");
+    let scalar = &dataset_header(&scalar_value)["dataset_data"];
+    assert_eq!(scalar["rank"], 0);
+    assert_eq!(scalar["dimensions"], serde_json::json!([]));
+    assert_eq!(scalar["element_count"], 1);
+    assert_eq!(scalar["values"], serde_json::json!([2.5]));
+}
+
+#[test]
+fn decodes_string_enum_bool_and_compound_datasets() {
+    let string_file = file_with_dataset(
+        &[
+            dataspace_v2(&[2]),
+            datatype_string(),
+            layout_compact_v3(b"abc\0\0\0\0\0def\0\0\0\0\0"),
+        ],
+        None,
+    );
+    let string_value = parse_hdf5(&string_file).expect("valid string dataset");
+    let string_data = &dataset_header(&string_value)["dataset_data"];
+    assert_eq!(string_data["values"], serde_json::json!(["abc", "def"]));
+
+    let enum_file = file_with_dataset(
+        &[
+            dataspace_v2(&[3]),
+            datatype_bool_enum(),
+            layout_compact_v3(&[0, 1, 1]),
+        ],
+        None,
+    );
+    let enum_value = parse_hdf5(&enum_file).expect("valid enum dataset");
+    let enum_header = dataset_header(&enum_value);
+    assert_eq!(enum_header["datatype"]["class"], "enumerated");
+    assert_eq!(enum_header["datatype"]["logical"], "bool");
+    assert_eq!(enum_header["datatype"]["member_count"], 2);
+    assert_eq!(enum_header["datatype"]["members"][0]["name"], "FALSE");
+    assert_eq!(enum_header["datatype"]["members"][1]["name"], "TRUE");
+    assert_eq!(
+        enum_header["dataset_data"]["values"],
+        serde_json::json!([false, true, true])
+    );
+
+    let compound_file = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_compound_v2(
+                8,
+                &[
+                    ("a", 0, datatype_fixed_payload_order(true, 4, false)),
+                    ("b", 4, datatype_fixed_payload_order(false, 2, false)),
+                ],
+            ),
+            layout_compact_v3(&[7, 0, 0, 0, 9, 0, 0, 0]),
+        ],
+        None,
+    );
+    let compound_value = parse_hdf5(&compound_file).expect("valid compound dataset");
+    let compound_header = dataset_header(&compound_value);
+    assert_eq!(compound_header["datatype"]["class"], "compound");
+    assert_eq!(compound_header["datatype"]["member_count"], 2);
+    assert_eq!(compound_header["datatype"]["members"][0]["name"], "a");
+    assert_eq!(compound_header["datatype"]["members"][1]["name"], "b");
+    assert_eq!(
+        compound_header["dataset_data"]["values"],
+        serde_json::json!([{"a": 7, "b": 9}])
+    );
+}
+
+#[test]
+fn samples_large_datasets_and_reports_filters_and_chunked_layout() {
+    let rows = 70_000usize;
+    let mut raw = Vec::with_capacity(rows * 4);
+    for index in 0..rows {
+        raw.extend_from_slice(&(index as i32).to_le_bytes());
+    }
+    let file = file_with_dataset(
+        &[
+            dataspace_v2(&[rows as u64]),
+            datatype_fixed(true, 4),
+            layout_contiguous_v3(1024, raw.len() as u64),
+        ],
+        Some((1024, &raw)),
+    );
+    let value = parse_hdf5(&file).expect("valid large dataset");
+    let data = &dataset_header(&value)["dataset_data"];
+    assert_eq!(data["layout"], "contiguous");
+    assert_eq!(data["element_count"], rows);
+    assert_eq!(data["decoded_count"], 32);
+    assert_eq!(data["sampled"], true);
+    assert_eq!(data["truncated"], true);
+    let values = data["values"].as_array().expect("sample values");
+    assert_eq!(values.len(), 32);
+    assert_eq!(values[0], 0);
+    assert_eq!(values[31], 31);
+    assert_eq!(data["sample_statistics"]["sample_size"], 32);
+    assert_eq!(data["sample_statistics"]["numeric_count"], 32);
+    assert_eq!(data["sample_statistics"]["min"], 0);
+    assert_eq!(data["sample_statistics"]["max"], 31);
+    assert_eq!(data["sample_statistics"]["mean"], 15.5);
+    assert_eq!(data["data_sha256"], Value::String(sha256_hex(&raw)));
+
+    let filtered = file_with_dataset(
+        &[
+            dataspace_v2(&[2]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&[1, 0, 0, 0, 2, 0, 0, 0]),
+            filter_pipeline_v2(&[(1, "deflate", 1, &[6]), (2, "shuffle", 0, &[])]),
+        ],
+        None,
+    );
+    let filtered_value = parse_hdf5(&filtered).expect("valid filtered dataset");
+    let filters = &dataset_header(&filtered_value)["filter_pipeline"];
+    assert_eq!(filters["version"], 2);
+    assert_eq!(filters["count"], 2);
+    assert_eq!(filters["filters"][0]["id"], 1);
+    assert_eq!(filters["filters"][0]["name"], "deflate");
+    assert_eq!(filters["filters"][0]["flags"], 1);
+    assert_eq!(filters["filters"][0]["client_data"], serde_json::json!([6]));
+    assert_eq!(filters["filters"][1]["name"], "shuffle");
+
+    let chunked = file_with_dataset(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(2048, &[2], 4, 3),
+        ],
+        None,
+    );
+    let chunked_value = parse_hdf5(&chunked).expect("valid chunked dataset metadata");
+    let chunked_header = dataset_header(&chunked_value);
+    assert_eq!(chunked_header["data_layout"]["class"], "chunked");
+    assert_eq!(chunked_header["data_layout"]["data_decoded"], false);
+    assert_eq!(chunked_header["data_layout"]["address"], 2048);
+    assert_eq!(
+        chunked_header["data_layout"]["chunk_dimensions"],
+        serde_json::json!([2])
+    );
+    assert_eq!(
+        chunked_header["data_layout"]["indexing_type_name"],
+        "fixed_array"
+    );
+    assert!(chunked_header.get("dataset_data").is_none());
+}
+
+#[test]
+fn reports_truncated_dataset_ranges_and_malformed_layouts() {
+    let out_of_range = file_with_dataset(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_contiguous_v3(4096, 16),
+        ],
+        None,
+    );
+    let value = parse_hdf5(&out_of_range).expect("out-of-range dataset data degrades");
+    let header = dataset_header(&value);
+    assert_eq!(header["data_layout"]["address"], 4096);
+    assert!(header["dataset_data"]["error"].as_str().is_some());
+
+    let mut bad_layout = vec![3u8, 0u8];
+    bad_layout.extend_from_slice(&100u16.to_le_bytes());
+    bad_layout.extend_from_slice(&[1, 2, 3, 4]);
+    let malformed = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_fixed(true, 4),
+            message_v2(8, &bad_layout),
+        ],
+        None,
+    );
+    assert!(parse_hdf5(&malformed).is_err());
+}

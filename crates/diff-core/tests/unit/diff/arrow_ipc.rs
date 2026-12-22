@@ -132,8 +132,38 @@ impl Fb {
 
 #[derive(Clone)]
 enum TypeSpec {
-    Int { bits: i32, signed: bool },
+    Int {
+        bits: i32,
+        signed: bool,
+    },
+    Float {
+        precision: i16,
+    },
+    Bool,
     Utf8,
+    Binary,
+    LargeUtf8,
+    FixedSizeBinary {
+        byte_width: i32,
+    },
+    Decimal {
+        precision: i32,
+        scale: i32,
+        bit_width: i32,
+    },
+    Date {
+        unit: i16,
+    },
+    Time {
+        unit: i16,
+        bit_width: i32,
+    },
+    Timestamp {
+        unit: i16,
+    },
+    Interval {
+        unit: i16,
+    },
 }
 
 #[derive(Clone)]
@@ -147,14 +177,39 @@ struct FieldSpec {
 fn add_type(fb: &mut Fb, spec: &TypeSpec) -> Table {
     match spec {
         TypeSpec::Int { bits, signed } => fb.table(&[Cell::I32(*bits), Cell::Bool(*signed)]),
-        TypeSpec::Utf8 => fb.table(&[]),
+        TypeSpec::Float { precision } => fb.table(&[Cell::I16(*precision)]),
+        TypeSpec::Bool | TypeSpec::Utf8 | TypeSpec::Binary | TypeSpec::LargeUtf8 => fb.table(&[]),
+        TypeSpec::FixedSizeBinary { byte_width } => fb.table(&[Cell::I32(*byte_width)]),
+        TypeSpec::Decimal {
+            precision,
+            scale,
+            bit_width,
+        } => fb.table(&[
+            Cell::I32(*precision),
+            Cell::I32(*scale),
+            Cell::I32(*bit_width),
+        ]),
+        TypeSpec::Date { unit } => fb.table(&[Cell::I16(*unit)]),
+        TypeSpec::Time { unit, bit_width } => fb.table(&[Cell::I16(*unit), Cell::I32(*bit_width)]),
+        TypeSpec::Timestamp { unit } => fb.table(&[Cell::I16(*unit)]),
+        TypeSpec::Interval { unit } => fb.table(&[Cell::I16(*unit)]),
     }
 }
 
 fn add_field(fb: &mut Fb, spec: &FieldSpec) -> Table {
     let type_id = match spec.type_spec {
         TypeSpec::Int { .. } => 2u8,
+        TypeSpec::Float { .. } => 3u8,
+        TypeSpec::Binary => 4u8,
         TypeSpec::Utf8 => 5u8,
+        TypeSpec::Bool => 6u8,
+        TypeSpec::Decimal { .. } => 7u8,
+        TypeSpec::Date { .. } => 8u8,
+        TypeSpec::Time { .. } => 9u8,
+        TypeSpec::Timestamp { .. } => 10u8,
+        TypeSpec::Interval { .. } => 11u8,
+        TypeSpec::FixedSizeBinary { .. } => 15u8,
+        TypeSpec::LargeUtf8 => 20u8,
     };
     let field = fb.table(&[
         Cell::Offset,
@@ -354,6 +409,75 @@ fn build_file_with_body(body: &[u8], rows: i64) -> Vec<u8> {
     file
 }
 
+fn build_file(
+    fields: &[FieldSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    body: &[u8],
+) -> Vec<u8> {
+    let meta = build_message(4, 3, body.len() as i64, None, rows, nodes, buffers, fields);
+    let (message, metadata_length) = encapsulate(&meta, body, true);
+    let block_offset = 8i64;
+    let mut file = b"ARROW1\0\0".to_vec();
+    file.extend_from_slice(&message);
+    let footer = build_footer(
+        4,
+        fields,
+        &[],
+        &[(block_offset, metadata_length as i32, body.len() as i64)],
+    );
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"ARROW1");
+    file
+}
+
+fn pad8(bytes: &mut Vec<u8>) {
+    while !bytes.len().is_multiple_of(8) {
+        bytes.push(0);
+    }
+}
+
+struct BodyBuilder {
+    bytes: Vec<u8>,
+    buffers: Vec<(i64, i64)>,
+}
+
+impl BodyBuilder {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            buffers: Vec::new(),
+        }
+    }
+
+    fn buffer(&mut self, data: &[u8]) {
+        pad8(&mut self.bytes);
+        let offset = self.bytes.len() as i64;
+        self.bytes.extend_from_slice(data);
+        self.buffers.push((offset, data.len() as i64));
+    }
+
+    fn empty_buffer(&mut self) {
+        let offset = self.bytes.len() as i64;
+        self.buffers.push((offset, 0));
+    }
+
+    fn finish(self) -> (Vec<(i64, i64)>, Vec<u8>) {
+        (self.buffers, self.bytes)
+    }
+}
+
+fn field(name: &str, nullable: bool, type_spec: TypeSpec) -> FieldSpec {
+    FieldSpec {
+        name: name.to_string(),
+        nullable,
+        type_spec,
+        dictionary: None,
+    }
+}
+
 #[test]
 fn parses_file_schema_record_batch_and_body_digest() {
     let body = [1u8, 2, 3, 4, 5, 6, 7, 8];
@@ -477,4 +601,357 @@ fn rejects_malformed_arrow_inputs_safely() {
     stream.extend_from_slice(&1000u32.to_le_bytes());
     stream.extend_from_slice(&meta);
     assert!(parse_arrow_ipc(&stream).is_err());
+}
+
+#[test]
+fn decodes_primitive_bool_and_utf8_columns() {
+    let fields = vec![
+        field(
+            "id",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field("score", true, TypeSpec::Float { precision: 2 }),
+        field("active", false, TypeSpec::Bool),
+        field("name", true, TypeSpec::Utf8),
+    ];
+    let mut body = BodyBuilder::new();
+    // id: all valid, [1, -2, 3]
+    body.empty_buffer();
+    let mut ints = Vec::new();
+    for value in [1i32, -2, 3] {
+        ints.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&ints);
+    // score: rows 0 and 2 valid, [1.5, null, -2.25]
+    body.buffer(&[0b0000_0101]);
+    let mut floats = Vec::new();
+    for value in [1.5f64, 0.0, -2.25] {
+        floats.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&floats);
+    // active: all valid, [true, false, true]
+    body.empty_buffer();
+    body.buffer(&[0b0000_0101]);
+    // name: rows 0 and 2 valid, ["hi", null, "héllo"]
+    body.buffer(&[0b0000_0101]);
+    let mut offsets = Vec::new();
+    for value in [0i32, 2, 2, 8] {
+        offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&offsets);
+    body.buffer(b"hih\xc3\xa9llo");
+    let (buffers, bytes) = body.finish();
+    let file = build_file(
+        &fields,
+        3,
+        &[(3, 0), (3, 1), (3, 0), (3, 1)],
+        &buffers,
+        &bytes,
+    );
+    let value = parse_arrow_ipc(&file).expect("valid arrow file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns.len(), 4);
+    assert_eq!(columns[0]["decoded"], true);
+    assert_eq!(columns[0]["values"], serde_json::json!([1, -2, 3]));
+    assert_eq!(columns[0]["decoded_count"], 3);
+    assert_eq!(columns[1]["decoded"], true);
+    assert_eq!(columns[1]["values"], serde_json::json!([1.5, null, -2.25]));
+    assert_eq!(columns[1]["decoded_null_count"], 1);
+    assert_eq!(columns[1]["null_count"], 1);
+    assert_eq!(columns[2]["values"], serde_json::json!([true, false, true]));
+    assert_eq!(
+        columns[3]["values"],
+        serde_json::json!(["hi", null, "héllo"])
+    );
+    assert_eq!(
+        value["record_batches"][0]["body_sha256"],
+        hex_lower(&Sha256::digest(&bytes))
+    );
+    // Existing metadata remains intact alongside decoded columns.
+    assert_eq!(value["record_batches"][0]["record_batch"]["length"], 3);
+    assert_eq!(value["summary"]["total_rows"], 3);
+}
+
+#[test]
+fn decodes_binary_decimal_temporal_and_large_utf8_columns() {
+    let fields = vec![
+        field("bin", false, TypeSpec::Binary),
+        field("fixed", false, TypeSpec::FixedSizeBinary { byte_width: 3 }),
+        field(
+            "dec",
+            false,
+            TypeSpec::Decimal {
+                precision: 10,
+                scale: 2,
+                bit_width: 128,
+            },
+        ),
+        field("ts", false, TypeSpec::Timestamp { unit: 1 }),
+        field("dt", false, TypeSpec::Date { unit: 0 }),
+        field(
+            "tm",
+            false,
+            TypeSpec::Time {
+                unit: 1,
+                bit_width: 32,
+            },
+        ),
+        field("large", false, TypeSpec::LargeUtf8),
+    ];
+    let mut body = BodyBuilder::new();
+    // binary: [dead, beef]
+    body.empty_buffer();
+    let mut offsets = Vec::new();
+    for value in [0i32, 2, 4] {
+        offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&offsets);
+    body.buffer(&[0xde, 0xad, 0xbe, 0xef]);
+    // fixed-size binary(3)
+    body.empty_buffer();
+    body.buffer(&[1, 2, 3, 4, 5, 6]);
+    // decimal(10, 2) 128-bit
+    body.empty_buffer();
+    let mut decimals = Vec::new();
+    for value in [-12345i128, 500] {
+        decimals.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&decimals);
+    // timestamp millis
+    body.empty_buffer();
+    let mut timestamps = Vec::new();
+    for value in [1000i64, -5] {
+        timestamps.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&timestamps);
+    // date days
+    body.empty_buffer();
+    let mut dates = Vec::new();
+    for value in [19000i32, 19001] {
+        dates.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&dates);
+    // time32 millis
+    body.empty_buffer();
+    let mut times = Vec::new();
+    for value in [123i32, 456] {
+        times.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&times);
+    // large utf8: ["ab", "é"]
+    body.empty_buffer();
+    let mut large_offsets = Vec::new();
+    for value in [0i64, 2, 4] {
+        large_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&large_offsets);
+    body.buffer(b"ab\xc3\xa9");
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(2, 0); fields.len()];
+    let file = build_file(&fields, 2, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid arrow file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns.len(), fields.len());
+    assert_eq!(columns[0]["values"], serde_json::json!(["dead", "beef"]));
+    assert_eq!(columns[0]["encoding"], "hex");
+    assert_eq!(
+        columns[1]["values"],
+        serde_json::json!(["010203", "040506"])
+    );
+    assert_eq!(columns[1]["encoding"], "hex");
+    assert_eq!(columns[2]["values"], serde_json::json!(["-123.45", "5.00"]));
+    assert_eq!(columns[3]["values"], serde_json::json!([1000, -5]));
+    assert_eq!(columns[4]["values"], serde_json::json!([19000, 19001]));
+    assert_eq!(columns[5]["values"], serde_json::json!([123, 456]));
+    assert_eq!(columns[6]["values"], serde_json::json!(["ab", "é"]));
+}
+
+#[test]
+fn samples_large_batches_and_truncates_long_values() {
+    let fields = vec![field(
+        "value",
+        false,
+        TypeSpec::Int {
+            bits: 32,
+            signed: true,
+        },
+    )];
+    let rows = 1500usize;
+    let mut data = Vec::with_capacity(rows * 4);
+    for index in 0..rows {
+        data.extend_from_slice(&(index as i32).to_le_bytes());
+    }
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    body.buffer(&data);
+    let (buffers, bytes) = body.finish();
+    let file = build_file(&fields, rows as i64, &[(rows as i64, 0)], &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid arrow file");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["length"], 1500);
+    assert_eq!(column["decoded_count"], 1024);
+    assert_eq!(column["truncated"], true);
+    assert_eq!(column["sampled"], true);
+    let values = column["values"].as_array().expect("values");
+    assert_eq!(values.len(), 1024);
+    assert_eq!(values[0], 0);
+    assert_eq!(values[1023], 1023);
+    assert_eq!(
+        value["record_batches"][0]["body_sha256"],
+        hex_lower(&Sha256::digest(&bytes))
+    );
+
+    let long = vec![b'a'; 300];
+    let fields = vec![field("text", false, TypeSpec::Utf8)];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    let mut offsets = Vec::new();
+    offsets.extend_from_slice(&0i32.to_le_bytes());
+    offsets.extend_from_slice(&(long.len() as i32).to_le_bytes());
+    body.buffer(&offsets);
+    body.buffer(&long);
+    let (buffers, bytes) = body.finish();
+    let file = build_file(&fields, 1, &[(1, 0)], &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid long string file");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["truncated"], true);
+    let text = column["values"][0].as_str().expect("string value");
+    assert_eq!(text.len(), MAX_DECODED_VALUE_BYTES);
+}
+
+#[test]
+fn summarizes_dictionary_nested_and_malformed_columns() {
+    let fields = vec![
+        FieldSpec {
+            name: "dict".to_string(),
+            nullable: false,
+            type_spec: TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+            dictionary: Some(5),
+        },
+        field("iv", false, TypeSpec::Interval { unit: 0 }),
+        field(
+            "after",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+    ];
+    let mut body = BodyBuilder::new();
+    // dictionary indices: validity + data
+    body.empty_buffer();
+    body.buffer(&[0u8; 8]);
+    // interval column: validity + data
+    body.empty_buffer();
+    body.buffer(&[0u8; 8]);
+    // trailing int32 column: [11, 22]
+    body.empty_buffer();
+    let mut ints = Vec::new();
+    for value in [11i32, 22] {
+        ints.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&ints);
+    let (buffers, bytes) = body.finish();
+    let file = build_file(&fields, 2, &[(2, 0), (2, 0), (2, 0)], &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid file with summarized columns");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns[0]["decoded"], false);
+    assert_eq!(columns[0]["dictionary_id"], 5);
+    assert!(
+        columns[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("dictionary"))
+    );
+    assert_eq!(columns[1]["decoded"], false);
+    assert!(
+        columns[1]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("unsupported"))
+    );
+    assert_eq!(columns[2]["decoded"], true);
+    assert_eq!(columns[2]["values"], serde_json::json!([11, 22]));
+    assert_eq!(
+        value["record_batches"][0]["body_sha256"],
+        hex_lower(&Sha256::digest(&bytes))
+    );
+
+    // Malformed column buffer (too short for two rows) summarizes safely.
+    let fields = vec![field(
+        "bad",
+        false,
+        TypeSpec::Int {
+            bits: 32,
+            signed: true,
+        },
+    )];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    body.buffer(&[0u8; 4]);
+    let (buffers, bytes) = body.finish();
+    let file = build_file(&fields, 2, &[(2, 0)], &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("malformed column does not fail file");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], false);
+    assert!(column["error"].as_str().is_some());
+    assert_eq!(
+        value["record_batches"][0]["body_sha256"],
+        hex_lower(&Sha256::digest(&bytes))
+    );
+}
+
+#[test]
+fn decodes_stream_record_batch_columns() {
+    let fields = vec![field(
+        "value",
+        false,
+        TypeSpec::Int {
+            bits: 32,
+            signed: true,
+        },
+    )];
+    let schema_meta = build_message(4, 1, 0, None, 0, &[], &[], &fields);
+    let (schema_msg, _) = encapsulate(&schema_meta, &[], true);
+    let mut body = Vec::new();
+    for value in [7i32, 8, 9] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    let batch_meta = build_message(
+        4,
+        3,
+        body.len() as i64,
+        None,
+        3,
+        &[(3, 0)],
+        &[(0, 0), (0, 12)],
+        &[],
+    );
+    let (batch_msg, _) = encapsulate(&batch_meta, &body, true);
+    let mut stream = schema_msg;
+    stream.extend_from_slice(&batch_msg);
+    stream.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    let value = parse_arrow_ipc(&stream).expect("valid stream");
+    assert_eq!(
+        value["messages"][1]["columns"][0]["values"],
+        serde_json::json!([7, 8, 9])
+    );
+    assert_eq!(
+        value["messages"][1]["body_sha256"],
+        hex_lower(&Sha256::digest(&body))
+    );
 }
