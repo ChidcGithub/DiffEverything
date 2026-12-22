@@ -5,6 +5,7 @@
 - Windows / PowerShell
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
+- Current package/display version: `2.0.0-Epre` (Cyprus)
 
 ## Targeted Defect Fix and Quality Audit (post v2.0.0-indev1222-fastup working tree)
 
@@ -79,7 +80,7 @@ cargo test --workspace --locked --no-default-features                        pas
 cargo test --workspace --locked --all-features                               passed: 1145 tests
 cargo build --release --locked -p diff-cli --all-features                    passed
 scripts/smoke-test.ps1 -Exe target/release/diff-everything.exe               passed: 189 passed, 0 failed
-python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
+python tools/bump-version.py --check                                         passed: 2.0.0-Epre (Cyprus)
 ```
 
 ## Multi-Agent Format Expansion (post v2.0.0-indev1222-fastup working tree)
