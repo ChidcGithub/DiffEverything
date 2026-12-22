@@ -1,3 +1,4 @@
+use crate::engine::ResourceBudget;
 use crate::model::{FileKind, StructuredChange, StructuredChangeKind, StructuredDiff};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -5,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn format_label(kind: FileKind) -> &'static str {
@@ -329,6 +331,26 @@ fn unquote_ini_value(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Parse a structured format with an explicit tabular row bound and shared
+/// expanded-byte budget. Parquet/Avro rows are charged as they are decoded so
+/// large files cannot bypass the engine's resource bounds.
+pub(crate) fn parse_structured_with_budget(
+    kind: FileKind,
+    bytes: &[u8],
+    tabular_max_rows: usize,
+    budget: Option<Arc<ResourceBudget>>,
+) -> std::result::Result<Value, String> {
+    match kind {
+        FileKind::Parquet => {
+            crate::diff::tabular::parse_parquet_with_limits(bytes, tabular_max_rows, budget)
+        }
+        FileKind::Avro => {
+            crate::diff::tabular::parse_avro_with_limits(bytes, tabular_max_rows, budget)
+        }
+        _ => parse_structured(kind, bytes),
+    }
 }
 
 pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Value, String> {

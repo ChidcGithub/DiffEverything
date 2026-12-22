@@ -855,7 +855,7 @@ const FORMATS: &[FormatInfo] = &[
         aliases: &["parquet"],
         summary: "Apache Parquet columnar files.",
         features: &[
-            "Schema and row-value comparison",
+            "Schema and full row-group value comparison within configured row and expanded-byte bounds",
             "Compression codec handling",
         ],
         notes: &[],
@@ -865,7 +865,9 @@ const FORMATS: &[FormatInfo] = &[
         category: "Serialized data",
         aliases: &["avro"],
         summary: "Apache Avro containers.",
-        features: &["Schema and record-value comparison"],
+        features: &[
+            "Schema-aware record comparison across all blocks within configured row and expanded-byte bounds",
+        ],
         notes: &[],
     },
     FormatInfo {
@@ -873,7 +875,10 @@ const FORMATS: &[FormatInfo] = &[
         category: "Serialized data",
         aliases: &["orc"],
         summary: "Apache ORC files.",
-        features: &["Metadata, stripe statistics and payload-hash comparison"],
+        features: &[
+            "Column schema/types, file/stripe/row-index statistics and stripe stream/encoding metadata",
+            "Payload-hash comparison (encoded column data rows are not decoded)",
+        ],
         notes: &[],
     },
     FormatInfo {

@@ -387,3 +387,263 @@ fn orc_rejects_decompression_bombs() {
     let error = parse_orc(&zlib_file).unwrap_err();
     assert!(error.contains("size limit"), "{error}");
 }
+
+#[test]
+fn parses_orc_schema_statistics_stripes_and_row_indexes() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tabular/old.orc");
+    let bytes = std::fs::read(path).unwrap();
+    let parsed = parse_orc(&bytes).unwrap();
+
+    assert_eq!(parsed["number_of_rows"], 3);
+    assert_eq!(parsed["row_index_stride"], 10000);
+    assert_eq!(parsed["details_truncated"], false);
+    assert_eq!(parsed["types"][0]["kind"], "STRUCT");
+    assert_eq!(
+        parsed["types"][0]["field_names"],
+        json!(["id", "name", "score"])
+    );
+    assert_eq!(parsed["types"][1]["kind"], "INT");
+    assert_eq!(parsed["types"][2]["kind"], "STRING");
+    assert_eq!(parsed["types"][3]["kind"], "DOUBLE");
+    assert_eq!(parsed["columns"][1]["path"], "$.id");
+    assert_eq!(parsed["columns"][2]["path"], "$.name");
+    assert_eq!(parsed["columns"][3]["path"], "$.score");
+
+    assert_eq!(parsed["file_statistics"][1]["path"], "$.id");
+    assert_eq!(parsed["file_statistics"][1]["number_of_values"], 3);
+    assert_eq!(
+        parsed["file_statistics"][1]["integer_statistics"]["minimum"],
+        1
+    );
+    assert_eq!(
+        parsed["file_statistics"][1]["integer_statistics"]["maximum"],
+        3
+    );
+    assert_eq!(parsed["file_statistics"][1]["integer_statistics"]["sum"], 6);
+    assert_eq!(
+        parsed["file_statistics"][2]["string_statistics"]["minimum"],
+        "alpha"
+    );
+    assert_eq!(
+        parsed["file_statistics"][2]["string_statistics"]["maximum"],
+        "gamma"
+    );
+    assert_eq!(
+        parsed["file_statistics"][3]["double_statistics"]["minimum"],
+        10.0
+    );
+    assert_eq!(
+        parsed["stripe_statistics"][0][1]["integer_statistics"]["maximum"],
+        3
+    );
+
+    let stripe = &parsed["stripes"][0];
+    assert_eq!(stripe["offset"], 3);
+    assert_eq!(stripe["index_length"], 104);
+    assert_eq!(stripe["data_length"], 48);
+    assert_eq!(stripe["footer_length"], 65);
+    assert_eq!(stripe["number_of_rows"], 3);
+    assert_eq!(stripe["footer"]["writer_timezone"], "UTC");
+    let streams = stripe["footer"]["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 8);
+    assert_eq!(streams[0]["kind"], "ROW_INDEX");
+    assert_eq!(streams[0]["column"], 0);
+    assert_eq!(streams[0]["offset"], 3);
+    assert_eq!(streams[0]["length"], 11);
+    assert_eq!(streams[0]["section"], "index");
+    assert_eq!(streams[4]["kind"], "DATA");
+    assert_eq!(streams[4]["section"], "data");
+    let encodings = stripe["footer"]["encodings"].as_array().unwrap();
+    assert_eq!(encodings.len(), 4);
+    assert_eq!(encodings[0]["kind"], "DIRECT");
+    assert_eq!(encodings[1]["kind"], "DIRECT_V2");
+
+    let row_index = stripe["row_index"].as_array().unwrap();
+    assert_eq!(row_index.len(), 4);
+    let id_index = row_index
+        .iter()
+        .find(|entry| entry["column"] == 1)
+        .expect("id row index");
+    assert_eq!(id_index["column_path"], "$.id");
+    assert_eq!(id_index["groups"][0]["positions"], json!([0, 0, 0]));
+    assert_eq!(
+        id_index["groups"][0]["statistics"]["integer_statistics"]["minimum"],
+        1
+    );
+    assert_eq!(
+        id_index["groups"][0]["statistics"]["integer_statistics"]["maximum"],
+        3
+    );
+
+    let new_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tabular/new.orc");
+    let new_bytes = std::fs::read(new_path).unwrap();
+    let new_parsed = parse_orc(&new_bytes).unwrap();
+    assert_ne!(
+        parsed["file_statistics"][1]["integer_statistics"]["maximum"],
+        new_parsed["file_statistics"][1]["integer_statistics"]["maximum"]
+    );
+}
+
+fn build_orc_from_footer(footer: &[u8], stripe_region: &[u8]) -> Vec<u8> {
+    let mut postscript = Vec::new();
+    put_uint_field(&mut postscript, 1, footer.len() as u64);
+    put_uint_field(&mut postscript, 2, 0);
+    put_uint_field(&mut postscript, 5, 0);
+    put_bytes_field(&mut postscript, 8000, b"ORC");
+    let mut bytes = b"ORC".to_vec();
+    bytes.extend_from_slice(stripe_region);
+    bytes.extend_from_slice(footer);
+    bytes.extend_from_slice(&postscript);
+    bytes.push(postscript.len() as u8);
+    bytes
+}
+
+fn put_message_field(output: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    put_bytes_field(output, field, bytes);
+}
+
+#[test]
+fn orc_validates_stripe_layout_and_schema_references() {
+    let mut stripe = Vec::new();
+    put_uint_field(&mut stripe, 1, 3);
+    put_uint_field(&mut stripe, 2, 4);
+    put_uint_field(&mut stripe, 3, 0);
+    put_uint_field(&mut stripe, 4, 0);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe);
+    let error = parse_orc(&build_orc_from_footer(&footer, &[0; 4])).unwrap_err();
+    assert!(error.contains("stream sizes"), "{error}");
+
+    // A schema type that references a missing subtype is rejected.
+    let mut bad_type = Vec::new();
+    put_uint_field(&mut bad_type, 1, 12);
+    put_bytes_field(&mut bad_type, 2, &[5]);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 4, &bad_type);
+    let error = parse_orc(&build_orc_from_footer(&footer, &[])).unwrap_err();
+    assert!(error.contains("out-of-range subtype"), "{error}");
+
+    // A stripe footer with no streams for a zero-length index/data region is
+    // valid, and its empty row index is tolerated.
+    let mut stream = Vec::new();
+    put_uint_field(&mut stream, 1, 6);
+    put_uint_field(&mut stream, 2, 0);
+    put_uint_field(&mut stream, 3, 0);
+    let mut stripe_info = Vec::new();
+    put_uint_field(&mut stripe_info, 1, 3);
+    put_uint_field(&mut stripe_info, 2, 0);
+    put_uint_field(&mut stripe_info, 3, 0);
+    put_uint_field(&mut stripe_info, 4, stream.len() as u64 + 2);
+    let mut stripe_footer = Vec::new();
+    put_message_field(&mut stripe_footer, 1, &stream);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe_info);
+    let valid = build_orc_from_footer(&footer, &stripe_footer);
+    let parsed = parse_orc(&valid).unwrap();
+    assert_eq!(
+        parsed["stripes"][0]["footer"]["streams"][0]["kind"],
+        "ROW_INDEX"
+    );
+    assert_eq!(parsed["stripes"][0]["row_index"][0]["groups"], json!([]));
+}
+
+fn write_parquet_int32_groups(groups: &[&[i32]]) -> Vec<u8> {
+    use parquet::data_type::Int32Type;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::sync::Arc;
+
+    let schema = Arc::new(parse_message_type("message schema { required INT32 id; }").unwrap());
+    let mut buffer = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buffer, schema, Arc::default()).unwrap();
+    for values in groups {
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(values, None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+    }
+    writer.close().unwrap();
+    buffer
+}
+
+#[test]
+fn parses_parquet_all_row_groups_beyond_the_old_sample_cap() {
+    let values: Vec<i32> = (0..2500).collect();
+    let group_refs: Vec<&[i32]> = values.chunks(500).collect();
+    let file = write_parquet_int32_groups(&group_refs);
+    let parsed = parse_parquet(&file).unwrap();
+    assert_eq!(parsed["num_rows"], 2500);
+    assert_eq!(parsed["row_group_count"], 5);
+    assert_eq!(parsed["rows_truncated"], false);
+    let rows = parsed["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2500);
+    assert_eq!(rows[2499]["id"], 2499);
+
+    let mut changed = values.clone();
+    changed[2499] = 9999;
+    let changed_refs: Vec<&[i32]> = changed.chunks(500).collect();
+    let changed_file = write_parquet_int32_groups(&changed_refs);
+    let changed_parsed = parse_parquet(&changed_file).unwrap();
+    assert_eq!(changed_parsed["rows"][2499]["id"], 9999);
+
+    let limited = parse_parquet_bounded(&file, 3, u64::MAX, None).unwrap();
+    assert_eq!(limited["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(limited["rows_truncated"], true);
+    let limited = parse_parquet_bounded(&file, 2500, 64, None).unwrap();
+    assert_eq!(limited["rows_truncated"], true);
+    assert!(limited["rows"].as_array().unwrap().len() < 2500);
+}
+
+fn write_avro_long_records(values: &[i64], batch: usize) -> Vec<u8> {
+    use apache_avro::types::{Record, Value as AvroValue};
+    use apache_avro::{Schema, Writer};
+
+    let schema = Schema::parse_str(
+        r#"{"type":"record","name":"Row","fields":[{"name":"id","type":"long"}]}"#,
+    )
+    .unwrap();
+    let mut writer = Writer::new(&schema, Vec::new()).unwrap();
+    for (index, value) in values.iter().enumerate() {
+        let mut record = Record::new(&schema).unwrap();
+        record.put("id", AvroValue::Long(*value));
+        writer.append_value(record).unwrap();
+        if (index + 1) % batch == 0 {
+            writer.flush().unwrap();
+        }
+    }
+    writer.flush().unwrap();
+    writer.into_inner().unwrap()
+}
+
+#[test]
+fn parses_avro_multiple_blocks_beyond_the_old_sample_cap() {
+    let values: Vec<i64> = (0..2500).collect();
+    let file = write_avro_long_records(&values, 500);
+    let parsed = parse_avro(&file).unwrap();
+    assert_eq!(parsed["rows_truncated"], false);
+    let rows = parsed["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2500);
+    assert_eq!(rows[2499]["id"], 2499);
+
+    let mut changed = values.clone();
+    changed[2499] = 9999;
+    let changed_file = write_avro_long_records(&changed, 137);
+    let changed_parsed = parse_avro(&changed_file).unwrap();
+    assert_eq!(changed_parsed["rows"][2499]["id"], 9999);
+
+    let limited = parse_avro_bounded(&file, 3, u64::MAX, None).unwrap();
+    assert_eq!(limited["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(limited["rows_truncated"], true);
+    let limited = parse_avro_bounded(&file, 2500, 64, None).unwrap();
+    assert_eq!(limited["rows_truncated"], true);
+    assert!(limited["rows"].as_array().unwrap().len() < 2500);
+}

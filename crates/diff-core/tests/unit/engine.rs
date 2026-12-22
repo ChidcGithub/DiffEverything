@@ -94,6 +94,163 @@ fn image_dimension_guard_rejects_oversized_headers() {
     assert!(error.contains("pixel safety limit"), "{error}");
 }
 
+fn stored_ofd_with_pages(pages: &[(&str, &str)]) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let manifest = r#"<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016"><ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>"#;
+        let mut document =
+            String::from(r#"<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016"><ofd:Pages>"#);
+        for (index, _) in pages.iter().enumerate() {
+            document.push_str(&format!(
+                r#"<ofd:Page ID="{}" BaseLoc="Pages/Page_{}/Content.xml"/>"#,
+                index + 1,
+                index
+            ));
+        }
+        document.push_str("</ofd:Pages></ofd:Document>");
+        writer.start_file("OFD.xml", options).unwrap();
+        writer.write_all(manifest.as_bytes()).unwrap();
+        writer.start_file("Doc_0/Document.xml", options).unwrap();
+        writer.write_all(document.as_bytes()).unwrap();
+        for (part, text) in pages {
+            let page = format!(
+                r#"<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016"><ofd:Content><ofd:TextObject ID="1"><ofd:TextCode X="0" Y="0">{text}</ofd:TextCode></ofd:TextObject></ofd:Content></ofd:Page>"#
+            );
+            writer
+                .start_file(format!("Doc_0/Pages/{part}/Content.xml"), options)
+                .unwrap();
+            writer.write_all(page.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    buffer
+}
+
+#[test]
+fn ofd_budget_and_block_limits_propagate_from_engine() {
+    let left = stored_ofd_with_pages(&[("Page_0", "Alpha"), ("Page_1", "Beta")]);
+    let right = stored_ofd_with_pages(&[("Page_0", "Alpha"), ("Page_1", "Gamma")]);
+    let engine = DiffEngine::new(DiffOptions {
+        jobs: 1,
+        max_doc_blocks: 1,
+        ..DiffOptions::default()
+    });
+    let mut ctx = Ctx::default();
+    let node = engine
+        .compare_bytes_internal(
+            "doc.ofd",
+            "doc.ofd",
+            &left,
+            &right,
+            FileKind::Ofd,
+            FileKind::Ofd,
+            0,
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(node.completeness, ComparisonCompleteness::Truncated);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("document block limit (1) reached")),
+        "{:?}",
+        ctx.warnings
+    );
+
+    let engine = DiffEngine::new(DiffOptions {
+        jobs: 1,
+        ..DiffOptions::default()
+    });
+    let mut ctx = Ctx {
+        budget: Arc::new(ResourceBudget::new(16)),
+        ..Ctx::default()
+    };
+    let node = engine
+        .compare_bytes_internal(
+            "doc.ofd",
+            "doc.ofd",
+            &left,
+            &right,
+            FileKind::Ofd,
+            FileKind::Ofd,
+            0,
+            &mut ctx,
+        )
+        .unwrap();
+    assert_eq!(node.completeness, ComparisonCompleteness::Truncated);
+    assert!(
+        matches!(node.body, DiffBody::Unsupported(_)),
+        "{:?}",
+        node.body
+    );
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("expanded-bytes budget exhausted")),
+        "{:?}",
+        ctx.warnings
+    );
+}
+
+#[test]
+fn zip_lzma_validates_crc32_and_accepts_valid_entries() {
+    let mut bytes = fs::read(fixture("zip-methods/old-lzma.zip")).unwrap();
+    let valid = bytes.clone();
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let stream = engine
+        .open_zip_stream(&bytes, "old-lzma.zip", &mut ctx)
+        .unwrap();
+    let expected = stream
+        .read("a.txt", &mut ctx)
+        .unwrap()
+        .expect("valid LZMA entry");
+    assert!(!expected.is_empty());
+
+    // Corrupt the CRC field in both local file headers and central directory
+    // headers while leaving the compressed LZMA data valid.
+    let mut offset = 0usize;
+    while let Some(position) = bytes[offset..]
+        .windows(4)
+        .position(|window| window == b"PK\x03\x04")
+    {
+        let start = offset + position;
+        if start + 18 <= bytes.len() {
+            bytes[start + 14] ^= 0xff;
+        }
+        offset = start + 4;
+    }
+    offset = 0usize;
+    while let Some(position) = bytes[offset..]
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+    {
+        let start = offset + position;
+        if start + 20 <= bytes.len() {
+            bytes[start + 16] ^= 0xff;
+        }
+        offset = start + 4;
+    }
+    let mut ctx = Ctx::default();
+    let stream = engine
+        .open_zip_stream(&bytes, "bad-lzma.zip", &mut ctx)
+        .unwrap();
+    let error = stream.read("a.txt", &mut ctx).unwrap_err();
+    assert!(error.to_string().contains("CRC-32 mismatch"), "{error}");
+
+    // Comparing the corrupted archive against the original must not take the
+    // raw compressed-range shortcut: it must attempt decoding and surface the
+    // CRC mismatch instead of reporting equal entries.
+    let mut ctx = Ctx::default();
+    let error = engine
+        .compare_zip_bytes("bad-lzma.zip", &bytes, &valid, 0, &mut ctx)
+        .unwrap_err();
+    assert!(error.to_string().contains("CRC-32 mismatch"), "{error}");
+}
+
 #[test]
 fn zip_lzma_compressed_payload_respects_the_limit() {
     // The `zip` writer cannot produce LZMA entries, so the archive is laid
@@ -693,20 +850,33 @@ fn ar_skips_gnu_64bit_symbol_table() {
     );
 }
 
-fn xar_archive(toc_xml: &[u8], heap: &[u8]) -> Vec<u8> {
+fn compress_xar_toc(toc_xml: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(toc_xml).unwrap();
-    let toc = encoder.finish().unwrap();
+    encoder.finish().unwrap()
+}
+
+fn xar_archive_compressed(
+    toc_xml_len: usize,
+    toc_compressed: &[u8],
+    checksum_alg: u32,
+    heap: &[u8],
+) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"xar!");
     bytes.extend_from_slice(&28u16.to_be_bytes());
     bytes.extend_from_slice(&1u16.to_be_bytes());
-    bytes.extend_from_slice(&(toc.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(&0u32.to_be_bytes());
-    bytes.extend_from_slice(&toc);
+    bytes.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes());
+    bytes.extend_from_slice(&(toc_xml_len as u64).to_be_bytes());
+    bytes.extend_from_slice(&checksum_alg.to_be_bytes());
+    bytes.extend_from_slice(toc_compressed);
     bytes.extend_from_slice(heap);
     bytes
+}
+
+fn xar_archive(toc_xml: &[u8], heap: &[u8]) -> Vec<u8> {
+    let toc = compress_xar_toc(toc_xml);
+    xar_archive_compressed(toc_xml.len(), &toc, 0, heap)
 }
 
 #[test]
@@ -726,6 +896,208 @@ fn xar_ignores_nested_attribute_metadata_fields() {
     assert_eq!(
         entries.get("real.txt").map(Vec::as_slice),
         Some(&b"hello"[..])
+    );
+}
+
+#[test]
+fn xar_validates_toc_checksums_for_standard_algorithms() {
+    assert_eq!(
+        hex_bytes(&md5_digest(b"abc")),
+        "900150983cd24fb0d6963f7d28e17f72"
+    );
+    let engine = DiffEngine::new(DiffOptions::default());
+    for (alg, style, size) in [
+        (1u32, "sha1", 20usize),
+        (2, "md5", 16),
+        (3, "sha256", 32),
+        (4, "sha512", 64),
+    ] {
+        let toc = format!(
+            r#"<?xml version="1.0"?><xar><toc><checksum style="{style}"><offset>0</offset><size>{size}</size></checksum><file id="1"><name>real.txt</name><type>file</type><data><length>5</length><offset>{size}</offset><size>5</size><encoding style="application/octet-stream"/></data></file></toc></xar>"#
+        );
+        let compressed = compress_xar_toc(toc.as_bytes());
+        let digest = XarDigest::from_header(alg)
+            .unwrap()
+            .unwrap()
+            .digest(&compressed);
+        assert_eq!(digest.len(), size);
+        let mut heap = digest.clone();
+        heap.extend_from_slice(b"hello");
+        let bytes = xar_archive_compressed(toc.len(), &compressed, alg, &heap);
+        let mut ctx = Ctx::default();
+        let entries = engine
+            .read_xar_entries(&bytes, "checksum.xar", &mut ctx)
+            .unwrap();
+        assert_eq!(
+            entries.get("real.txt").map(Vec::as_slice),
+            Some(&b"hello"[..]),
+            "{style}"
+        );
+
+        let mut corrupted_heap = heap.clone();
+        corrupted_heap[0] ^= 0xff;
+        let corrupted = xar_archive_compressed(toc.len(), &compressed, alg, &corrupted_heap);
+        let mut ctx = Ctx::default();
+        let error = engine
+            .read_xar_entries(&corrupted, "checksum.xar", &mut ctx)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("table of contents checksum mismatch"),
+            "{style}: {error}"
+        );
+    }
+}
+
+#[test]
+fn xar_rejects_bounds_trailing_data_bad_fields_and_duplicates() {
+    let engine = DiffEngine::new(DiffOptions::default());
+    let toc = br#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>real.txt</name><type>file</type><data><length>5</length><offset>0</offset><size>5</size><encoding style="application/octet-stream"/></data></file></toc></xar>"#;
+
+    // Trailing bytes after the compressed TOC stream.
+    let compressed = compress_xar_toc(toc);
+    let mut extended = compressed.clone();
+    extended.push(0xaa);
+    let bytes = xar_archive_compressed(toc.len(), &extended, 0, b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "trailing-toc.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("trailing data after compressed table of contents"),
+        "{error}"
+    );
+
+    // Trailing bytes after the heap.
+    let bytes = xar_archive(toc, b"helloJUNK");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "trailing-heap.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("trailing data after heap payloads"),
+        "{error}"
+    );
+
+    // Payload offsets beyond the heap.
+    let out_of_bounds = br#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>real.txt</name><type>file</type><data><length>5</length><offset>100</offset><size>5</size><encoding style="application/octet-stream"/></data></file></toc></xar>"#;
+    let bytes = xar_archive(out_of_bounds, b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "offset.xar", &mut ctx)
+        .unwrap_err();
+    assert!(error.to_string().contains("truncated heap data"), "{error}");
+
+    // Invalid numeric TOC fields are errors rather than silently becoming 0.
+    let bad_field = br#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>real.txt</name><type>file</type><data><length>oops</length><offset>0</offset><size>5</size><encoding style="application/octet-stream"/></data></file></toc></xar>"#;
+    let bytes = xar_archive(bad_field, b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "bad-field.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("invalid length field"),
+        "{error}"
+    );
+
+    // Duplicate paths keep the last entry and emit a warning.
+    let duplicate = br#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>dup.txt</name><type>file</type><data><length>5</length><offset>0</offset><size>5</size><encoding style="application/octet-stream"/></data></file><file id="2"><name>dup.txt</name><type>file</type><data><length>6</length><offset>5</offset><size>6</size><encoding style="application/octet-stream"/></data></file></toc></xar>"#;
+    let bytes = xar_archive(duplicate, b"firstsecond");
+    let mut ctx = Ctx::default();
+    let entries = engine
+        .read_xar_entries(&bytes, "duplicate.xar", &mut ctx)
+        .unwrap();
+    assert_eq!(
+        entries.get("dup.txt").map(Vec::as_slice),
+        Some(&b"second"[..])
+    );
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("duplicate archive entry name dup.txt")),
+        "{:?}",
+        ctx.warnings
+    );
+
+    // Unsupported header versions are rejected.
+    let mut bytes = xar_archive(toc, b"hello");
+    bytes[6..8].copy_from_slice(&2u16.to_be_bytes());
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "version.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported header version 2"),
+        "{error}"
+    );
+}
+
+#[test]
+fn xar_validates_payload_checksums_and_compressed_trailing_data() {
+    let engine = DiffEngine::new(DiffOptions::default());
+    let sha1_raw = hex_bytes(&crate::diff::git_index::sha1_digest(b"hello"));
+    let sha1_extracted = sha1_raw.clone();
+    let make_toc = |archived: &str, extracted: &str| {
+        format!(
+            r#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>real.txt</name><type>file</type><data><length>5</length><offset>0</offset><size>5</size><encoding style="application/octet-stream"/><archived-checksum style="sha1">{archived}</archived-checksum><extracted-checksum style="sha1">{extracted}</extracted-checksum></data></file></toc></xar>"#
+        )
+    };
+    let valid_toc = make_toc(&sha1_raw, &sha1_extracted);
+    let bytes = xar_archive(valid_toc.as_bytes(), b"hello");
+    let mut ctx = Ctx::default();
+    let entries = engine
+        .read_xar_entries(&bytes, "payload-checksum.xar", &mut ctx)
+        .unwrap();
+    assert_eq!(
+        entries.get("real.txt").map(Vec::as_slice),
+        Some(&b"hello"[..])
+    );
+
+    let bad_toc = make_toc(&"0".repeat(40), &sha1_extracted);
+    let bytes = xar_archive(bad_toc.as_bytes(), b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "payload-checksum.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("archived checksum mismatch"),
+        "{error}"
+    );
+
+    let bad_extracted = make_toc(&sha1_raw, &"1".repeat(40));
+    let bytes = xar_archive(bad_extracted.as_bytes(), b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "payload-checksum.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("extracted checksum mismatch"),
+        "{error}"
+    );
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(b"hello").unwrap();
+    let mut compressed = encoder.finish().unwrap();
+    let stored_length = compressed.len() + 1;
+    compressed.push(0xbb);
+    let trailing_toc = format!(
+        r#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>z.txt</name><type>file</type><data><length>{stored_length}</length><offset>0</offset><size>5</size><encoding style="application/x-gzip"/></data></file></toc></xar>"#
+    );
+    let bytes = xar_archive(trailing_toc.as_bytes(), &compressed);
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "trailing-payload.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("trailing data after compressed payload"),
+        "{error}"
     );
 }
 

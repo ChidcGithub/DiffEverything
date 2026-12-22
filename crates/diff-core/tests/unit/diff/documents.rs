@@ -45,6 +45,107 @@ fn pdf_with_text(text: &[u8]) -> Vec<u8> {
     pdf
 }
 
+fn pdf_with_pages(pages: &[(&str, &str)]) -> Vec<u8> {
+    let mut objects = Vec::new();
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let kids = (0..pages.len())
+        .map(|index| format!("{} 0 R", 4 + index * 2))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()).into_bytes());
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    for (index, (text, attributes)) in pages.iter().enumerate() {
+        let page_id = 4 + index * 2;
+        let content_id = page_id + 1;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R {attributes} >>"
+            )
+            .into_bytes(),
+        );
+        let content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        objects.push(pdf_stream("", content.as_bytes()));
+    }
+    pdf_from_objects(&objects, 1, None)
+}
+
+#[test]
+fn pdf_geometry_metadata_aligns_pages_by_content() {
+    let left = pdf_with_pages(&[
+        ("Alpha", "/MediaBox [0 0 612 792]"),
+        ("Beta", "/MediaBox [0 0 612 792]"),
+    ]);
+    let right = pdf_with_pages(&[
+        ("Alpha", "/MediaBox [0 0 612 792]"),
+        ("Inserted", "/MediaBox [0 0 200 300] /Rotate 90"),
+        ("Beta", "/MediaBox [0 0 612 792]"),
+    ]);
+    let diff = compare_pdf_documents(&left, &right).expect("valid PDFs");
+    assert_eq!(diff.left_pages, Some(2));
+    assert_eq!(diff.right_pages, Some(3));
+    let size_changes: Vec<_> = diff
+        .metadata
+        .iter()
+        .filter(|field| field.path.ends_with("/size"))
+        .collect();
+    assert_eq!(size_changes.len(), 1, "{:?}", diff.metadata);
+    assert_eq!(size_changes[0].path, "metadata/page[2]/size");
+    assert_eq!(size_changes[0].left, None);
+    assert_eq!(size_changes[0].right.as_deref(), Some("200.0x300.0"));
+    assert!(
+        diff.metadata.iter().any(|field| {
+            field.path == "metadata/page[2]/rotation"
+                && field.left.is_none()
+                && field.right.as_deref() == Some("90")
+        }),
+        "{:?}",
+        diff.metadata
+    );
+    assert!(
+        !diff
+            .metadata
+            .iter()
+            .any(|field| field.path.starts_with("metadata/page[3]/")),
+        "{:?}",
+        diff.metadata
+    );
+
+    // A geometry change on a shifted, content-paired page is keyed by the
+    // right page index and keeps both values.
+    let changed_beta = pdf_with_pages(&[
+        ("Alpha", "/MediaBox [0 0 612 792]"),
+        ("Inserted", "/MediaBox [0 0 200 300]"),
+        ("Beta", "/MediaBox [0 0 400 500]"),
+    ]);
+    let diff = compare_pdf_documents(&left, &changed_beta).expect("valid PDFs");
+    let beta = diff
+        .metadata
+        .iter()
+        .find(|field| field.path == "metadata/page[3]/size")
+        .expect("paired page geometry change");
+    assert_eq!(beta.left.as_deref(), Some("612.0x792.0"));
+    assert_eq!(beta.right.as_deref(), Some("400.0x500.0"));
+    assert!(diff.metadata.iter().any(|field| {
+        field.path == "metadata/page[2]/size"
+            && field.left.is_none()
+            && field.right.as_deref() == Some("200.0x300.0")
+    }));
+
+    // Removed pages still report their geometry as removed.
+    let shorter = pdf_with_pages(&[("Alpha", "/MediaBox [0 0 612 792]")]);
+    let diff = compare_pdf_documents(&left, &shorter).expect("valid PDFs");
+    let removed = diff
+        .metadata
+        .iter()
+        .find(|field| field.path == "metadata/page[2]/size")
+        .expect("removed page geometry");
+    assert_eq!(removed.left.as_deref(), Some("612.0x792.0"));
+    assert_eq!(removed.right, None);
+}
+
 fn pdf_from_objects(objects: &[Vec<u8>], root: u32, info: Option<u32>) -> Vec<u8> {
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -822,6 +923,32 @@ fn ofd_page_insertion_and_move_align_without_shifting_blocks() {
     assert_eq!(moved.right.as_deref(), Some("Alpha"));
     assert_eq!(moved.moved_from.as_deref(), Some("page[1]/block[1]"));
     assert_eq!(moved.path, "page[3]/block[1]");
+}
+
+#[test]
+fn ofd_budgeted_comparison_reports_block_and_budget_truncation() {
+    let left = ofd_with_ordered_pages("Pages", &[("Page_0", "Alpha"), ("Page_1", "Beta")]);
+    let right = ofd_with_ordered_pages("Pages", &[("Page_0", "Alpha"), ("Page_1", "Beta")]);
+    let diff = compare_ofd_documents_with_budget(
+        &left,
+        &right,
+        1,
+        Arc::new(ResourceBudget::new(1024 * 1024)),
+        1024 * 1024,
+    )
+    .unwrap();
+    assert!(diff.truncated, "{diff:?}");
+    assert!(diff.blocks.is_empty(), "{:?}", diff.blocks);
+
+    let error = compare_ofd_documents_with_budget(
+        &left,
+        &right,
+        100,
+        Arc::new(ResourceBudget::new(8)),
+        1024 * 1024,
+    )
+    .unwrap_err();
+    assert!(error.contains("expanded-bytes budget exhausted"), "{error}");
 }
 
 #[test]

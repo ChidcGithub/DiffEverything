@@ -329,7 +329,7 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
-fn sha1_digest(data: &[u8]) -> [u8; SHA1_LEN] {
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; SHA1_LEN] {
     let mut state = [
         0x6745_2301u32,
         0xefcd_ab89,

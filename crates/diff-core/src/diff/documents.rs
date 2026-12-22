@@ -161,10 +161,19 @@ struct ParsedOfd {
     pages: Vec<String>,
     blocks: Vec<ParsedBlock>,
     metadata: BTreeMap<String, String>,
+    truncated: bool,
 }
 
 fn parse_ofd_package(package: &Package<'_>) -> std::result::Result<ParsedOfd, String> {
+    parse_ofd_package_limited(package, usize::MAX)
+}
+
+fn parse_ofd_package_limited(
+    package: &Package<'_>,
+    max_blocks: usize,
+) -> std::result::Result<ParsedOfd, String> {
     let mut metadata = BTreeMap::new();
+    let mut truncated = false;
     let mut doc_roots = Vec::new();
     let mut manifest_signatures = Vec::new();
     if let Some(manifest_name) = find_ofd_part(package, "OFD.xml") {
@@ -274,6 +283,10 @@ fn parse_ofd_package(package: &Package<'_>) -> std::result::Result<ParsedOfd, St
         pages.push(normalize_text(page_raw));
         let mut block_number = 0usize;
         for block in page_blocks {
+            if blocks.len() >= max_blocks {
+                truncated = true;
+                continue;
+            }
             block_number += 1;
             blocks.push(ParsedBlock {
                 path: format!("page[{page_number}]/block[{block_number}]"),
@@ -292,6 +305,7 @@ fn parse_ofd_package(package: &Package<'_>) -> std::result::Result<ParsedOfd, St
         pages,
         blocks,
         metadata,
+        truncated,
     })
 }
 
@@ -1340,6 +1354,7 @@ struct PdfParsed {
     pages: Vec<String>,
     blocks: Vec<ParsedBlock>,
     metadata: BTreeMap<String, String>,
+    page_geometry: Vec<BTreeMap<String, String>>,
 }
 
 pub fn compare_pdf_documents(
@@ -1390,11 +1405,88 @@ pub fn compare_pdf_documents(
         left_blocks,
         right_blocks,
     )?;
-    diff.metadata.extend(compare_metadata(
-        &left_parsed.metadata,
-        &right_parsed.metadata,
+    let left_file_metadata: BTreeMap<String, String> = left_parsed
+        .metadata
+        .iter()
+        .filter(|(key, _)| !key.starts_with("page["))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let right_file_metadata: BTreeMap<String, String> = right_parsed
+        .metadata
+        .iter()
+        .filter(|(key, _)| !key.starts_with("page["))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    diff.metadata
+        .extend(compare_metadata(&left_file_metadata, &right_file_metadata));
+    diff.metadata.extend(compare_pdf_page_geometry(
+        &left_parsed.pages,
+        &right_parsed.pages,
+        &left_parsed.page_geometry,
+        &right_parsed.page_geometry,
     ));
     Ok(diff)
+}
+
+fn compare_pdf_page_geometry(
+    left_pages: &[String],
+    right_pages: &[String],
+    left_geometry: &[BTreeMap<String, String>],
+    right_geometry: &[BTreeMap<String, String>],
+) -> Vec<FieldChange> {
+    let (left_match, right_match, _) = align_keys(left_pages, right_pages);
+    let mut changes = Vec::new();
+    for (left_index, matched) in left_match.iter().enumerate() {
+        match matched {
+            Some(right_index) => {
+                let left_page = left_geometry.get(left_index);
+                let right_page = right_geometry.get(*right_index);
+                let keys: BTreeSet<&String> = left_page
+                    .into_iter()
+                    .flat_map(|page| page.keys())
+                    .chain(right_page.into_iter().flat_map(|page| page.keys()))
+                    .collect();
+                for key in keys {
+                    let left_value = left_page.and_then(|page| page.get(key)).cloned();
+                    let right_value = right_page.and_then(|page| page.get(key)).cloned();
+                    if left_value != right_value {
+                        changes.push(FieldChange {
+                            path: format!("metadata/page[{}]/{key}", right_index + 1),
+                            left: left_value,
+                            right: right_value,
+                        });
+                    }
+                }
+            }
+            None => {
+                if let Some(page) = left_geometry.get(left_index) {
+                    for (key, value) in page {
+                        changes.push(FieldChange {
+                            path: format!("metadata/page[{}]/{key}", left_index + 1),
+                            left: Some(value.clone()),
+                            right: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for (right_index, matched) in right_match.iter().enumerate() {
+        if matched.is_some() {
+            continue;
+        }
+        if let Some(page) = right_geometry.get(right_index) {
+            for (key, value) in page {
+                changes.push(FieldChange {
+                    path: format!("metadata/page[{}]/{key}", right_index + 1),
+                    left: None,
+                    right: Some(value.clone()),
+                });
+            }
+        }
+    }
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
+    changes
 }
 
 const PDF_MAX_FORM_DEPTH: usize = 8;
@@ -2401,6 +2493,7 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     let mut pages = Vec::new();
     let mut blocks = Vec::new();
     let mut metadata = pdf_info_metadata(&document);
+    let mut page_geometry = Vec::new();
     let mut page_numbers = Vec::new();
 
     for (page_number, page_id) in page_map {
@@ -2412,20 +2505,18 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
         pages.push(normalize_text(extraction.text));
         blocks.extend(extraction.blocks);
 
+        let mut geometry = BTreeMap::new();
         let media_box = pdf_page_box(&document, page_id, b"MediaBox")
             .or_else(|| pdf_page_box(&document, page_id, b"CropBox"));
         if let Some(media_box) = media_box {
             let width = (media_box[2] - media_box[0]).abs();
             let height = (media_box[3] - media_box[1]).abs();
-            metadata.insert(
-                format!("page[{page_number}]/size"),
-                format!("{width:.1}x{height:.1}"),
-            );
+            geometry.insert("size".to_string(), format!("{width:.1}x{height:.1}"));
             if let Some(crop_box) = pdf_page_box(&document, page_id, b"CropBox")
                 && !pdf_boxes_match(&media_box, &crop_box)
             {
-                metadata.insert(
-                    format!("page[{page_number}]/crop-box"),
+                geometry.insert(
+                    "crop-box".to_string(),
                     format!(
                         "{:.1},{:.1},{:.1},{:.1}",
                         crop_box[0], crop_box[1], crop_box[2], crop_box[3]
@@ -2435,11 +2526,12 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
         }
         let rotation = pdf_page_rotation(&document, page_id);
         if rotation != 0 {
-            metadata.insert(
-                format!("page[{page_number}]/rotation"),
-                rotation.to_string(),
-            );
+            geometry.insert("rotation".to_string(), rotation.to_string());
         }
+        for (key, value) in &geometry {
+            metadata.insert(format!("page[{page_number}]/{key}"), value.clone());
+        }
+        page_geometry.push(geometry);
     }
 
     if page_numbers.is_empty() {
@@ -2452,6 +2544,7 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
         pages,
         blocks,
         metadata,
+        page_geometry,
     })
 }
 
@@ -3017,6 +3110,34 @@ pub fn compare_ofd_documents(
     )?;
     diff.metadata = compare_metadata(&left_doc.metadata, &right_doc.metadata);
     diff.media = compare_media_maps(&left_media, &right_media, "image");
+    diff.truncated = left_doc.truncated || right_doc.truncated;
+    diff.input_truncated = left_incomplete || right_incomplete;
+    Ok(diff)
+}
+
+pub fn compare_ofd_documents_with_budget(
+    left: &[u8],
+    right: &[u8],
+    max_blocks: usize,
+    budget: Arc<ResourceBudget>,
+    max_entry_bytes: u64,
+) -> std::result::Result<DocumentDiff, String> {
+    let (left_result, right_result) = crate::parallel::join(
+        || parse_ofd_side_with_budget(left, max_blocks, budget.clone(), max_entry_bytes),
+        || parse_ofd_side_with_budget(right, max_blocks, budget.clone(), max_entry_bytes),
+    );
+    let (left_doc, left_media, left_incomplete) = left_result?;
+    let (right_doc, right_media, right_incomplete) = right_result?;
+    let mut diff = compare_page_blocks(
+        "ofd",
+        &left_doc.pages,
+        &right_doc.pages,
+        left_doc.blocks,
+        right_doc.blocks,
+    )?;
+    diff.metadata = compare_metadata(&left_doc.metadata, &right_doc.metadata);
+    diff.media = compare_media_maps(&left_media, &right_media, "image");
+    diff.truncated = left_doc.truncated || right_doc.truncated;
     diff.input_truncated = left_incomplete || right_incomplete;
     Ok(diff)
 }
@@ -3024,6 +3145,18 @@ pub fn compare_ofd_documents(
 fn parse_ofd_side(bytes: &[u8]) -> std::result::Result<(ParsedOfd, MediaHashes, bool), String> {
     let package = Package::new(bytes)?;
     let parsed = parse_ofd_package(&package)?;
+    let (media, incomplete) = ofd_media_hashes(&package)?;
+    Ok((parsed, media, incomplete))
+}
+
+fn parse_ofd_side_with_budget(
+    bytes: &[u8],
+    max_blocks: usize,
+    budget: Arc<ResourceBudget>,
+    max_entry_bytes: u64,
+) -> std::result::Result<(ParsedOfd, MediaHashes, bool), String> {
+    let package = Package::with_limits(bytes, Some(budget), max_entry_bytes)?;
+    let parsed = parse_ofd_package_limited(&package, max_blocks)?;
     let (media, incomplete) = ofd_media_hashes(&package)?;
     Ok((parsed, media, incomplete))
 }

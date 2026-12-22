@@ -12,7 +12,7 @@ use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -391,7 +391,10 @@ impl StreamEntries for ZipStream<'_> {
         {
             return None;
         }
-        if left.compression != right.compression || left.compressed_size != right.compressed_size {
+        if left.crc32 != right.crc32
+            || left.compression != right.compression
+            || left.compressed_size != right.compressed_size
+        {
             return Some(false);
         }
         match (&self.source, &other.source) {
@@ -574,6 +577,22 @@ impl ZipStream<'_> {
             }
             let data = decode_zip_lzma(&compressed, meta.size, self.max_file_bytes)
                 .map_err(|error| DiffError::Invalid(format!("zip lzma entry {name}: {error}")))?;
+            if data.len() as u64 != meta.size {
+                return Err(DiffError::Invalid(format!(
+                    "zip lzma entry {name}: decoded size mismatch ({} != {})",
+                    data.len(),
+                    meta.size
+                )));
+            }
+            let mut crc = flate2::Crc::new();
+            crc.update(&data);
+            if crc.sum() != meta.crc32 {
+                return Err(DiffError::Invalid(format!(
+                    "zip lzma entry {name}: CRC-32 mismatch (expected {:08x}, got {:08x})",
+                    meta.crc32,
+                    crc.sum()
+                )));
+            }
             if let Some(progress) = progress {
                 progress.add_entry_bytes(data.len() as u64);
             }
@@ -2527,12 +2546,31 @@ impl DiffEngine {
                 detail_truncated,
             );
         }
+        let tabular_max_rows = self.options.max_table_rows.saturating_mul(64).max(10_000);
+        let left_budget = Some(ctx.budget.clone());
+        let right_budget = Some(ctx.budget.clone());
         let (left_result, right_result) = crate::parallel::join(
-            || structured::parse_structured(left_kind, left),
-            || structured::parse_structured(right_kind, right),
+            || {
+                structured::parse_structured_with_budget(
+                    left_kind,
+                    left,
+                    tabular_max_rows,
+                    left_budget.clone(),
+                )
+            },
+            || {
+                structured::parse_structured_with_budget(
+                    right_kind,
+                    right,
+                    tabular_max_rows,
+                    right_budget.clone(),
+                )
+            },
         );
         match (left_result, right_result) {
             (Ok(left_value), Ok(right_value)) => {
+                let rows_truncated = structured_rows_truncated(&left_value)
+                    || structured_rows_truncated(&right_value);
                 let openapi = structured::looks_like_openapi(&left_value)
                     && structured::looks_like_openapi(&right_value);
                 let numeric_comparisons = crate::diff::model_diff::compare_model_numeric(
@@ -2576,9 +2614,15 @@ impl DiffEngine {
                     DiffStatus::Different
                 };
                 let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+                if rows_truncated {
+                    ctx.warn(format!(
+                        "{}: tabular row limit or expanded-byte budget reached; some rows were not compared",
+                        display_label(label)
+                    ));
+                }
                 mark_truncation(
                     DiffNode::new(label, status, DiffBody::Structured(diff)),
-                    false,
+                    rows_truncated,
                     detail_truncated,
                 )
             }
@@ -3357,15 +3401,52 @@ impl DiffEngine {
             }
         }
         if kind == FileKind::Ofd {
-            match documents::compare_ofd_documents(left, right) {
+            let block_limit = self
+                .options
+                .concise_limit
+                .map(|limit| limit.min(self.options.max_doc_blocks))
+                .unwrap_or(self.options.max_doc_blocks);
+            let display_only = self
+                .options
+                .concise_limit
+                .is_some_and(|limit| limit < self.options.max_doc_blocks);
+            match documents::compare_ofd_documents_with_budget(
+                left,
+                right,
+                block_limit,
+                ctx.budget.clone(),
+                self.options.max_file_bytes,
+            ) {
                 Ok(diff) => {
+                    if diff.truncated && !display_only {
+                        ctx.warn(format!(
+                            "{}: document block limit ({}) reached; some blocks were not compared",
+                            display_label(label),
+                            self.options.max_doc_blocks
+                        ));
+                    }
+                    if diff.input_truncated {
+                        ctx.warn(format!(
+                            "{}: some document parts could not be compared",
+                            display_label(label)
+                        ));
+                    }
                     let status = document_status(&diff);
-                    return DiffNode::new(label, status, DiffBody::Document(diff));
+                    let truncated = diff.input_truncated || (diff.truncated && !display_only);
+                    return complete_unless(
+                        DiffNode::new(label, status, DiffBody::Document(diff)),
+                        truncated,
+                    );
                 }
-                Err(error) => ctx.warn(format!(
-                    "{}: could not parse OFD pages ({error}); falling back to extracted text",
-                    display_label(label)
-                )),
+                Err(error) => {
+                    if let Some(node) = budget_error_node(label, &error, ctx) {
+                        return node;
+                    }
+                    ctx.warn(format!(
+                        "{}: could not parse OFD pages ({error}); falling back to extracted text",
+                        display_label(label)
+                    ))
+                }
             }
         }
 
@@ -4988,16 +5069,31 @@ impl DiffEngine {
         if !(28..=bytes.len()).contains(&header_size) {
             return Err(DiffError::Invalid("xar: invalid header size".to_string()));
         }
-        let toc_compressed = u64::from_be_bytes(
+        let version = u16::from_be_bytes([bytes[6], bytes[7]]);
+        if version != 1 {
+            return Err(DiffError::Invalid(format!(
+                "xar: unsupported header version {version}"
+            )));
+        }
+        let toc_compressed = usize::try_from(u64::from_be_bytes(
             bytes[8..16]
                 .try_into()
                 .map_err(|_| DiffError::Invalid("xar: truncated header".to_string()))?,
-        ) as usize;
-        let toc_uncompressed = u64::from_be_bytes(
+        ))
+        .map_err(|_| DiffError::Invalid("xar: table of contents size overflow".to_string()))?;
+        let toc_uncompressed_u64 = u64::from_be_bytes(
             bytes[16..24]
                 .try_into()
                 .map_err(|_| DiffError::Invalid("xar: truncated header".to_string()))?,
-        ) as usize;
+        );
+        let toc_uncompressed = usize::try_from(toc_uncompressed_u64).map_err(|_| {
+            DiffError::Invalid("xar: table of contents size exceeds address space".to_string())
+        })?;
+        let checksum_alg = u32::from_be_bytes(
+            bytes[24..28]
+                .try_into()
+                .map_err(|_| DiffError::Invalid("xar: truncated header".to_string()))?,
+        );
         let toc_end = header_size
             .checked_add(toc_compressed)
             .filter(|end| *end <= bytes.len())
@@ -5005,23 +5101,28 @@ impl DiffEngine {
         // The header's declared TOC size is untrusted: it bounds only the
         // pre-allocation (capped), while the actual decompressed bytes are
         // read through the per-file limit before the size is compared.
-        if toc_uncompressed as u64 > self.options.max_file_bytes {
+        if toc_uncompressed_u64 > self.options.max_file_bytes {
             return Err(DiffError::Invalid(format!(
                 "xar: table of contents declares {toc_uncompressed} bytes, above the detailed-diff limit"
             )));
         }
+        let toc_compressed_slice = bytes
+            .get(header_size..toc_end)
+            .ok_or_else(|| DiffError::Invalid("xar: truncated table of contents".to_string()))?;
         let mut toc = Vec::with_capacity(reserve_for_declared(toc_uncompressed as u64));
-        read_bounded(
-            flate2::read::ZlibDecoder::new(&bytes[header_size..toc_end]),
-            self.options.max_file_bytes,
-            &mut toc,
-        )
-        .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
+        let mut toc_decoder = flate2::read::ZlibDecoder::new(toc_compressed_slice);
+        read_bounded(&mut toc_decoder, self.options.max_file_bytes, &mut toc)
+            .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
         if toc.len() != toc_uncompressed {
             return Err(DiffError::Invalid(format!(
                 "xar: table of contents size mismatch ({} != {toc_uncompressed})",
                 toc.len()
             )));
+        }
+        if toc_decoder.total_in() != toc_compressed_slice.len() as u64 {
+            return Err(DiffError::Invalid(
+                "xar: trailing data after compressed table of contents".to_string(),
+            ));
         }
         let xml = if ctx.charge_expanded(label, toc.len()) {
             String::from_utf8(toc).map_err(|_| {
@@ -5032,69 +5133,176 @@ impl DiffEngine {
                 "xar: table of contents exceeds the expanded-bytes budget".to_string(),
             ));
         };
-        let heap = &bytes[toc_end..];
+        let heap = bytes
+            .get(toc_end..)
+            .ok_or_else(|| DiffError::Invalid("xar: truncated table of contents".to_string()))?;
+
+        #[derive(Default)]
+        struct DataSpec {
+            length: u64,
+            offset: u64,
+            size: u64,
+            encoding: String,
+            archived_checksum: Option<(String, String)>,
+            extracted_checksum: Option<(String, String)>,
+        }
 
         #[derive(Default)]
         struct Frame {
             name: String,
             kind: String,
             link: String,
-            length: u64,
+            data: Option<DataSpec>,
+            directory_pushed: bool,
+        }
+
+        struct EntrySpec {
+            path: String,
+            kind: String,
+            link: String,
+            data: Option<DataSpec>,
+        }
+
+        struct TocChecksum {
+            style: String,
             offset: u64,
             size: u64,
-            encoding: String,
         }
+
+        #[derive(Clone, Copy)]
+        enum FieldTarget {
+            Frame,
+            TocChecksum,
+        }
+
+        let attribute =
+            |event: &quick_xml::events::BytesStart<'_>, wanted: &str| -> Result<Option<String>> {
+                let mut found = None;
+                for attribute in event.attributes().with_checks(false) {
+                    let attribute = attribute
+                        .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
+                    if attribute.key.local_name().as_ref() == wanted {
+                        found = Some(
+                            attribute
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?
+                                .into_owned(),
+                        );
+                        break;
+                    }
+                }
+                Ok(found)
+            };
 
         let mut frames: Vec<Frame> = Vec::new();
         let mut directories: Vec<String> = Vec::new();
+        let mut specs: Vec<EntrySpec> = Vec::new();
         let mut stack: Vec<String> = Vec::new();
-        let mut field: Option<String> = None;
+        let mut field: Option<(String, FieldTarget)> = None;
         let mut text = String::new();
-        let mut entries = BTreeMap::new();
-        let mut truncated = false;
+        let mut toc_checksum: Option<TocChecksum> = None;
+        let mut toc_count = 0usize;
+        let mut root_seen = false;
+        let mut root_closed = false;
         let mut reader = quick_xml::Reader::from_str(&xml);
         reader.config_mut().trim_text(true);
-        let apply_encoding =
-            |frame: &mut Frame, element: &quick_xml::events::BytesStart<'_>| -> Result<()> {
-                for attribute in element.attributes().with_checks(false) {
-                    let attribute = attribute
-                        .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
-                    if attribute.key.local_name().as_ref() == "style" {
-                        frame.encoding = attribute
-                            .normalized_value(XmlVersion::Implicit1_0)
-                            .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?
-                            .into_owned();
-                    }
-                }
-                Ok(())
-            };
 
         loop {
             match reader.read_event() {
                 Ok(Event::Start(start)) => {
                     let name = start.local_name().as_ref().to_string();
-                    let parent = stack.last().map(String::as_str);
-                    let in_main_data = parent == Some("data")
-                        && stack.len() >= 2
-                        && stack[stack.len() - 2] == "file";
+                    let parent = stack.last().cloned();
+                    let grandparent = if stack.len() >= 2 {
+                        stack.get(stack.len() - 2).cloned()
+                    } else {
+                        None
+                    };
+                    let in_main_data =
+                        parent.as_deref() == Some("data") && grandparent.as_deref() == Some("file");
+                    if stack.is_empty() {
+                        if root_closed {
+                            return Err(DiffError::Invalid(
+                                "xar toc: trailing XML element after root".to_string(),
+                            ));
+                        }
+                        if root_seen {
+                            return Err(DiffError::Invalid(
+                                "xar toc: multiple root elements".to_string(),
+                            ));
+                        }
+                        root_seen = true;
+                        if name != "xar" {
+                            return Err(DiffError::Invalid(format!(
+                                "xar toc: root element is not xar: {name}"
+                            )));
+                        }
+                    }
+                    if name == "toc" && parent.as_deref() == Some("xar") {
+                        toc_count += 1;
+                        if toc_count > 1 {
+                            return Err(DiffError::Invalid(
+                                "xar toc: multiple toc elements".to_string(),
+                            ));
+                        }
+                    }
                     match name.as_str() {
-                        "file" => frames.push(Frame::default()),
-                        "data" if parent == Some("file") => {
+                        "file" => {
+                            if !stack.iter().any(|element| element == "toc") {
+                                return Err(DiffError::Invalid(
+                                    "xar toc: file element outside toc".to_string(),
+                                ));
+                            }
+                            frames.push(Frame::default());
+                        }
+                        "data" if parent.as_deref() == Some("file") => {
                             if let Some(frame) = frames.last_mut() {
-                                apply_encoding(frame, &start)?;
+                                let data = frame.data.get_or_insert_with(DataSpec::default);
+                                if let Some(style) = attribute(&start, "style")? {
+                                    data.encoding = style;
+                                }
                             }
                         }
                         "encoding" if in_main_data => {
-                            if let Some(frame) = frames.last_mut() {
-                                apply_encoding(frame, &start)?;
+                            if let Some(frame) = frames.last_mut()
+                                && let Some(style) = attribute(&start, "style")?
+                            {
+                                frame.data.get_or_insert_with(DataSpec::default).encoding = style;
                             }
                         }
-                        "name" | "type" | "link" if parent == Some("file") => {
-                            field = Some(name.clone());
+                        "name" | "type" | "link" if parent.as_deref() == Some("file") => {
+                            field = Some((name.clone(), FieldTarget::Frame));
                             text.clear();
                         }
                         "length" | "offset" | "size" if in_main_data => {
-                            field = Some(name.clone());
+                            field = Some((name.clone(), FieldTarget::Frame));
+                            text.clear();
+                        }
+                        "archived-checksum" | "extracted-checksum" if in_main_data => {
+                            let style = attribute(&start, "style")?.unwrap_or_default();
+                            if let Some(frame) = frames.last_mut() {
+                                let data = frame.data.get_or_insert_with(DataSpec::default);
+                                if name == "archived-checksum" {
+                                    data.archived_checksum = Some((style, String::new()));
+                                } else {
+                                    data.extracted_checksum = Some((style, String::new()));
+                                }
+                            }
+                            field = Some((name.clone(), FieldTarget::Frame));
+                            text.clear();
+                        }
+                        "checksum" if parent.as_deref() == Some("toc") => {
+                            let style = attribute(&start, "style")?.unwrap_or_default();
+                            toc_checksum = Some(TocChecksum {
+                                style,
+                                offset: 0,
+                                size: 0,
+                            });
+                        }
+                        "offset" | "size"
+                            if parent.as_deref() == Some("checksum")
+                                && grandparent.as_deref() == Some("toc") =>
+                        {
+                            field = Some((name.clone(), FieldTarget::TocChecksum));
                             text.clear();
                         }
                         _ => {}
@@ -5103,168 +5311,226 @@ impl DiffEngine {
                 }
                 Ok(Event::Empty(empty)) => {
                     let name = empty.local_name().as_ref().to_string();
-                    let parent = stack.last().map(String::as_str);
-                    let in_main_data = parent == Some("data")
-                        && stack.len() >= 2
-                        && stack[stack.len() - 2] == "file";
-                    let main_element = (name == "encoding" && in_main_data)
-                        || (name == "data" && parent == Some("file"));
-                    if main_element && let Some(frame) = frames.last_mut() {
-                        apply_encoding(frame, &empty)?;
+                    let parent = stack.last().cloned();
+                    let grandparent = if stack.len() >= 2 {
+                        stack.get(stack.len() - 2).cloned()
+                    } else {
+                        None
+                    };
+                    let in_main_data =
+                        parent.as_deref() == Some("data") && grandparent.as_deref() == Some("file");
+                    if stack.is_empty() {
+                        if root_closed {
+                            return Err(DiffError::Invalid(
+                                "xar toc: trailing XML element after root".to_string(),
+                            ));
+                        }
+                        if root_seen {
+                            return Err(DiffError::Invalid(
+                                "xar toc: multiple root elements".to_string(),
+                            ));
+                        }
+                        root_seen = true;
+                        if name != "xar" {
+                            return Err(DiffError::Invalid(format!(
+                                "xar toc: root element is not xar: {name}"
+                            )));
+                        }
+                        root_closed = true;
+                        continue;
+                    }
+                    match name.as_str() {
+                        "data" if parent.as_deref() == Some("file") => {
+                            if let Some(frame) = frames.last_mut() {
+                                let data = frame.data.get_or_insert_with(DataSpec::default);
+                                if let Some(style) = attribute(&empty, "style")? {
+                                    data.encoding = style;
+                                }
+                            }
+                        }
+                        "encoding" if in_main_data => {
+                            if let Some(frame) = frames.last_mut()
+                                && let Some(style) = attribute(&empty, "style")?
+                            {
+                                frame.data.get_or_insert_with(DataSpec::default).encoding = style;
+                            }
+                        }
+                        "archived-checksum" | "extracted-checksum" if in_main_data => {
+                            let style = attribute(&empty, "style")?.unwrap_or_default();
+                            if let Some(frame) = frames.last_mut() {
+                                let data = frame.data.get_or_insert_with(DataSpec::default);
+                                if name == "archived-checksum" {
+                                    data.archived_checksum = Some((style, String::new()));
+                                } else {
+                                    data.extracted_checksum = Some((style, String::new()));
+                                }
+                            }
+                        }
+                        "checksum" if parent.as_deref() == Some("toc") => {
+                            let style = attribute(&empty, "style")?.unwrap_or_default();
+                            toc_checksum = Some(TocChecksum {
+                                style,
+                                offset: 0,
+                                size: 0,
+                            });
+                        }
+                        _ => {}
                     }
                 }
-                Ok(Event::Text(event)) if field.is_some() => {
-                    text.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                Ok(Event::Text(event)) => {
+                    if field.is_some() {
+                        text.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                    } else if stack.is_empty() {
+                        let value = event.xml_content(XmlVersion::Implicit1_0);
+                        if !value.trim().is_empty() {
+                            return Err(DiffError::Invalid(
+                                "xar toc: trailing text outside XML root".to_string(),
+                            ));
+                        }
+                    }
                 }
-                Ok(Event::CData(event)) if field.is_some() => {
-                    text.push_str(event.as_ref());
+                Ok(Event::CData(event)) => {
+                    if field.is_some() {
+                        text.push_str(event.as_ref());
+                    } else if stack.is_empty() && !event.as_ref().chars().all(char::is_whitespace) {
+                        return Err(DiffError::Invalid(
+                            "xar toc: trailing text outside XML root".to_string(),
+                        ));
+                    }
                 }
                 Ok(Event::End(end)) => {
                     let name = end.local_name().as_ref().to_string();
-                    if field.as_deref() == Some(name.as_str()) {
-                        if let Some(frame) = frames.last_mut() {
-                            match name.as_str() {
-                                "name" => frame.name = text.clone(),
-                                "type" => {
-                                    frame.kind = text.clone();
-                                    if frame.kind == "directory" {
+                    if let Some((field_name, target)) = field.clone()
+                        && field_name == name
+                    {
+                        match field_name.as_str() {
+                            "name" => {
+                                if let Some(frame) = frames.last_mut() {
+                                    frame.name = text.clone();
+                                    if frame.kind == "directory"
+                                        && !frame.name.is_empty()
+                                        && !frame.directory_pushed
+                                    {
                                         directories.push(frame.name.clone());
+                                        frame.directory_pushed = true;
                                     }
                                 }
-                                "link" => frame.link = text.clone(),
-                                "length" => frame.length = text.trim().parse().unwrap_or(0),
-                                "offset" => frame.offset = text.trim().parse().unwrap_or(0),
-                                "size" => frame.size = text.trim().parse().unwrap_or(0),
-                                _ => {}
                             }
+                            "type" => {
+                                if let Some(frame) = frames.last_mut() {
+                                    frame.kind = text.clone();
+                                    if frame.kind == "directory"
+                                        && !frame.name.is_empty()
+                                        && !frame.directory_pushed
+                                    {
+                                        directories.push(frame.name.clone());
+                                        frame.directory_pushed = true;
+                                    }
+                                }
+                            }
+                            "link" => {
+                                if let Some(frame) = frames.last_mut() {
+                                    frame.link = text.clone();
+                                }
+                            }
+                            "length" | "offset" | "size" => {
+                                let value = xar_parse_u64_field(&text, &field_name)?;
+                                match target {
+                                    FieldTarget::Frame => {
+                                        if let Some(frame) = frames.last_mut() {
+                                            let data =
+                                                frame.data.get_or_insert_with(DataSpec::default);
+                                            match field_name.as_str() {
+                                                "length" => data.length = value,
+                                                "offset" => data.offset = value,
+                                                _ => data.size = value,
+                                            }
+                                        }
+                                    }
+                                    FieldTarget::TocChecksum => {
+                                        if let Some(checksum) = toc_checksum.as_mut() {
+                                            if field_name == "offset" {
+                                                checksum.offset = value;
+                                            } else {
+                                                checksum.size = value;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "archived-checksum" | "extracted-checksum" => {
+                                if let Some(frame) = frames.last_mut() {
+                                    let data = frame.data.get_or_insert_with(DataSpec::default);
+                                    let digest = text.trim().to_string();
+                                    let slot = if field_name == "archived-checksum" {
+                                        &mut data.archived_checksum
+                                    } else {
+                                        &mut data.extracted_checksum
+                                    };
+                                    if let Some(pair) = slot {
+                                        pair.1 = digest;
+                                    } else {
+                                        *slot = Some((String::new(), digest));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         field = None;
                         text.clear();
                     }
                     if name == "file" {
-                        stack.pop();
                         let frame = frames.pop().ok_or_else(|| {
                             DiffError::Invalid("xar: unbalanced file".to_string())
                         })?;
-                        if frame.kind == "directory" {
+                        if frame.directory_pushed {
                             directories.pop();
-                        } else if frame.kind == "symlink" {
-                            if entries.len() >= self.options.max_zip_entries {
-                                truncated = true;
-                                ctx.omit();
-                                break;
-                            }
-                            let mut path = directories.join("/");
-                            if !path.is_empty() {
-                                path.push('/');
-                            }
-                            path.push_str(&frame.name);
-                            let path = normalize_archive_path(&path);
-                            let data = format!("symlink -> {}", frame.link).into_bytes();
-                            if !ctx.charge_expanded(label, data.len()) {
-                                truncated = true;
-                                break;
-                            }
-                            entries.insert(path, data);
-                        } else if frame.kind.is_empty() || frame.kind == "file" {
-                            if entries.len() >= self.options.max_zip_entries {
-                                truncated = true;
-                                ctx.omit();
-                                break;
-                            }
-                            if frame.size > self.options.max_file_bytes {
-                                ctx.warn(format!(
-                                    "{}: xar entry {} exceeds the detailed-diff limit",
-                                    display_label(label),
-                                    frame.name
-                                ));
-                                ctx.omit();
-                                continue;
-                            }
-                            let mut path = directories.join("/");
-                            if !path.is_empty() {
-                                path.push('/');
-                            }
-                            path.push_str(&frame.name);
-                            let path = normalize_archive_path(&path);
-                            let start = usize::try_from(frame.offset).map_err(|_| {
-                                DiffError::Invalid("xar: offset overflow".to_string())
-                            })?;
-                            let end = start
-                                .checked_add(usize::try_from(frame.length).map_err(|_| {
-                                    DiffError::Invalid("xar: size overflow".to_string())
-                                })?)
-                                .ok_or_else(|| {
-                                    DiffError::Invalid("xar: size overflow".to_string())
-                                })?;
-                            let raw = heap.get(start..end).ok_or_else(|| {
-                                DiffError::Invalid("xar: truncated heap data".to_string())
-                            })?;
-                            let mut data = Vec::with_capacity(reserve_for_declared(frame.size));
-                            if frame.encoding.contains("gzip") {
-                                // XAR's "application/x-gzip" payloads are zlib
-                                // streams (RFC 1950), matching libarchive/xar.
-                                read_bounded(
-                                    flate2::read::ZlibDecoder::new(raw),
-                                    self.options.max_file_bytes,
-                                    &mut data,
-                                )
-                                .map_err(|error| {
-                                    DiffError::Invalid(format!("xar {path}: {error}"))
-                                })?;
-                            } else if frame.encoding.contains("bzip2") {
-                                read_bounded(
-                                    bzip2::read::BzDecoder::new(raw),
-                                    self.options.max_file_bytes,
-                                    &mut data,
-                                )
-                                .map_err(|error| {
-                                    DiffError::Invalid(format!("xar {path}: {error}"))
-                                })?;
-                            } else if frame.encoding.contains("xz") {
-                                read_bounded(
-                                    liblzma::read::XzDecoder::new(raw),
-                                    self.options.max_file_bytes,
-                                    &mut data,
-                                )
-                                .map_err(|error| {
-                                    DiffError::Invalid(format!("xar {path}: {error}"))
-                                })?;
-                            } else if frame.encoding.contains("lzma") {
-                                // lzma_rs writes through `Write`, so the bound is
-                                // enforced by the destination instead.
-                                let mut output = LimitedBuffer::new(self.options.max_file_bytes);
-                                lzma_rs::lzma_decompress(&mut &raw[..], &mut output).map_err(
-                                    |error| DiffError::Invalid(format!("xar {path}: {error}")),
-                                )?;
-                                data = output.data;
-                            } else {
-                                data.extend_from_slice(raw);
-                            }
-                            if data.len() as u64 > self.options.max_file_bytes {
-                                ctx.warn(format!(
-                                    "{}: xar entry {} expands beyond the detailed-diff limit",
-                                    display_label(label),
-                                    frame.name
-                                ));
-                                ctx.omit();
-                                continue;
-                            }
-                            if data.len() as u64 != frame.size {
-                                return Err(DiffError::Invalid(format!(
-                                    "xar {path}: decoded size mismatch ({} != {})",
-                                    data.len(),
-                                    frame.size
-                                )));
-                            }
-                            if !ctx.charge_expanded(label, data.len()) {
-                                truncated = true;
-                                break;
-                            }
-                            entries.insert(path, data);
                         }
-                    } else if stack.last().map(String::as_str) == Some(name.as_str()) {
-                        stack.pop();
+                        if matches!(frame.kind.as_str(), "" | "file" | "symlink")
+                            && frame.name.is_empty()
+                        {
+                            return Err(DiffError::Invalid("xar: entry has no name".to_string()));
+                        }
+                        let mut path = directories.join("/");
+                        if !path.is_empty() {
+                            path.push('/');
+                        }
+                        path.push_str(&frame.name);
+                        let path = normalize_archive_path(&path);
+                        if frame.kind == "symlink" {
+                            specs.push(EntrySpec {
+                                path,
+                                kind: "symlink".to_string(),
+                                link: frame.link,
+                                data: None,
+                            });
+                        } else if frame.kind.is_empty() || frame.kind == "file" {
+                            specs.push(EntrySpec {
+                                path,
+                                kind: "file".to_string(),
+                                link: String::new(),
+                                data: frame.data,
+                            });
+                        } else if frame.data.is_some() {
+                            // Keep unknown special-file payload ranges accounted
+                            // for so valid archives with extra payloads are not
+                            // rejected as trailing heap data.
+                            specs.push(EntrySpec {
+                                path,
+                                kind: "ignored".to_string(),
+                                link: String::new(),
+                                data: frame.data,
+                            });
+                        }
+                    }
+                    if stack.last().map(String::as_str) != Some(name.as_str()) {
+                        return Err(DiffError::Invalid(format!(
+                            "xar toc: mismatched closing tag {name}"
+                        )));
+                    }
+                    stack.pop();
+                    if stack.is_empty() {
+                        root_closed = true;
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -5274,12 +5540,246 @@ impl DiffEngine {
                 }
             }
         }
+        if !root_seen {
+            return Err(DiffError::Invalid("xar toc: empty XML".to_string()));
+        }
+        if !stack.is_empty() || !frames.is_empty() || !root_closed {
+            return Err(DiffError::Invalid("xar toc: unbalanced XML".to_string()));
+        }
+        if toc_count == 0 {
+            return Err(DiffError::Invalid(
+                "xar toc: missing toc element".to_string(),
+            ));
+        }
+
+        let mut heap_used_end = 0usize;
+        let header_digest = XarDigest::from_header(checksum_alg)?;
+        match header_digest {
+            Some(digest) => {
+                let checksum = toc_checksum.as_ref().ok_or_else(|| {
+                    DiffError::Invalid("xar: missing table of contents checksum".to_string())
+                })?;
+                let style_digest = XarDigest::from_style(&checksum.style)?;
+                if style_digest != Some(digest) {
+                    return Err(DiffError::Invalid(format!(
+                        "xar: table of contents checksum style {:?} does not match header algorithm {}",
+                        checksum.style,
+                        digest.name()
+                    )));
+                }
+                let offset = usize::try_from(checksum.offset).map_err(|_| {
+                    DiffError::Invalid(
+                        "xar: table of contents checksum offset overflow".to_string(),
+                    )
+                })?;
+                let size = usize::try_from(checksum.size).map_err(|_| {
+                    DiffError::Invalid("xar: table of contents checksum size overflow".to_string())
+                })?;
+                if size != digest.len() {
+                    return Err(DiffError::Invalid(format!(
+                        "xar: table of contents checksum size {size} does not match {}",
+                        digest.name()
+                    )));
+                }
+                let end = offset.checked_add(size).ok_or_else(|| {
+                    DiffError::Invalid("xar: table of contents checksum size overflow".to_string())
+                })?;
+                let expected = heap.get(offset..end).ok_or_else(|| {
+                    DiffError::Invalid(
+                        "xar: table of contents checksum exceeds archive heap".to_string(),
+                    )
+                })?;
+                let actual = digest.digest(toc_compressed_slice);
+                if actual != expected {
+                    return Err(DiffError::Invalid(
+                        "xar: table of contents checksum mismatch".to_string(),
+                    ));
+                }
+                heap_used_end = heap_used_end.max(end);
+            }
+            None => {
+                if let Some(checksum) = &toc_checksum
+                    && XarDigest::from_style(&checksum.style)?.is_some()
+                {
+                    return Err(DiffError::Invalid(
+                        "xar: table of contents checksum style without header algorithm"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        let mut entries = BTreeMap::new();
+        let mut truncated = false;
+        for spec in specs {
+            match spec.kind.as_str() {
+                "symlink" => {
+                    if entries.len() >= self.options.max_zip_entries {
+                        truncated = true;
+                        ctx.omit();
+                        break;
+                    }
+                    let data = format!("symlink -> {}", spec.link).into_bytes();
+                    if !ctx.charge_expanded(label, data.len()) {
+                        truncated = true;
+                        break;
+                    }
+                    if entries.insert(spec.path.clone(), data).is_some() {
+                        ctx.warn(format!(
+                            "{}: xar duplicate archive entry name {}; keeping the last one",
+                            display_label(label),
+                            spec.path
+                        ));
+                    }
+                }
+                "file" => {
+                    if entries.len() >= self.options.max_zip_entries {
+                        truncated = true;
+                        ctx.omit();
+                        break;
+                    }
+                    let data_spec = spec.data.unwrap_or_default();
+                    let start = usize::try_from(data_spec.offset)
+                        .map_err(|_| DiffError::Invalid("xar: offset overflow".to_string()))?;
+                    let length = usize::try_from(data_spec.length)
+                        .map_err(|_| DiffError::Invalid("xar: size overflow".to_string()))?;
+                    let end = start
+                        .checked_add(length)
+                        .ok_or_else(|| DiffError::Invalid("xar: size overflow".to_string()))?;
+                    let raw = heap.get(start..end).ok_or_else(|| {
+                        DiffError::Invalid("xar: truncated heap data".to_string())
+                    })?;
+                    heap_used_end = heap_used_end.max(end);
+                    if data_spec.size > self.options.max_file_bytes {
+                        ctx.warn(format!(
+                            "{}: xar entry {} exceeds the detailed-diff limit",
+                            display_label(label),
+                            spec.path
+                        ));
+                        ctx.omit();
+                        continue;
+                    }
+                    if let Some(checksum) = &data_spec.archived_checksum {
+                        xar_verify_checksum(checksum, raw, &spec.path, "archived")?;
+                    }
+                    let mut data = Vec::with_capacity(reserve_for_declared(data_spec.size));
+                    let encoding = data_spec.encoding.to_ascii_lowercase();
+                    if encoding.contains("gzip") {
+                        // XAR's "application/x-gzip" payloads are zlib
+                        // streams (RFC 1950), matching libarchive/xar.
+                        let mut decoder = flate2::read::ZlibDecoder::new(raw);
+                        read_bounded(&mut decoder, self.options.max_file_bytes, &mut data)
+                            .map_err(|error| {
+                                DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                            })?;
+                        if decoder.total_in() != raw.len() as u64 {
+                            return Err(DiffError::Invalid(format!(
+                                "xar {}: trailing data after compressed payload",
+                                spec.path
+                            )));
+                        }
+                    } else if encoding.contains("bzip2") {
+                        let mut decoder = bzip2::read::BzDecoder::new(raw);
+                        read_bounded(&mut decoder, self.options.max_file_bytes, &mut data)
+                            .map_err(|error| {
+                                DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                            })?;
+                        if decoder.total_in() != raw.len() as u64 {
+                            return Err(DiffError::Invalid(format!(
+                                "xar {}: trailing data after compressed payload",
+                                spec.path
+                            )));
+                        }
+                    } else if encoding.contains("xz") {
+                        let mut decoder = liblzma::read::XzDecoder::new(raw);
+                        read_bounded(&mut decoder, self.options.max_file_bytes, &mut data)
+                            .map_err(|error| {
+                                DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                            })?;
+                        if decoder.total_in() != raw.len() as u64 {
+                            return Err(DiffError::Invalid(format!(
+                                "xar {}: trailing data after compressed payload",
+                                spec.path
+                            )));
+                        }
+                    } else if encoding.contains("lzma") {
+                        // lzma_rs writes through `Write`, so the bound is
+                        // enforced by the destination instead.
+                        let mut cursor = std::io::Cursor::new(raw);
+                        let mut output = LimitedBuffer::new(self.options.max_file_bytes);
+                        lzma_rs::lzma_decompress(&mut cursor, &mut output).map_err(|error| {
+                            DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                        })?;
+                        if cursor.position() != raw.len() as u64 {
+                            return Err(DiffError::Invalid(format!(
+                                "xar {}: trailing data after compressed payload",
+                                spec.path
+                            )));
+                        }
+                        data = output.data;
+                    } else {
+                        data.extend_from_slice(raw);
+                    }
+                    if data.len() as u64 > self.options.max_file_bytes {
+                        ctx.warn(format!(
+                            "{}: xar entry {} expands beyond the detailed-diff limit",
+                            display_label(label),
+                            spec.path
+                        ));
+                        ctx.omit();
+                        continue;
+                    }
+                    if data.len() as u64 != data_spec.size {
+                        return Err(DiffError::Invalid(format!(
+                            "xar {}: decoded size mismatch ({} != {})",
+                            spec.path,
+                            data.len(),
+                            data_spec.size
+                        )));
+                    }
+                    if let Some(checksum) = &data_spec.extracted_checksum {
+                        xar_verify_checksum(checksum, &data, &spec.path, "extracted")?;
+                    }
+                    if !ctx.charge_expanded(label, data.len()) {
+                        truncated = true;
+                        break;
+                    }
+                    if entries.insert(spec.path.clone(), data).is_some() {
+                        ctx.warn(format!(
+                            "{}: xar duplicate archive entry name {}; keeping the last one",
+                            display_label(label),
+                            spec.path
+                        ));
+                    }
+                }
+                "ignored" => {
+                    if let Some(data_spec) = spec.data {
+                        let start = usize::try_from(data_spec.offset)
+                            .map_err(|_| DiffError::Invalid("xar: offset overflow".to_string()))?;
+                        let length = usize::try_from(data_spec.length)
+                            .map_err(|_| DiffError::Invalid("xar: size overflow".to_string()))?;
+                        let end = start
+                            .checked_add(length)
+                            .ok_or_else(|| DiffError::Invalid("xar: size overflow".to_string()))?;
+                        if heap.get(start..end).is_none() {
+                            return Err(DiffError::Invalid("xar: truncated heap data".to_string()));
+                        }
+                        heap_used_end = heap_used_end.max(end);
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if truncated {
             ctx.warn(format!(
                 "{}: xar entry limit reached ({}); some entries were skipped",
                 display_label(label),
                 self.options.max_zip_entries
+            ));
+        } else if heap_used_end < heap.len() {
+            return Err(DiffError::Invalid(
+                "xar: trailing data after heap payloads".to_string(),
             ));
         }
         Ok(entries)
@@ -7648,6 +8148,261 @@ fn reserve_for_declared(declared: u64) -> usize {
     declared.min(MAX_DECLARED_RESERVE) as usize
 }
 
+fn xar_parse_u64_field(text: &str, label: &str) -> Result<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(DiffError::Invalid(format!("xar toc: empty {label} field")));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| DiffError::Invalid(format!("xar toc: invalid {label} field {trimmed:?}")))
+}
+
+fn xar_decode_hex(text: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut digits = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return Err(format!("invalid hex digit {ch:?}"));
+        }
+        digits.push(ch);
+    }
+    if !digits.len().is_multiple_of(2) {
+        return Err("odd number of hex digits".to_string());
+    }
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    let mut chars = digits.chars();
+    while let (Some(high), Some(low)) = (chars.next(), chars.next()) {
+        let high = high
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit".to_string())?;
+        let low = low
+            .to_digit(16)
+            .ok_or_else(|| "invalid hex digit".to_string())?;
+        bytes.push(((high << 4) | low) as u8);
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XarDigest {
+    Sha1,
+    Md5,
+    Sha256,
+    Sha512,
+}
+
+impl XarDigest {
+    fn from_header(value: u32) -> Result<Option<Self>> {
+        match value {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Sha1)),
+            2 => Ok(Some(Self::Md5)),
+            3 => Ok(Some(Self::Sha256)),
+            4 => Ok(Some(Self::Sha512)),
+            other => Err(DiffError::Invalid(format!(
+                "xar: unsupported checksum algorithm {other}"
+            ))),
+        }
+    }
+
+    fn from_style(style: &str) -> Result<Option<Self>> {
+        let normalized = style.trim().to_ascii_lowercase().replace('-', "");
+        match normalized.as_str() {
+            "" | "none" => Ok(None),
+            "sha1" => Ok(Some(Self::Sha1)),
+            "md5" => Ok(Some(Self::Md5)),
+            "sha256" => Ok(Some(Self::Sha256)),
+            "sha512" => Ok(Some(Self::Sha512)),
+            _ => Err(DiffError::Invalid(format!(
+                "xar: unsupported checksum style {style:?}"
+            ))),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Md5 => "md5",
+            Self::Sha256 => "sha256",
+            Self::Sha512 => "sha512",
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Md5 => 16,
+            Self::Sha256 => 32,
+            Self::Sha512 => 64,
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => crate::diff::git_index::sha1_digest(data).to_vec(),
+            Self::Md5 => md5_digest(data).to_vec(),
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+}
+
+fn xar_verify_checksum(
+    checksum: &(String, String),
+    data: &[u8],
+    path: &str,
+    kind: &str,
+) -> Result<()> {
+    let Some(digest) = XarDigest::from_style(&checksum.0)? else {
+        return Ok(());
+    };
+    let expected = xar_decode_hex(&checksum.1)
+        .map_err(|error| DiffError::Invalid(format!("xar {path}: {kind} checksum: {error}")))?;
+    if expected.len() != digest.len() {
+        return Err(DiffError::Invalid(format!(
+            "xar {path}: {kind} checksum has wrong length ({} != {})",
+            expected.len(),
+            digest.len()
+        )));
+    }
+    if digest.digest(data) != expected {
+        return Err(DiffError::Invalid(format!(
+            "xar {path}: {kind} checksum mismatch"
+        )));
+    }
+    Ok(())
+}
+
+fn md5_digest(data: &[u8]) -> [u8; 16] {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const TABLE: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    fn compress(state: &mut [u32; 4], chunk: &[u8; 64]) {
+        let mut words = [0u32; 16];
+        let (word_chunks, _) = chunk.as_chunks::<4>();
+        for (slot, bytes) in words.iter_mut().zip(word_chunks.iter()) {
+            *slot = u32::from_le_bytes(*bytes);
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        for index in 0..64 {
+            let (f, g) = match index {
+                0..=15 => ((b & c) | ((!b) & d), index),
+                16..=31 => ((d & b) | ((!d) & c), (5 * index + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * index + 5) % 16),
+                _ => (c ^ (b | !d), (7 * index) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let value = a
+                .wrapping_add(f)
+                .wrapping_add(TABLE[index])
+                .wrapping_add(words[g]);
+            b = b.wrapping_add(value.rotate_left(SHIFTS[index]));
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let (chunks, remainder) = data.as_chunks::<64>();
+    for chunk in chunks {
+        compress(&mut state, chunk);
+    }
+    let mut tail = [0u8; 128];
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    let tail_len = if remainder.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_le_bytes());
+    let (tail_chunks, _) = tail[..tail_len].as_chunks::<64>();
+    for chunk in tail_chunks {
+        compress(&mut state, chunk);
+    }
+    let mut digest = [0u8; 16];
+    for (index, word) in state.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    digest
+}
+
 fn decode_zip_lzma(
     compressed: &[u8],
     size: u64,
@@ -8179,6 +8934,13 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,
     }
+}
+
+fn structured_rows_truncated(value: &serde_json::Value) -> bool {
+    value
+        .get("rows_truncated")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn structured_format(kind: FileKind, hint: &str) -> String {
