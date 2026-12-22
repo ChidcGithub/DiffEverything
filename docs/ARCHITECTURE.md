@@ -8,6 +8,7 @@ crates/
 │  ├─ src/detect.rs          extension + magic bytes + text heuristics
 │  ├─ src/model.rs           report model (DiffReport / DiffNode / DiffBody)
 │  ├─ src/engine.rs          orchestration: read, dispatch, recursion, stats, limits
+│  ├─ src/parallel.rs        scoped worker-fan-out gate for sequential/lazy runs
 │  ├─ src/merge.rs           three-way text merge
 │  ├─ src/patch.rs           bsdiff patch creation/apply
 │  ├─ src/image_export.rs    heatmaps and side-by-side images
@@ -247,6 +248,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 
 - Directory and archive entries are compared with rayon. Each worker gets a forked `Ctx` (summary, warnings, excludes); summaries and warnings are merged in path order after collection, so output is deterministic.
 - `--jobs` defaults to 4; `--jobs 0` uses the rayon global pool, `--jobs 1` runs sequentially, and larger values build a bounded local thread pool.
+- `--lazy` (also accepted as `-lazy`) minimizes initialization and live memory without changing reports or exit codes. `compare_files` resolves the path-based comparators and detected kinds before reading: equal files are confirmed with fixed 64 KiB streaming buffers, `Binary`/`Unknown`/`Office` inputs run a 16-byte-row streaming binary diff (`binary::compare_binary_files`) through two 64 KiB `BufReader`s, and UTF-8 text pairs above 1 MiB use the bounded `text_stream` window. Top-level ZIP/TAR inputs use the file-backed archive streams at any size. Parser dispatch uses a static registry slice (no eager `Vec`); plain line diffs do not query tree-sitter grammars, ProGuard mappings load only when the DEX parser runs, packer sampling is bounded to 8 MiB in lazy mode, and the CLI defaults lazy runs to `--jobs 1` unless `--jobs` is explicit. The thread-local `parallel` scope makes `--jobs 1` and lazy runs execute the document/workbook/structured/ARSC/DEX side joins and decompilation iterators sequentially without initializing rayon's global pool. Passing an explicit `--jobs N` restores parallel container work while retaining the streaming parsers. Streaming helpers return `None` on length/metadata races and fall back to the bounded full-read path.
 - `ProgressHandle` is a thread-safe stderr sink. It reports entry counts and accepts messages from the engine and Kaspersky scanner; `--progress` forces it, `--no-progress`/`--quiet` disable it.
 - Kaspersky integration auto-detects `avp.com` under common installation paths, checks the `AVP*` service state, and runs `SCAN ... /i0 /R:<temp-report>`. `/i0` is report-only: no disinfection or deletion. Threats abort with exit code `2`; a missing installation or stopped service is a warning. Reports are decoded from UTF-8/UTF-16 and parsed for detection lines.
 - Linked inputs (HTTP(S) files and Git repositories) run the Kaspersky scan by default after download/clone. `--no-security-scan` skips it; `--security-scan` forces a scan for local comparisons.
@@ -254,7 +256,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 ## Packed Application Detection
 
 - `packers.rs` inspects executable section names (UPX0/UPX1, .aspack, .themida, .vmp0/.vmp1, .enigma*, .mpress*, .pec, .nsp*, .armadillo, .obsidium, .pelock, .telock, .molebox, .boxed, .rlpack). APK/AAB inputs are checked for known shell libraries (360 Jiagu, Tencent Legu, Bangcle, Alibaba, Baidu, Naqu, NetEase). Raw embedded strings are intentionally not used as evidence, preventing the tool's own signature table from flagging its executable.
-- Detection reads at most 64 MiB; larger executables are sampled at the head and tail so detection stays bounded.
+- Detection reads at most 64 MiB; larger executables are sampled at the head and tail so detection stays bounded. Lazy mode lowers the full-read ceiling to 8 MiB and keeps the same head/tail sampling; APK/AAB detection reads only ZIP central-directory metadata in both modes.
 - The CLI prints the detected packer and evidence, warns about license/legal implications, and prompts `Continue analysis? [y/N]`. `-y` approves; non-interactive runs without `-y` exit 2. Accepted detections are appended to report warnings.
 
 ## Completely Different Verdict

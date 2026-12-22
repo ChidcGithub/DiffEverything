@@ -480,6 +480,11 @@ struct Cli {
     #[arg(help_heading = "Sessions & remote", long, value_name = "FILE")]
     sftp_known_hosts: Option<PathBuf>,
 
+    /// Lazy minimal-memory mode: load only the parser state each input needs,
+    /// stream equal/binary/text files and avoid eager worker pools (-lazy also accepted)
+    #[arg(help_heading = "Performance", long)]
+    lazy: bool,
+
     /// Worker threads for directory/archive comparison (0 = all cores, 1 = sequential)
     #[arg(
         help_heading = "Performance",
@@ -756,9 +761,32 @@ fn main() {
     std::process::exit(code);
 }
 
+fn normalized_args() -> Vec<OsString> {
+    let mut after_separator = false;
+    std::env::args_os()
+        .map(|arg| {
+            if after_separator {
+                return arg;
+            }
+            if arg == "--" {
+                after_separator = true;
+                return arg;
+            }
+            // Accept the commonly typed single-dash spelling without
+            // consuming a positional file literally named "-lazy" after "--".
+            if arg == "-lazy" {
+                OsString::from("--lazy")
+            } else {
+                arg
+            }
+        })
+        .collect()
+}
+
 fn run() -> Result<i32> {
-    let matches = Cli::command().get_matches();
+    let matches = Cli::command().get_matches_from(normalized_args());
     let detail_explicit = matches.value_source("detail") == Some(ValueSource::CommandLine);
+    let jobs_explicit = matches.value_source("jobs") == Some(ValueSource::CommandLine);
     let cli = Cli::from_arg_matches(&matches)?;
     error_report::set_no_color(cli.no_color);
     if let Some(format) = &cli.support {
@@ -829,6 +857,7 @@ fn run() -> Result<i32> {
     options.ignore_whitespace = cli.ignore_whitespace;
     options.ignore_case = cli.ignore_case;
     options.image_threshold = cli.image_threshold;
+    options.lazy = cli.lazy;
     options.jobs = cli.jobs;
     if let DetailMode::Concise(limit) = cli.detail {
         options.concise_limit = Some(limit);
@@ -956,6 +985,18 @@ fn run() -> Result<i32> {
             (left, right)
         }
     };
+
+    // Apply CLI overrides after session loading. Lazy mode minimizes workers
+    // unless the caller explicitly selected --jobs (or a saved session already
+    // bound a lazy configuration).
+    if cli.lazy {
+        options.lazy = true;
+    }
+    if jobs_explicit {
+        options.jobs = cli.jobs;
+    } else if cli.lazy {
+        options.jobs = 1;
+    }
 
     let left_text = left_spec.to_string_lossy().into_owned();
     let right_text = right_spec.to_string_lossy().into_owned();
@@ -1134,7 +1175,14 @@ fn run() -> Result<i32> {
     let mut packed_warnings = Vec::new();
     let mut packed = Vec::new();
     for (side, path) in [("left", &left), ("right", &right)] {
-        for packer in detect_packers(path) {
+        let detected = if cli.lazy {
+            // Bound the sampling read so lazy mode does not pull an entire
+            // executable into memory just for section-name evidence.
+            diff_core::packers::detect_packers_bounded(path, 8 * 1024 * 1024)
+        } else {
+            detect_packers(path)
+        };
+        for packer in detected {
             packed.push((side, packer));
         }
     }

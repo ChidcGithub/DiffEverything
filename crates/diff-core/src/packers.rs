@@ -15,6 +15,14 @@ pub struct PackerInfo {
 const DETECTION_READ_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub fn detect_packers(path: &Path) -> Vec<PackerInfo> {
+    detect_packers_bounded(path, DETECTION_READ_LIMIT)
+}
+
+/// Packer detection with a caller-selectable full-read ceiling. Executables
+/// larger than `max_read` are sampled from the head and tail instead of being
+/// read whole; APK/AAB detection only reads the ZIP central directory and is
+/// unaffected by the ceiling.
+pub fn detect_packers_bounded(path: &Path, max_read: u64) -> Vec<PackerInfo> {
     if !path.is_file() {
         return Vec::new();
     }
@@ -31,19 +39,19 @@ pub fn detect_packers(path: &Path) -> Vec<PackerInfo> {
     let Ok(metadata) = fs::metadata(path) else {
         return Vec::new();
     };
-    if metadata.len() > DETECTION_READ_LIMIT {
+    if metadata.len() > max_read {
         // Section headers and typical packer signatures live near the start;
         // UPX also leaves its marker near the end. Avoid loading huge files.
+        let part = (max_read / 2).clamp(1, 4 * 1024 * 1024) as usize;
         let mut data = Vec::new();
         if let Ok(mut file) = fs::File::open(path) {
             use std::io::{Read, Seek, SeekFrom};
-            let head = 4 * 1024 * 1024;
-            let mut buffer = vec![0u8; head];
+            let mut buffer = vec![0u8; part];
             if let Ok(read) = file.read(&mut buffer) {
                 data.extend_from_slice(&buffer[..read]);
             }
-            if file.seek(SeekFrom::End(-(head as i64))).is_ok() {
-                let mut buffer = vec![0u8; head];
+            if file.seek(SeekFrom::End(-(part as i64))).is_ok() {
+                let mut buffer = vec![0u8; part];
                 if let Ok(read) = file.read(&mut buffer) {
                     data.extend_from_slice(&buffer[..read]);
                 }

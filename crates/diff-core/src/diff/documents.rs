@@ -1348,7 +1348,8 @@ pub fn compare_pdf_documents(
 ) -> std::result::Result<DocumentDiff, String> {
     // Parse both sides concurrently, but keep one Document per side. The old
     // implementation loaded each PDF three times (text, blocks and metadata).
-    let (left_parsed, right_parsed) = rayon::join(|| parse_pdf(left), || parse_pdf(right));
+    let (left_parsed, right_parsed) =
+        crate::parallel::join(|| parse_pdf(left), || parse_pdf(right));
     let left_parsed = left_parsed?;
     let right_parsed = right_parsed?;
     // Positioned blocks decode content strings as UTF-8/UTF-16. Ordinary PDF
@@ -2747,7 +2748,7 @@ pub fn compare_odf_documents_with_budget(
     budget: Arc<ResourceBudget>,
     max_entry_bytes: u64,
 ) -> std::result::Result<DocumentDiff, String> {
-    let (left_result, right_result) = rayon::join(
+    let (left_result, right_result) = crate::parallel::join(
         || -> std::result::Result<(ParsedOdf, MediaHashes, bool), String> {
             let package = Package::with_limits(left, Some(budget.clone()), max_entry_bytes)?;
             let parsed = parse_odf_document(&package, format, max_blocks)?;
@@ -3004,7 +3005,7 @@ pub fn compare_ofd_documents(
     right: &[u8],
 ) -> std::result::Result<DocumentDiff, String> {
     let (left_result, right_result) =
-        rayon::join(|| parse_ofd_side(left), || parse_ofd_side(right));
+        crate::parallel::join(|| parse_ofd_side(left), || parse_ofd_side(right));
     let (left_doc, left_media, left_incomplete) = left_result?;
     let (right_doc, right_media, right_incomplete) = right_result?;
     let mut diff = compare_page_blocks(
@@ -3142,7 +3143,7 @@ pub fn compare_docx_documents_with_budget(
     budget: Arc<ResourceBudget>,
     max_entry_bytes: u64,
 ) -> std::result::Result<DocumentDiff, String> {
-    let (left_result, right_result) = rayon::join(
+    let (left_result, right_result) = crate::parallel::join(
         || -> std::result::Result<(ParsedDocx, MediaHashes, bool), String> {
             let package = Package::with_limits(left, Some(budget.clone()), max_entry_bytes)?;
             let parsed = parse_docx(&package, max_blocks, max_table_rows)?;
@@ -4334,7 +4335,7 @@ pub fn compare_pptx_documents_with_budget(
     budget: Arc<ResourceBudget>,
     max_entry_bytes: u64,
 ) -> std::result::Result<PresentationDiff, String> {
-    let (left_result, right_result) = rayon::join(
+    let (left_result, right_result) = crate::parallel::join(
         || {
             let package = Package::with_limits(left, Some(budget.clone()), max_entry_bytes)?;
             parse_pptx_slides(&package, max_slides)

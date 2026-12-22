@@ -42,7 +42,7 @@ pub fn compare_workbooks_with_budget(
         let (book, input_truncated) = read_workbook(bytes, max_cells, meta.as_ref())?;
         Ok((book, meta, input_truncated))
     };
-    let (left_side, right_side) = rayon::join(|| parse_side(left), || parse_side(right));
+    let (left_side, right_side) = crate::parallel::join(|| parse_side(left), || parse_side(right));
     let (left_book, left_meta, left_input_truncated) = left_side?;
     let (right_book, right_meta, right_input_truncated) = right_side?;
     let ignored_columns: BTreeSet<String> = ignore_columns

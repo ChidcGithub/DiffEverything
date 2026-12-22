@@ -1,6 +1,151 @@
 use crate::model::{BinaryDiff, BinaryTail, HexRow, PresenceSide};
+use std::fs::File;
+use std::io::{BufReader, ErrorKind, Read};
+use std::path::Path;
 
 const BYTES_PER_ROW: usize = 16;
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// File-backed equivalent of [`compare_binary`] used by lazy mode.
+///
+/// The files are read in sixteen-byte rows through two fixed 64 KiB buffers,
+/// so peak extra memory is independent of file size. Returns `Ok(None)` when
+/// the files no longer match the caller's metadata snapshot (a concurrent
+/// resize), letting the engine fall back to its bounded full-read path.
+pub fn compare_binary_files(
+    left_path: &Path,
+    right_path: &Path,
+    left_len: u64,
+    right_len: u64,
+    max_rows: usize,
+) -> std::io::Result<Option<BinaryDiff>> {
+    let left_file = File::open(left_path)?;
+    let right_file = File::open(right_path)?;
+    if left_file.metadata()?.len() != left_len || right_file.metadata()?.len() != right_len {
+        return Ok(None);
+    }
+    let mut left = BufReader::with_capacity(STREAM_BUFFER_BYTES, left_file);
+    let mut right = BufReader::with_capacity(STREAM_BUFFER_BYTES, right_file);
+    let max_len = left_len.max(right_len);
+    let common = left_len.min(right_len);
+    let mut offset = 0u64;
+    let mut differing_bytes = 0u64;
+    let mut first_difference = None;
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut common_equal = true;
+    let mut extra_byte: Option<u8> = None;
+    let mut extra_same = true;
+
+    while offset < max_len {
+        let row_len = (max_len - offset).min(BYTES_PER_ROW as u64) as usize;
+        let left_n = left_len.saturating_sub(offset).min(row_len as u64) as usize;
+        let right_n = right_len.saturating_sub(offset).min(row_len as u64) as usize;
+        let mut left_buffer = [0u8; BYTES_PER_ROW];
+        let mut right_buffer = [0u8; BYTES_PER_ROW];
+        if left_n > 0
+            && let Err(error) = left.read_exact(&mut left_buffer[..left_n])
+        {
+            return if error.kind() == ErrorKind::UnexpectedEof {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        if right_n > 0
+            && let Err(error) = right.read_exact(&mut right_buffer[..right_n])
+        {
+            return if error.kind() == ErrorKind::UnexpectedEof {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let mut row_differs = false;
+        for index in 0..row_len {
+            let left_byte = (index < left_n).then_some(left_buffer[index]);
+            let right_byte = (index < right_n).then_some(right_buffer[index]);
+            let absolute = offset + index as u64;
+            if absolute < common {
+                if left_byte != right_byte {
+                    common_equal = false;
+                }
+            } else {
+                let extra = if left_n > right_n {
+                    left_byte
+                } else {
+                    right_byte
+                };
+                if let Some(byte) = extra {
+                    match extra_byte {
+                        Some(first) if first != byte => extra_same = false,
+                        None => extra_byte = Some(byte),
+                        _ => {}
+                    }
+                }
+            }
+            if left_byte != right_byte {
+                differing_bytes += 1;
+                if first_difference.is_none() {
+                    first_difference = Some(absolute);
+                }
+                row_differs = true;
+            }
+        }
+        if row_differs {
+            if rows.len() < max_rows {
+                rows.push(HexRow {
+                    offset,
+                    left_hex: format_hex(&left_buffer[..left_n], row_len),
+                    right_hex: format_hex(&right_buffer[..right_n], row_len),
+                    left_ascii: format_ascii(&left_buffer[..left_n], row_len),
+                    right_ascii: format_ascii(&right_buffer[..right_n], row_len),
+                });
+            } else {
+                truncated = true;
+            }
+        }
+        offset += row_len as u64;
+    }
+
+    if left.get_ref().metadata()?.len() != left_len
+        || right.get_ref().metadata()?.len() != right_len
+    {
+        return Ok(None);
+    }
+
+    if left_len != right_len && common_equal {
+        let (side, extra_len) = if left_len > right_len {
+            (PresenceSide::LeftOnly, left_len - right_len)
+        } else {
+            (PresenceSide::RightOnly, right_len - left_len)
+        };
+        return Ok(Some(BinaryDiff {
+            left_len,
+            right_len,
+            differing_bytes: extra_len,
+            first_difference: Some(common),
+            rows: Vec::new(),
+            tail: Some(BinaryTail {
+                side,
+                start: common,
+                length: extra_len,
+                repeated_byte: if extra_same { extra_byte } else { None },
+            }),
+            truncated: false,
+        }));
+    }
+
+    Ok(Some(BinaryDiff {
+        left_len,
+        right_len,
+        differing_bytes,
+        first_difference,
+        rows,
+        tail: None,
+        truncated,
+    }))
+}
 
 /// Produce a human-readable hex diff. Only rows with differences are kept;
 /// the scan still counts every differing byte so the summary is exact.

@@ -6,6 +6,48 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Lazy Mode (post v2.0.0-indev1222-fastup working tree)
+
+`--lazy` (also accepted as `-lazy`) adds a minimal-memory execution path that
+keeps reports and exit codes unchanged:
+
+- Static parser dispatch without eager registry allocation, tree-sitter
+  grammar probing only when syntax modes need it, deferred ProGuard/R8 mapping
+  loading until DEX comparison, 8 MiB bounded packer sampling in lazy CLI
+  runs, and default `--jobs 1` with a scoped sequential gate for module-level
+  joins/DEX decompilation. Explicit `--jobs N` restores parallel containers.
+- Streaming file paths: fixed-buffer equality checks, 16-byte-row file-backed
+  binary diffs, bounded UTF-8 text windows above 1 MiB regardless of file
+  extension, path-based audio/video/PDF-OCR comparison before materializing
+  bytes, and file-backed top-level ZIP/TAR readers at any size. Metadata/length
+  races fall back to the bounded full-read path.
+- Regression coverage added: `parallel::tests::scope_overrides_and_restores_parallel_flag`,
+  `diff::binary::tests::file_streaming_matches_in_memory_binary_diff`,
+  `diff::binary::tests::file_streaming_falls_back_when_metadata_is_stale`, and
+  `lazy_mode_matches_default_reports_and_accepts_legacy_spelling` (compares
+  normalized JSON reports for text, JSON, binary, ZIP, uncompressed/compressed
+  TAR, audio, image, PDF, DOCX, PPTX, XLSX, SQLite and APK fixtures and checks
+  the `-lazy` spelling).
+- Measured on the all-features release binary: a pair of 48 MiB binary files
+  drops from 104.3 MB to 8.2 MB peak working set (92% lower) for differing
+  inputs and 7.8 MB for equal inputs; `docs/PERFORMANCE.md` records the full
+  default-vs-lazy table and the sequential-container time trade-off.
+
+Local verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 796 tests
+cargo test --workspace --locked --no-default-features                        passed: 755 tests
+cargo test --workspace --locked --all-features                               passed: 816 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 (full release binary)                                 passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
+```
+
 ## Performance and Input-Trust Pass (v2.0.0-indev1222-fastup)
 
 This pass keeps the feature set unchanged and updates the display version to

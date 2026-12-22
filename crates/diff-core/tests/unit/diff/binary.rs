@@ -118,6 +118,69 @@ fn reports_only_differing_rows_at_large_offsets() {
 }
 
 #[test]
+fn file_streaming_matches_in_memory_binary_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut large_left = vec![0u8; 4096];
+    for (index, byte) in large_left.iter_mut().enumerate() {
+        *byte = (index % 251) as u8;
+    }
+    let mut large_right = large_left.clone();
+    large_right[17] ^= 0x55;
+    large_right[2049] ^= 0x01;
+    large_right[4095] ^= 0x80;
+    let cases = [
+        (vec![], vec![]),
+        (b"same".to_vec(), b"same".to_vec()),
+        (b"a".to_vec(), b"bcd".to_vec()),
+        (vec![0u8; 16 * 5], vec![1u8; 16 * 5]),
+        (large_left.clone(), large_right),
+        ([vec![7u8; 1020], vec![9u8; 100]].concat(), vec![7u8; 1020]),
+        (vec![7u8; 1020], [vec![7u8; 1020], vec![9u8; 100]].concat()),
+        (
+            [vec![7u8; 1020], vec![8u8; 80]].concat(),
+            [vec![7u8; 1020], vec![9u8; 80]].concat(),
+        ),
+    ];
+    for (case_index, (left, right)) in cases.iter().enumerate() {
+        let left_path = dir.path().join(format!("left-{case_index}.bin"));
+        let right_path = dir.path().join(format!("right-{case_index}.bin"));
+        std::fs::write(&left_path, left).unwrap();
+        std::fs::write(&right_path, right).unwrap();
+        for max_rows in [0usize, 1, 3, 200] {
+            let expected = compare_binary(left, right, max_rows);
+            let streamed = compare_binary_files(
+                &left_path,
+                &right_path,
+                left.len() as u64,
+                right.len() as u64,
+                max_rows,
+            )
+            .unwrap()
+            .expect("unchanged files");
+            assert_eq!(
+                serde_json::to_value(&streamed).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "case {case_index}, max_rows {max_rows}"
+            );
+        }
+    }
+}
+
+#[test]
+fn file_streaming_falls_back_when_metadata_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.bin");
+    let right = dir.path().join("right.bin");
+    std::fs::write(&left, b"abcdef").unwrap();
+    std::fs::write(&right, b"abcxyz").unwrap();
+    assert!(
+        compare_binary_files(&left, &right, 5, 6, 10)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn handles_empty_sides_and_one_sided_tails() {
     let diff = compare_binary(&[], &[1, 2, 3], 0);
     assert_eq!(diff.left_len, 0);

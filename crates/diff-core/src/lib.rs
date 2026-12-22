@@ -15,6 +15,7 @@ pub mod model;
 pub mod ocr;
 pub mod packers;
 pub(crate) mod panic_guard;
+pub(crate) mod parallel;
 pub mod patch;
 pub mod pdf_visual;
 pub mod progress;

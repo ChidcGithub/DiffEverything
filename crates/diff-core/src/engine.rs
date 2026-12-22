@@ -1109,6 +1109,11 @@ pub struct DiffOptions {
     /// rayon global pool; 1 disables parallelism; default 4.
     #[serde(default = "default_jobs")]
     pub jobs: usize,
+    /// Lazy/minimal-memory mode: avoid initializing unrelated parser state,
+    /// defer optional mappings, skip eager worker pools, and stream equal,
+    /// binary and large UTF-8 text files instead of materializing both sides.
+    #[serde(default)]
+    pub lazy: bool,
     /// Total unpacked bytes (archive entries, decompressed streams, every
     /// nesting level, both sides) one comparison may materialize.
     #[serde(default = "default_max_expanded_bytes")]
@@ -1171,6 +1176,7 @@ impl Default for DiffOptions {
             pdf_visual_output: None,
             decompile: None,
             jobs: 4,
+            lazy: false,
             max_expanded_bytes: DEFAULT_MAX_EXPANDED_BYTES,
             max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES,
         }
@@ -1249,7 +1255,12 @@ impl DiffEngine {
 
     pub fn compare(&self, left: &Path, right: &Path) -> Result<DiffReport> {
         let started = Instant::now();
-        let _mapping = self.proguard_mapping()?;
+        let _parallel_scope = crate::parallel::scope(self.options.jobs != 1);
+        if !self.options.lazy {
+            // Eager validation is part of the historical default contract; lazy
+            // mode loads the mapping only if a DEX/APK entry actually uses it.
+            let _mapping = self.proguard_mapping()?;
+        }
         let left_kind = detect_file(left);
         let right_kind = detect_file(right);
         let mut ctx = Ctx {
@@ -1520,6 +1531,82 @@ impl DiffEngine {
         }
 
         let input_bytes = left_meta.len().saturating_add(right_meta.len());
+        // Lazy mode resolves the path-based comparators and cheap streaming
+        // paths before either file is materialized. Only the parser selected
+        // for the detected kinds can initialize; equal files, binary diffs and
+        // large UTF-8 text diffs never hold both complete files in memory.
+        let lazy_detected = if self.options.lazy {
+            let left_kind = detect_file(left);
+            let right_kind = detect_file(right);
+            let kind = effective_kind(left_kind, right_kind);
+            warn_type_mismatch(label, left_kind, right_kind, ctx);
+            if let Some(node) =
+                self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+            {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            if self.options.pdf_visual.is_none()
+                && left_meta.len() == right_meta.len()
+                && files_byte_identical(left, right)?
+            {
+                let node = equal_node(label, kind, "files are byte-identical");
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            if matches!(
+                kind,
+                FileKind::Binary | FileKind::Office | FileKind::Unknown
+            ) && let Some(node) = self.compare_binary_files_lazy(
+                label,
+                left,
+                right,
+                left_meta.len(),
+                right_meta.len(),
+                kind,
+                ctx,
+            )? {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            if kind == FileKind::Text
+                && input_bytes >= 1024 * 1024
+                && self.options.mode == DiffMode::Text
+                && !self.options.ignore_comments
+                && !self.options.ignore_whitespace
+                && !self.options.ignore_case
+                && let Some(window) = text_stream::try_text_window(
+                    left,
+                    right,
+                    left_meta.len(),
+                    right_meta.len(),
+                    self.options.context,
+                )?
+            {
+                let node = self.compare_text_window(label, window, ctx);
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            // File-backed archive readers keep only central-directory/catalog
+            // metadata and one bounded entry batch in memory. In lazy mode use
+            // them for every top-level ZIP/TAR, not only inputs above 8 MiB.
+            if kind == FileKind::Zip
+                && let Some(node) = self.try_compare_zip_files(left, right, label, depth, ctx)?
+            {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            if kind == FileKind::Tar
+                && let Some(node) = self.try_compare_tar_files(left, right, label, depth, ctx)?
+            {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            Some((left_kind, right_kind, kind))
+        } else {
+            None
+        };
+
         let large_zip = input_bytes >= 8 * 1024 * 1024
             && extension_kind(&hint) == Some(FileKind::Zip)
             && extension_kind(&right_name) == Some(FileKind::Zip);
@@ -1529,8 +1616,10 @@ impl DiffEngine {
         // Preserve the byte-identical shortcut (and its single-file summary)
         // for equal archives before entering the file-backed stream readers.
         // The extra sequential check only runs when both files have the same
-        // length; different-length archives skip it entirely.
-        if (large_zip || large_tar)
+        // length; different-length archives skip it entirely. Lazy mode already
+        // performed the equality check above for every kind.
+        if !self.options.lazy
+            && (large_zip || large_tar)
             && left_meta.len() == right_meta.len()
             && files_byte_identical(left, right)?
         {
@@ -1562,8 +1651,10 @@ impl DiffEngine {
 
         // Large plain UTF-8 text files are compared through a bounded window:
         // only the changed middle plus context is materialized, instead of
-        // keeping both complete files in memory.
-        if input_bytes >= 8 * 1024 * 1024
+        // keeping both complete files in memory. Lazy mode already attempted
+        // the window above for every detected text pair.
+        if !self.options.lazy
+            && input_bytes >= 8 * 1024 * 1024
             && extension_kind(&hint) == Some(FileKind::Text)
             && extension_kind(&right_name) == Some(FileKind::Text)
             && self.options.mode == DiffMode::Text
@@ -1621,16 +1712,30 @@ impl DiffEngine {
         };
 
         // Detect from the bytes already in memory instead of opening both
-        // files a second time just to sniff a 4 KiB header.
-        let left_kind = detect_header_bytes(&hint, &left_bytes);
-        let right_kind = detect_header_bytes(&right_name, &right_bytes);
-        let kind = effective_kind(left_kind, right_kind);
-        warn_type_mismatch(label, left_kind, right_kind, ctx);
+        // files a second time just to sniff a 4 KiB header. In lazy mode the
+        // bytes are only read after the path-based/streaming paths above were
+        // not applicable, and the special comparators already ran once.
+        let (left_kind, right_kind, kind) = if let Some(detected) = lazy_detected {
+            detected
+        } else {
+            let left_kind = detect_header_bytes(&hint, &left_bytes);
+            let right_kind = detect_header_bytes(&right_name, &right_bytes);
+            let kind = effective_kind(left_kind, right_kind);
+            warn_type_mismatch(label, left_kind, right_kind, ctx);
+            if let Some(node) =
+                self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+            {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
+            (left_kind, right_kind, kind)
+        };
 
         if left_bytes.len() as u64 > limit || right_bytes.len() as u64 > limit {
             drop(permit);
-            if let Some(node) =
-                self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+            if lazy_detected.is_none()
+                && let Some(node) =
+                    self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
             {
                 record_file_result(&node, ctx);
                 return Ok(node);
@@ -1644,13 +1749,6 @@ impl DiffEngine {
                 kind,
                 ctx,
             );
-        }
-
-        if let Some(node) =
-            self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
-        {
-            record_file_result(&node, ctx);
-            return Ok(node);
         }
 
         if file_progress && let Some(progress) = &self.progress {
@@ -2429,7 +2527,7 @@ impl DiffEngine {
                 detail_truncated,
             );
         }
-        let (left_result, right_result) = rayon::join(
+        let (left_result, right_result) = crate::parallel::join(
             || structured::parse_structured(left_kind, left),
             || structured::parse_structured(right_kind, right),
         );
@@ -3417,7 +3515,8 @@ impl DiffEngine {
         right: &[u8],
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
-        let (left_result, right_result) = rayon::join(|| arsc::parse(left), || arsc::parse(right));
+        let (left_result, right_result) =
+            crate::parallel::join(|| arsc::parse(left), || arsc::parse(right));
         match (left_result, right_result) {
             (Ok(left), Ok(right)) => {
                 let diff = structured::compare_values(
@@ -3472,6 +3571,42 @@ impl DiffEngine {
             false,
             detail_truncated,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_binary_files_lazy(
+        &self,
+        label: &str,
+        left: &Path,
+        right: &Path,
+        left_len: u64,
+        right_len: u64,
+        kind: FileKind,
+        ctx: &mut Ctx,
+    ) -> Result<Option<DiffNode>> {
+        let Some(diff) =
+            binary::compare_binary_files(left, right, left_len, right_len, self.options.max_rows)?
+        else {
+            return Ok(None);
+        };
+        if kind == FileKind::Office {
+            ctx.warn(format!(
+                "{}: legacy Office format diff is not implemented; falling back to binary",
+                display_label(label)
+            ));
+        }
+        ctx.summary.bytes_differing += diff.differing_bytes;
+        let status = if diff.differing_bytes == 0 {
+            DiffStatus::Equal
+        } else {
+            DiffStatus::Different
+        };
+        let detail_truncated = diff.truncated;
+        Ok(Some(mark_truncation(
+            DiffNode::new(label, status, DiffBody::Binary(diff)),
+            false,
+            detail_truncated,
+        )))
     }
 
     fn compare_entry_sets<F>(
@@ -6340,7 +6475,11 @@ impl FormatParser for TextParser {
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
         let (label, hint) = (args.label, args.hint);
-        let has_syntax = tokens::language_for_name(hint).is_some();
+        // Plain line diffs do not need a tree-sitter grammar handle. Lazy mode
+        // in particular should not initialize syntax parsers for text inputs
+        // unless token/tree/graph or comment-ignoring mode actually asks.
+        let needs_syntax = engine.options.mode != DiffMode::Text || engine.options.ignore_comments;
+        let has_syntax = needs_syntax && tokens::language_for_name(hint).is_some();
         if has_syntax
             && matches!(engine.options.mode, DiffMode::Tree | DiffMode::Graph)
             && let Some(node) = engine.compare_tree_bytes(label, hint, args.left, args.right, ctx)
@@ -6803,29 +6942,29 @@ static DOCUMENT_PARSER: DocumentParser = DocumentParser;
 static WORKBOOK_PARSER: WorkbookParser = WorkbookParser;
 static BINARY_PARSER: BinaryParser = BinaryParser;
 
-/// The engine's parser registry: one entry per format parser, consulted by
-/// `compare_bytes_internal` for every comparison. Parsers are found by their
-/// declared `kinds`, so new formats plug in without touching the dispatcher.
+/// The engine's parser registry: one static entry per format parser, consulted
+/// by `compare_bytes_internal` for every comparison. Using a static slice avoids
+/// even the one-time heap allocation of a lazily built `Vec`; only the parser
+/// selected for the detected kind is invoked, so unrelated format modules stay
+/// dormant for the whole run.
 fn parser_registry() -> &'static [&'static dyn FormatParser] {
-    static REGISTRY: OnceLock<Vec<&'static dyn FormatParser>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        vec![
-            &TEXT_PARSER,
-            &STRUCTURED_PARSER,
-            &NOTEBOOK_PARSER,
-            &SQLITE_PARSER,
-            &EXECUTABLE_PARSER,
-            &DEX_PARSER,
-            &FONT_PARSER,
-            &TABLE_PARSER,
-            &IMAGE_PARSER,
-            &COMPRESSION_PARSER,
-            &ARCHIVE_PARSER,
-            &DOCUMENT_PARSER,
-            &WORKBOOK_PARSER,
-            &BINARY_PARSER,
-        ]
-    })
+    const PARSERS: [&dyn FormatParser; 14] = [
+        &TEXT_PARSER,
+        &STRUCTURED_PARSER,
+        &NOTEBOOK_PARSER,
+        &SQLITE_PARSER,
+        &EXECUTABLE_PARSER,
+        &DEX_PARSER,
+        &FONT_PARSER,
+        &TABLE_PARSER,
+        &IMAGE_PARSER,
+        &COMPRESSION_PARSER,
+        &ARCHIVE_PARSER,
+        &DOCUMENT_PARSER,
+        &WORKBOOK_PARSER,
+        &BINARY_PARSER,
+    ];
+    &PARSERS
 }
 
 fn parser_for(kind: FileKind) -> Option<&'static dyn FormatParser> {

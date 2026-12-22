@@ -78,20 +78,29 @@ impl DecompileContext {
 pub fn decompile_dex_classes(bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let dex = DexFile::parse(bytes, None).map_err(|error| format!("DEX parse: {error:?}"))?;
     let context = DecompileContext::new(&dex);
-    let classes: Vec<(String, String)> = dex
-        .class_defs
-        .par_iter()
-        .enumerate()
-        .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
-        .map(|(_, class_def)| {
-            let descriptor = dex
-                .get_type_descriptor(class_def.class_idx)
-                .unwrap_or("L?;")
-                .to_string();
-            let source = context.decompile(&dex, bytes, class_def, &descriptor);
-            (descriptor, source)
-        })
-        .collect();
+    let decompile = |class_def: &ClassDefItem| {
+        let descriptor = dex
+            .get_type_descriptor(class_def.class_idx)
+            .unwrap_or("L?;")
+            .to_string();
+        let source = context.decompile(&dex, bytes, class_def, &descriptor);
+        (descriptor, source)
+    };
+    let classes: Vec<(String, String)> = if crate::parallel::enabled() {
+        dex.class_defs
+            .par_iter()
+            .enumerate()
+            .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
+            .map(|(_, class_def)| decompile(class_def))
+            .collect()
+    } else {
+        dex.class_defs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
+            .map(|(_, class_def)| decompile(class_def))
+            .collect()
+    };
     let mut classes_by_descriptor = BTreeMap::new();
     for (descriptor, source) in classes {
         classes_by_descriptor.insert(descriptor, source);
@@ -697,18 +706,20 @@ fn decompile_indices(dex: &DexFile, bytes: &[u8], indices: &[usize]) -> BTreeMap
         return BTreeMap::new();
     }
     let context = DecompileContext::new(dex);
-    let classes: Vec<(String, String)> = indices
-        .par_iter()
-        .filter_map(|index| {
-            let class_def = dex.class_defs.get(*index)?;
-            let descriptor = dex
-                .get_type_descriptor(class_def.class_idx)
-                .unwrap_or("L?;")
-                .to_string();
-            let source = context.decompile(dex, bytes, class_def, &descriptor);
-            Some((descriptor, source))
-        })
-        .collect();
+    let decompile = |index: &usize| {
+        let class_def = dex.class_defs.get(*index)?;
+        let descriptor = dex
+            .get_type_descriptor(class_def.class_idx)
+            .unwrap_or("L?;")
+            .to_string();
+        let source = context.decompile(dex, bytes, class_def, &descriptor);
+        Some((descriptor, source))
+    };
+    let classes: Vec<(String, String)> = if crate::parallel::enabled() {
+        indices.par_iter().filter_map(decompile).collect()
+    } else {
+        indices.iter().filter_map(decompile).collect()
+    };
     // Indexed parallel collection preserves input order, so duplicate
     // descriptors resolve deterministically rather than by rayon's reduction
     // order.

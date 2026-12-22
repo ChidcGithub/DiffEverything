@@ -34,7 +34,7 @@ The design draws on diffoscope, Graphtage, difftastic, Open Diff, uni-diff, diff
 | Notebooks | `.ipynb` | Cell-level diff including metadata, tags/execution metadata, attachments, output metadata and unknown fields; global cell-id/duplicate-ID fallback alignment, moved-cell detection, output/execution-count changes; three-way merge with recursive cell/root metadata merging, anchored insertion order and delete-vs-edit conflicts |
 | Merge | Text / notebooks / directories / sync | Three-way merge with whole-line conflict markers and CRLF preservation, clean/conflict exit codes, file/directory type-conflict fixes and non-mutating output containment; directory sync with overlap/traversal/symlink/backup-directory preflight and action-level validation before mutation |
 | Reports | — | ANSI, interactive TUI, JSON, Markdown, self-contained HTML, unified diff |
-| Workflow | — | Exit codes, `--name-only`, `--quiet`, `--summary-only`, format/capability discovery with `--support`, streaming fallback for large files, directory sync, session save/load, external comparator delegation, parallel directory/archive comparison (`--jobs`), terminal progress, packed-application legal prompt, completely-different (>99%) verdict, optional Kaspersky security scan |
+| Workflow | — | Exit codes, `--name-only`, `--quiet`, `--summary-only`, format/capability discovery with `--support`, streaming fallback for large files, lazy minimal-memory mode (`--lazy`/`-lazy`), directory sync, session save/load, external comparator delegation, parallel directory/archive comparison (`--jobs`), terminal progress, packed-application legal prompt, completely-different (>99%) verdict, optional Kaspersky security scan |
 | Linked input | HTTP(S) files, Git repository URLs | Download with embedded aria2 (100 MiB confirmation guard, `-y`), compare locally; `--git-history` compares refs, HEAD and commit metadata (up to 2,000 commits); Kaspersky scan runs by default for linked inputs |
 | Remote input | WebDAV / HTTP(S) / SFTP / SMB | Download files or recursive directories, then compare locally; URL credentials or `--remote-user` / `--remote-password` |
 
@@ -209,6 +209,13 @@ Common examples:
 # Parallel comparison with forced progress
 .\target\release\diff-everything.exe left\ right\ --jobs 8 --progress
 
+# Lazy minimal-memory mode (sequential by default; add --jobs N for parallel containers)
+.\target\release\diff-everything.exe big-old.bin big-new.bin --lazy
+.\target\release\diff-everything.exe old.zip new.zip -lazy
+
+# Lazy mode keeps semantic parsers (for example JSON)
+.\target\release\diff-everything.exe big-old.json big-new.json --lazy --quiet
+
 # Kaspersky security scan (auto-detect; /i0 report-only, no disinfection)
 .\target\release\diff-everything.exe old new --security-scan
 .\target\release\diff-everything.exe old new --security-scan --kaspersky "C:\Program Files (x86)\Kaspersky Lab\Kaspersky 21.27\avp.com"
@@ -284,7 +291,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | `--no-color` | Disable ANSI colors |
 | `--progress` / `--no-progress` | Force/hide progress on stderr; auto when stderr is a terminal |
 | **Performance** | |
-| `--jobs <N>` | Worker threads for directory/archive entries; default 4, `0` = all cores, `1` = sequential |
+| `--lazy` / `-lazy` | Lazy minimal-memory mode: invoke only the parser selected for each input kind, defer tree-sitter probing and ProGuard mappings until needed, skip eager worker pools (defaults to `--jobs 1` unless `--jobs` is explicit), stream equal files, binary diffs, large UTF-8 text windows and file-backed ZIP/TAR inputs. Reports and exit codes stay identical; container comparisons are usually faster with an explicit `--jobs N` |
 | `--aria2 <FILE>` | aria2c executable for linked files; Windows uses the embedded build, other platforms use `aria2c` from PATH, then the built-in HTTP client |
 | `--download-timeout <SECONDS>` | Timeout for linked downloads and Git clones, default 600 |
 | **Security** | |
@@ -390,7 +397,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - ANSI reports use a decorated layout automatically when stdout is a terminal: a labeled banner, aligned inputs, a colored status badge, summary/elapsed fields, section rules, styled markers and line-number gutters. `--style rich` forces it for redirected output; `--style plain` keeps the compact layout for scripts and logs. `--no-color` removes colors but keeps the rich layout.
 - CLI help is grouped by task (`Comparison`, `Output & display`, `Progress`, `Limits`, `Images`, `PDF & OCR`, `Merge & sync`, `Patches`, `Sessions & remote`, `Performance`, `Security`, `Approvals & decompilation`, `External tools`), wraps to the terminal width, and ends with common examples and exit codes.
 - Runtime errors use a structured layout: missing inputs show the left/right path and a spelling hint; other failures list a concise cause chain with targeted hints. Colors follow `--no-color` and `NO_COLOR`.
-- Directory and archive entries are compared in parallel with rayon. `--jobs` defaults to `4`, `--jobs 0` uses all cores, `--jobs 1` is sequential, and larger values cap workers. Results are collected in path order, so reports remain deterministic.
+- Directory and archive entries are compared in parallel with rayon. `--jobs` defaults to `4`, `--jobs 0` uses all cores, `--jobs 1` is sequential, and larger values cap workers. Results are collected in path order, so reports remain deterministic. `--lazy` (or `-lazy`) defaults to one worker unless `--jobs` is given: it avoids creating a worker pool for single-file runs, resolves only the format parser selected for each input, skips tree-sitter grammar probing for plain line diffs, defers ProGuard mapping loading until a DEX/APK entry actually needs it and bounds packer-sampling reads. Equal inputs, binary diffs, large UTF-8 text pairs and top-level ZIP/TAR archives use streaming paths so both complete files are not materialized; a 48 MiB binary pair drops from about 104 MB to about 8 MB peak working set. Output reports and exit codes are identical to the default mode (verified by comparing JSON reports across formats).
 - Progress is written to stderr, never to the report. It uses a spinner plus a `[####----]` bar, item counts and percentage. It is enabled automatically when stderr is a terminal; `--progress` forces it and `--no-progress` (or `--quiet`) disables it.
 - Example terminal layout (colors omitted):
 

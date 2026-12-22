@@ -114,6 +114,66 @@ Honest trade-offs and remaining gaps:
   normalization options, or changed middles above 4 MiB per side, so those
   cases still scale with file size.
 
+## Lazy mode (`--lazy` / `-lazy`)
+
+Lazy mode targets minimum live memory and initialization while keeping reports
+and exit codes identical to the default mode. Rust links all format parsers
+into the executable, so "lazy" here means avoiding runtime initialization and
+allocations for modules the inputs do not need, not dynamic library loading:
+only the parser selected for the detected kind is invoked, plain line diffs do
+not query tree-sitter grammars, ProGuard/R8 mappings are loaded only when a DEX
+entry is actually compared, packer sampling in the CLI is bounded to 8 MiB,
+and the default lazy run uses one worker (`--jobs 1`) so no rayon pool is
+created for single-file comparisons. Module-level side joins and DEX
+decompilation iterators also run sequentially in that scope. Explicit
+`--jobs N` still enables parallel container work while keeping the streaming
+file paths.
+
+Measured on the same machine with the all-features release binary
+(`2.0.0-indev1222-fastup`), `--max-entries 20000`, best wall time and peak
+working set over three runs. Default runs used `--jobs 4`; lazy runs used
+`--lazy` without an explicit `--jobs` (so one worker). Binary cases are two
+synthetic 48 MiB files with four byte edits (`binary-48mb-diff`) and an
+identical pair (`binary-48mb-equal`).
+
+| Case | Default ms | Lazy ms | Default peak MB | Lazy peak MB | Peak change |
+|---|---:|---:|---:|---:|---:|
+| `binary-48mb-diff` | 123.2 | 153.4 | 104.3 | 8.2 | -92% |
+| `binary-48mb-equal` | 96.8 | 63.1 | 104.3 | 7.8 | -93% |
+| `text-prefix-large` | 154.3 | 175.7 | 8.8 | 8.4 | -5% |
+| `json-large` | 84.8 | 79.8 | 14.6 | 16.5 | +13% (noise) |
+| `directory-10k` | 1027.9 | 2709.0 | 21.1 | 20.5 | -3% |
+| `zip-10k` | 106.7 | 344.5 | 35.6 | 32.6 | -8% |
+| `tar-10k` | 185.9 | 233.6 | 26.2 | 24.8 | -5% |
+| `pdf-1000` | 61.1 | 92.2 | 19.4 | 17.7 | -9% |
+
+What lazy mode changes:
+
+- **Files**: equal files are confirmed with fixed 64 KiB streaming buffers
+  before either side is materialized; `Binary`/`Unknown`/`Office` inputs use a
+  file-backed 16-byte-row binary diff through two 64 KiB readers; UTF-8 text
+  pairs above 1 MiB use the bounded text window regardless of extension; and
+  audio/video/PDF-OCR path-based comparators run before loading file bytes.
+  Metadata/length races fall back to the bounded full-read path.
+- **Archives**: top-level ZIP/APK/JAR and plain TAR inputs use the file-backed
+  catalog/entry readers at any size, not only above the default 8 MiB
+  threshold.
+- **Runtime setup**: the parser registry is a static slice (no one-time `Vec`
+  allocation), syntax grammars are only queried when the mode needs them,
+  lazy mode defers eager mapping validation until a DEX comparison, and the
+  bounded packer detector avoids pulling large executables into memory for
+  section-name evidence.
+- **Trade-offs**: reports stay identical (covered by a CLI test comparing JSON
+  reports after removing `elapsed_ms` across text, JSON, binary, ZIP, TAR,
+  audio, image, PDF, DOCX, PPTX, XLSX, SQLite and APK fixtures), but lazy mode is intentionally
+  sequential by default. Metadata/report-bound containers see only modest
+  memory savings (about 3-9%) and run slower: `directory-10k` 1.03 s -> 2.71 s
+  and `zip-10k` 107 ms -> 345 ms. Pass `--lazy --jobs 4` (or another value) to
+  keep parallel container throughput; the streaming single-file memory savings
+  remain. `json-large` is parser-bound and its small peak-memory difference is
+  run-to-run noise. Building the binary still links every compiled format
+  module; lazy mode avoids invoking and allocating their state unless needed.
+
 Reproduce the 2.0.0 pass with the saved baseline binary and the all-features
 candidate:
 

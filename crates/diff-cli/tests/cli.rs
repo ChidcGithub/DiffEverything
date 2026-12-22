@@ -4313,6 +4313,53 @@ fn html_report_escapes_untrusted_text() {
 }
 
 #[test]
+fn lazy_mode_matches_default_reports_and_accepts_legacy_spelling() {
+    let pairs = [
+        ("text/old.txt", "text/new.txt"),
+        ("json/old.json", "json/new.json"),
+        ("binary/old.bin", "binary/new.bin"),
+        ("zip/old.zip", "zip/new.zip"),
+        ("archives/links-old.tar", "archives/links-new.tar"),
+        ("archives/old.tar.gz", "archives/new.tar.gz"),
+        ("audio/old.wav", "audio/new.wav"),
+        ("images/old.png", "images/new.png"),
+        ("pdf/old.pdf", "pdf/new.pdf"),
+        ("docs/old.docx", "docs/new.docx"),
+        ("docs/old.pptx", "docs/new.pptx"),
+        ("workbook/old.xlsx", "workbook/new.xlsx"),
+        ("sqlite/old.db", "sqlite/new.db"),
+        ("apk/old.apk", "apk/new.apk"),
+    ];
+    for (left_relative, right_relative) in pairs {
+        let left = fixture(left_relative).to_string_lossy().into_owned();
+        let right = fixture(right_relative).to_string_lossy().into_owned();
+        let default = run_str(&[&left, &right, "--format", "json"]);
+        let lazy = run_str(&[&left, &right, "--format", "json", "--lazy"]);
+        assert_eq!(
+            lazy.status.code(),
+            default.status.code(),
+            "{left_relative}/{right_relative}: {}",
+            stderr(&lazy)
+        );
+        let mut default_value: Value = serde_json::from_slice(&default.stdout).unwrap();
+        let mut lazy_value: Value = serde_json::from_slice(&lazy.stdout).unwrap();
+        default_value.as_object_mut().unwrap().remove("elapsed_ms");
+        lazy_value.as_object_mut().unwrap().remove("elapsed_ms");
+        assert_eq!(
+            lazy_value, default_value,
+            "report mismatch for {left_relative}/{right_relative}"
+        );
+    }
+
+    let left = fixture("text/old.txt").to_string_lossy().into_owned();
+    let right = fixture("text/new.txt").to_string_lossy().into_owned();
+    let legacy_spelling = run_str(&[&left, &right, "-lazy", "--quiet"]);
+    assert_eq!(legacy_spelling.status.code(), Some(1));
+    let help = run_str(&["--help"]);
+    assert!(stdout(&help).contains("--lazy"), "{}", stdout(&help));
+}
+
+#[test]
 fn piped_output_has_no_ansi_escapes() {
     let output = run_str(&[
         fixture("text/old.txt").to_str().unwrap(),
