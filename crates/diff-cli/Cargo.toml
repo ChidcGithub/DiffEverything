@@ -27,23 +27,41 @@ syntax-full = [
     "lang-bash",
     "lang-cpp",
     "lang-c-sharp",
+    "lang-dart",
+    "lang-elixir",
+    "lang-haskell",
+    "lang-kotlin",
+    "lang-php",
+    "lang-powershell",
     "lang-ruby",
+    "lang-scala",
+    "lang-sql",
     "lang-swift",
     "lang-typescript",
+    "lang-zig",
 ]
 lang-bash = ["diff-core/lang-bash"]
 lang-c = ["diff-core/lang-c"]
 lang-c-sharp = ["diff-core/lang-c-sharp"]
 lang-cpp = ["diff-core/lang-cpp"]
+lang-dart = ["diff-core/lang-dart"]
+lang-elixir = ["diff-core/lang-elixir"]
 lang-go = ["diff-core/lang-go"]
+lang-haskell = ["diff-core/lang-haskell"]
 lang-java = ["diff-core/lang-java"]
 lang-javascript = ["diff-core/lang-javascript"]
+lang-kotlin = ["diff-core/lang-kotlin"]
 lang-lua = ["diff-core/lang-lua"]
+lang-php = ["diff-core/lang-php"]
+lang-powershell = ["diff-core/lang-powershell"]
 lang-python = ["diff-core/lang-python"]
 lang-ruby = ["diff-core/lang-ruby"]
 lang-rust = ["diff-core/lang-rust"]
+lang-scala = ["diff-core/lang-scala"]
+lang-sql = ["diff-core/lang-sql"]
 lang-swift = ["diff-core/lang-swift"]
 lang-typescript = ["diff-core/lang-typescript"]
+lang-zig = ["diff-core/lang-zig"]
 pdf-report = ["diff-core/pdf-report"]
 pdf-fallback = ["diff-core/pdf-fallback"]
 linked-input = ["dep:ureq", "dep:zstd"]

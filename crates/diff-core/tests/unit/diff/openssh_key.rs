@@ -352,3 +352,438 @@ fn preserves_unknown_key_types_and_rejects_invalid_utf8_strings() {
     .unwrap_err();
     assert!(error.contains("UTF-8"), "{error}");
 }
+
+fn ssh_u64(value: u64) -> Vec<u8> {
+    value.to_be_bytes().to_vec()
+}
+
+fn ssh_u32(value: u32) -> Vec<u8> {
+    value.to_be_bytes().to_vec()
+}
+
+fn encode_options(options: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in options {
+        out.extend_from_slice(&ssh_string(name.as_bytes()));
+        out.extend_from_slice(&ssh_string(data));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cert_blob(
+    key_type: &str,
+    public_key_fields: &[Vec<u8>],
+    nonce: &[u8],
+    serial: u64,
+    cert_type: u32,
+    key_id: &str,
+    principals: &[&str],
+    valid_after: u64,
+    valid_before: u64,
+    critical_options: &[(&str, &[u8])],
+    extensions: &[(&str, &[u8])],
+    reserved: &[u8],
+    signature_key_blob: &[u8],
+    signature_algorithm: &str,
+    signature: &[u8],
+) -> Vec<u8> {
+    let mut blob = ssh_string(key_type.as_bytes());
+    blob.extend_from_slice(&ssh_string(nonce));
+    for field in public_key_fields {
+        blob.extend_from_slice(field);
+    }
+    blob.extend_from_slice(&ssh_u64(serial));
+    blob.extend_from_slice(&ssh_u32(cert_type));
+    blob.extend_from_slice(&ssh_string(key_id.as_bytes()));
+    let mut principals_blob = Vec::new();
+    for principal in principals {
+        principals_blob.extend_from_slice(&ssh_string(principal.as_bytes()));
+    }
+    blob.extend_from_slice(&ssh_string(&principals_blob));
+    blob.extend_from_slice(&ssh_u64(valid_after));
+    blob.extend_from_slice(&ssh_u64(valid_before));
+    blob.extend_from_slice(&ssh_string(&encode_options(critical_options)));
+    blob.extend_from_slice(&ssh_string(&encode_options(extensions)));
+    blob.extend_from_slice(&ssh_string(reserved));
+    blob.extend_from_slice(&ssh_string(signature_key_blob));
+    let mut signature_blob = ssh_string(signature_algorithm.as_bytes());
+    signature_blob.extend_from_slice(&ssh_string(signature));
+    blob.extend_from_slice(&ssh_string(&signature_blob));
+    blob
+}
+
+#[test]
+fn parses_openssh_ed25519_certificate() {
+    let user_key = [0x66; ED25519_KEY_BYTES];
+    let ca_key = [0x77; ED25519_KEY_BYTES];
+    let ca_blob = ed25519_blob(&ca_key);
+    let blob = cert_blob(
+        "ssh-ed25519-cert-v01@openssh.com",
+        &[ssh_string(&user_key)],
+        b"nonce123",
+        0x0102_0304_0506_0708,
+        1,
+        "alice@example",
+        &["alice", "10.0.0.1"],
+        1_700_000_000,
+        1_800_000_000,
+        &[("force-command", b"ls -la"), ("verify-required", b"")],
+        &[("permit-pty", b""), ("permit-user-rc", b"")],
+        b"reserved-data",
+        &ca_blob,
+        "ssh-ed25519",
+        &[0xaa, 0xbb, 0xcc],
+    );
+    let parsed = parse_public_key(
+        key_line("ssh-ed25519-cert-v01@openssh.com", &blob, "cert comment").as_bytes(),
+    )
+    .unwrap();
+
+    assert_eq!(parsed["format"], "openssh-key");
+    assert_eq!(parsed["key_type"], "ssh-ed25519-cert-v01@openssh.com");
+    assert_eq!(parsed["bits"], 256);
+    assert_eq!(parsed["comment"], "cert comment");
+    assert_eq!(parsed["fields"]["key"], hex(&user_key));
+    assert!(parsed.get("options").is_none());
+    assert_eq!(
+        parsed["fingerprint"],
+        format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&blob)))
+    );
+
+    let certificate = &parsed["certificate"];
+    assert_eq!(certificate["nonce"], hex(b"nonce123"));
+    assert_eq!(certificate["serial"], 0x0102_0304_0506_0708u64);
+    assert_eq!(certificate["cert_type"], "user");
+    assert_eq!(certificate["key_id"], "alice@example");
+    let principals = certificate["valid_principals"].as_array().unwrap();
+    assert_eq!(principals.len(), 2);
+    assert_eq!(principals[0], "alice");
+    assert_eq!(principals[1], "10.0.0.1");
+    assert_eq!(certificate["valid_after"], 1_700_000_000u64);
+    assert_eq!(certificate["valid_before"], 1_800_000_000u64);
+    assert_eq!(
+        certificate["critical_options"]["force-command"],
+        hex(b"ls -la")
+    );
+    assert_eq!(certificate["critical_options"]["verify-required"], "");
+    assert_eq!(certificate["extensions"]["permit-pty"], "");
+    assert_eq!(certificate["extensions"]["permit-user-rc"], "");
+    assert_eq!(certificate["reserved"], hex(b"reserved-data"));
+    assert_eq!(certificate["signature_key"]["key_type"], "ssh-ed25519");
+    assert_eq!(certificate["signature_key"]["bits"], 256);
+    assert_eq!(certificate["signature_key"]["fields"]["key"], hex(&ca_key));
+    assert_eq!(
+        certificate["signature_key"]["fingerprint"],
+        format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(Sha256::digest(&ca_blob))
+        )
+    );
+    assert_eq!(certificate["signature"]["algorithm"], "ssh-ed25519");
+    assert_eq!(certificate["signature"]["blob_hex"], "aabbcc");
+
+    let encoded = BASE64.encode(&blob);
+    let with_options = format!("restrict ssh-ed25519-cert-v01@openssh.com {encoded} laptop");
+    let parsed = parse_public_key(with_options.as_bytes()).unwrap();
+    assert_eq!(parsed["options"], "restrict");
+    assert_eq!(parsed["comment"], "laptop");
+    assert_eq!(parsed["certificate"]["key_id"], "alice@example");
+}
+
+#[test]
+fn parses_other_openssh_certificate_key_types() {
+    let ca_key = [0x55; ED25519_KEY_BYTES];
+    let ca_blob = ed25519_blob(&ca_key);
+
+    let rsa_fields = [
+        ssh_mpint_positive(&[0x01, 0x00, 0x01]),
+        ssh_mpint_positive(&[0xc3, 0x01, 0xff]),
+    ];
+    let rsa_blob = cert_blob(
+        "ssh-rsa-cert-v01@openssh.com",
+        &rsa_fields,
+        b"n",
+        7,
+        2,
+        "host",
+        &["host.example"],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[1],
+    );
+    let rsa = parse_public_key(key_line("ssh-rsa-cert-v01@openssh.com", &rsa_blob, "").as_bytes())
+        .unwrap();
+    assert_eq!(rsa["bits"], 24);
+    assert_eq!(rsa["fields"]["e"], "010001");
+    assert_eq!(rsa["fields"]["n"], "c301ff");
+    assert_eq!(rsa["certificate"]["serial"], 7);
+    assert_eq!(rsa["certificate"]["cert_type"], "host");
+    assert_eq!(rsa["certificate"]["valid_principals"][0], "host.example");
+
+    let unknown_type_blob = cert_blob(
+        "ssh-rsa-cert-v01@openssh.com",
+        &rsa_fields,
+        b"n",
+        8,
+        99,
+        "unknown",
+        &[],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[2],
+    );
+    let unknown = parse_public_key(
+        key_line("ssh-rsa-cert-v01@openssh.com", &unknown_type_blob, "").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(unknown["certificate"]["cert_type"], 99);
+
+    let p = vec![0xff; 128];
+    let dss_fields = [
+        ssh_mpint_positive(&p),
+        ssh_mpint_positive(&[0xab]),
+        ssh_mpint_positive(&[0x02]),
+        ssh_mpint_positive(&[0xcd]),
+    ];
+    let dss_blob = cert_blob(
+        "ssh-dss-cert-v01@openssh.com",
+        &dss_fields,
+        b"n",
+        9,
+        2,
+        "dss",
+        &[],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[3],
+    );
+    let dss = parse_public_key(key_line("ssh-dss-cert-v01@openssh.com", &dss_blob, "").as_bytes())
+        .unwrap();
+    assert_eq!(dss["bits"], 1024);
+    assert_eq!(dss["fields"]["q"], "ab");
+    assert_eq!(dss["fields"]["g"], "02");
+    assert_eq!(dss["fields"]["y"], "cd");
+
+    let point = uncompressed_point(32);
+    let ecdsa_fields = [ssh_string(b"nistp256"), ssh_string(&point)];
+    let ecdsa_blob = cert_blob(
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        &ecdsa_fields,
+        b"n",
+        10,
+        2,
+        "ecdsa",
+        &["host"],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[4],
+    );
+    let ecdsa = parse_public_key(
+        key_line("ecdsa-sha2-nistp256-cert-v01@openssh.com", &ecdsa_blob, "").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(ecdsa["bits"], 256);
+    assert_eq!(ecdsa["fields"]["curve"], "nistp256");
+    assert_eq!(ecdsa["fields"]["point"], hex(&point));
+
+    let sk_ed25519_fields = [
+        ssh_string(&[0x44; ED25519_KEY_BYTES]),
+        ssh_string(b"ssh:example"),
+    ];
+    let sk_ed25519_blob = cert_blob(
+        "sk-ssh-ed25519-cert-v01@openssh.com",
+        &sk_ed25519_fields,
+        b"n",
+        11,
+        1,
+        "sk-ed",
+        &["alice"],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[5],
+    );
+    let sk_ed25519 = parse_public_key(
+        key_line("sk-ssh-ed25519-cert-v01@openssh.com", &sk_ed25519_blob, "").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(sk_ed25519["bits"], 256);
+    assert_eq!(sk_ed25519["fields"]["key"], hex(&[0x44; ED25519_KEY_BYTES]));
+    assert_eq!(sk_ed25519["fields"]["application"], "ssh:example");
+
+    let sk_ecdsa_fields = [
+        ssh_string(b"nistp256"),
+        ssh_string(&point),
+        ssh_string(b"ssh:example"),
+    ];
+    let sk_ecdsa_blob = cert_blob(
+        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        &sk_ecdsa_fields,
+        b"n",
+        12,
+        1,
+        "sk-ecdsa",
+        &["alice"],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[6],
+    );
+    let sk_ecdsa = parse_public_key(
+        key_line(
+            "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            &sk_ecdsa_blob,
+            "",
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(sk_ecdsa["bits"], 256);
+    assert_eq!(sk_ecdsa["fields"]["curve"], "nistp256");
+    assert_eq!(sk_ecdsa["fields"]["point"], hex(&point));
+    assert_eq!(sk_ecdsa["fields"]["application"], "ssh:example");
+}
+
+#[test]
+fn rejects_malformed_openssh_certificates_and_preserves_plain_keys() {
+    let ca_blob = ed25519_blob(&[0x55; ED25519_KEY_BYTES]);
+    let user_key = [0x66; ED25519_KEY_BYTES];
+    let blob = cert_blob(
+        "ssh-ed25519-cert-v01@openssh.com",
+        &[ssh_string(&user_key)],
+        b"n",
+        7,
+        1,
+        "id",
+        &["alice"],
+        10,
+        20,
+        &[],
+        &[("permit-pty", b"")],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[1],
+    );
+
+    let mut truncated = blob.clone();
+    truncated.pop();
+    let error =
+        parse_public_key(key_line("ssh-ed25519-cert-v01@openssh.com", &truncated, "").as_bytes())
+            .unwrap_err();
+    assert!(error.contains("truncated"), "{error}");
+
+    let mut trailing = blob.clone();
+    trailing.push(0);
+    let error =
+        parse_public_key(key_line("ssh-ed25519-cert-v01@openssh.com", &trailing, "").as_bytes())
+            .unwrap_err();
+    assert!(error.contains("trailing"), "{error}");
+
+    let duplicate = cert_blob(
+        "ssh-ed25519-cert-v01@openssh.com",
+        &[ssh_string(&user_key)],
+        b"n",
+        7,
+        1,
+        "id",
+        &["alice"],
+        10,
+        20,
+        &[],
+        &[("permit-pty", b""), ("permit-pty", b"")],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[1],
+    );
+    let error =
+        parse_public_key(key_line("ssh-ed25519-cert-v01@openssh.com", &duplicate, "").as_bytes())
+            .unwrap_err();
+    assert!(error.contains("duplicate"), "{error}");
+
+    let nested = cert_blob(
+        "ssh-ed25519-cert-v01@openssh.com",
+        &[ssh_string(&user_key)],
+        b"n",
+        7,
+        1,
+        "id",
+        &["alice"],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &blob,
+        "ssh-ed25519",
+        &[1],
+    );
+    let error =
+        parse_public_key(key_line("ssh-ed25519-cert-v01@openssh.com", &nested, "").as_bytes())
+            .unwrap_err();
+    assert!(error.contains("nested"), "{error}");
+
+    let mismatched_ecdsa = cert_blob(
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        &[ssh_string(b"nistp384"), ssh_string(&uncompressed_point(48))],
+        b"n",
+        7,
+        2,
+        "id",
+        &["host"],
+        10,
+        20,
+        &[],
+        &[],
+        &[],
+        &ca_blob,
+        "ssh-ed25519",
+        &[1],
+    );
+    let error = parse_public_key(
+        key_line(
+            "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            &mismatched_ecdsa,
+            "",
+        )
+        .as_bytes(),
+    )
+    .unwrap_err();
+    assert!(error.contains("curve"), "{error}");
+
+    let plain =
+        parse_public_key(key_line("ssh-ed25519", &ed25519_blob(&user_key), "plain").as_bytes())
+            .unwrap();
+    assert!(plain.get("certificate").is_none());
+    assert_eq!(plain["bits"], 256);
+}

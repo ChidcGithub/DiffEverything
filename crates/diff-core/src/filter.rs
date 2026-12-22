@@ -546,6 +546,21 @@ fn filter_workbook(diff: &mut WorkbookDiff, filter: &ContentFilter, keep_all: bo
 }
 
 fn filter_image(diff: &mut ImageDiff, filter: &ContentFilter, keep_all: bool) -> bool {
+    let mut metadata_truncated = false;
+    let metadata_matched = select_items(
+        &mut diff.metadata,
+        filter,
+        keep_all,
+        &mut metadata_truncated,
+        |field| {
+            format!(
+                "{} {} {}",
+                field.path,
+                field.left.as_deref().unwrap_or("-"),
+                field.right.as_deref().unwrap_or("-")
+            )
+        },
+    );
     let matched = select_items(
         &mut diff.regions,
         filter,
@@ -558,7 +573,7 @@ fn filter_image(diff: &mut ImageDiff, filter: &ContentFilter, keep_all: bool) ->
             )
         },
     );
-    matched || keep_all || !filter.has_patterns()
+    metadata_matched || matched || keep_all || !filter.has_patterns()
 }
 
 fn filter_audio(diff: &mut AudioDiff, filter: &ContentFilter, keep_all: bool) -> bool {

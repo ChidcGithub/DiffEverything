@@ -101,6 +101,21 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"dex\n") {
         return FileKind::Dex;
     }
+    if bytes.starts_with(b"MThd") {
+        return FileKind::Midi;
+    }
+    if bytes.starts_with(b"GGUF") {
+        return FileKind::Gguf;
+    }
+    if bytes.starts_with(b"\x93NUMPY") {
+        return FileKind::Numpy;
+    }
+    if is_snappy_framed(bytes) {
+        return FileKind::Snappy;
+    }
+    if is_pem_certificate(bytes) {
+        return FileKind::Certificate;
+    }
     if is_git_index(bytes) {
         return FileKind::GitIndex;
     }
@@ -358,6 +373,8 @@ fn is_container_extension(kind: FileKind) -> bool {
             | FileKind::Bzip2
             | FileKind::Xz
             | FileKind::Lz4
+            | FileKind::Lzma
+            | FileKind::Snappy
     )
 }
 
@@ -380,6 +397,20 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or(&lower);
     let kind = match ext {
         "json" | "json5" | "har" => FileKind::Json,
+        "jsonl" | "ndjson" => FileKind::JsonLines,
+        "properties" | "env" => FileKind::Properties,
+        "srt" | "vtt" | "ass" | "ssa" => FileKind::Subtitle,
+        "md" | "markdown" => FileKind::Markdown,
+        "bson" => FileKind::Bson,
+        "hcl" | "tf" | "tfvars" | "nomad" => FileKind::Hcl,
+        "mid" | "midi" => FileKind::Midi,
+        "npy" => FileKind::Numpy,
+        "safetensors" => FileKind::Safetensors,
+        "gguf" => FileKind::Gguf,
+        "onnx" => FileKind::Onnx,
+        "pem" | "crt" | "cer" | "der" => FileKind::Certificate,
+        "lzma" => FileKind::Lzma,
+        "sz" | "snappy" => FileKind::Snappy,
         "ipynb" => FileKind::Notebook,
         "yaml" | "yml" => FileKind::Yaml,
         "toml" => FileKind::Toml,
@@ -444,18 +475,32 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "bz2" => FileKind::Bzip2,
         "xz" => FileKind::Xz,
         "lz4" => FileKind::Lz4,
-        "txt" | "text" | "md" | "markdown" | "rst" | "log" | "css" | "scss" | "sass" | "less"
-        | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" | "rs" | "py" | "pyi"
-        | "rb" | "go" | "java" | "kt" | "kts" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh"
-        | "cs" | "php" | "swift" | "m" | "mm" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat"
-        | "cmd" | "sql" | "graphql" | "gql" | "proto" | "gradle" | "lock" | "gitignore"
-        | "dockerfile" | "makefile" | "cmake" | "env" | "tex" | "lua" | "r" | "dart" | "scala"
-        | "clj" | "ex" | "exs" | "erl" | "hs" | "zig" | "nim" | "v" | "sol" | "asm" | "s"
-        | "jsonl" | "ndjson" | "reg" => FileKind::Text,
+        "txt" | "text" | "rst" | "log" | "css" | "scss" | "sass" | "less" | "js" | "jsx"
+        | "mjs" | "cjs" | "ts" | "tsx" | "vue" | "svelte" | "rs" | "py" | "pyi" | "rb" | "go"
+        | "java" | "kt" | "kts" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs"
+        | "php" | "swift" | "m" | "mm" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd"
+        | "sql" | "graphql" | "gql" | "proto" | "gradle" | "lock" | "gitignore" | "dockerfile"
+        | "makefile" | "cmake" | "tex" | "lua" | "r" | "dart" | "scala" | "clj" | "ex" | "exs"
+        | "erl" | "hs" | "zig" | "nim" | "v" | "sol" | "asm" | "s" | "reg" => FileKind::Text,
         "bin" | "dat" | "pyc" => FileKind::Binary,
         _ => FileKind::Unknown,
     };
     Some(kind)
+}
+
+fn is_snappy_framed(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xff\x06\x00\x00sNaPpY")
+}
+
+fn is_pem_certificate(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .map(|index| &bytes[index..])
+        .unwrap_or(bytes);
+    trimmed.starts_with(b"-----BEGIN CERTIFICATE-----")
+        || trimmed.starts_with(b"-----BEGIN TRUSTED CERTIFICATE-----")
 }
 
 fn is_ssh_public_key(bytes: &[u8]) -> bool {

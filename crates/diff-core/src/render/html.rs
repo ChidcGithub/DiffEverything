@@ -1035,6 +1035,15 @@ fn render_body(node: &DiffNode, out: &mut String) {
                     sample.join("; ")
                 );
             }
+            for field in &diff.metadata {
+                let _ = writeln!(
+                    out,
+                    "<dt>{}</dt><dd>{} → {}</dd>",
+                    esc(&field.path),
+                    esc(field.left.as_deref().unwrap_or("-")),
+                    esc(field.right.as_deref().unwrap_or("-"))
+                );
+            }
             out.push_str("</dl>\n");
         }
         DiffBody::Audio(diff) => {

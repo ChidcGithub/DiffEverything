@@ -60,6 +60,8 @@ pub enum FileKind {
     Bzip2,
     Xz,
     Lz4,
+    Lzma,
+    Snappy,
     Pdf,
     Ofd,
     Docx,
@@ -89,6 +91,18 @@ pub enum FileKind {
     Eml,
     Video,
     GitHistory,
+    JsonLines,
+    Properties,
+    Subtitle,
+    Markdown,
+    Bson,
+    Hcl,
+    Midi,
+    Numpy,
+    Safetensors,
+    Gguf,
+    Onnx,
+    Certificate,
     Unknown,
 }
 
@@ -137,6 +151,8 @@ impl FileKind {
             Self::Bzip2 => "bzip2",
             Self::Xz => "xz",
             Self::Lz4 => "lz4",
+            Self::Lzma => "lzma",
+            Self::Snappy => "snappy",
             Self::Pdf => "pdf",
             Self::Ofd => "ofd",
             Self::Docx => "docx",
@@ -165,6 +181,18 @@ impl FileKind {
             Self::Eml => "eml",
             Self::Video => "video",
             Self::GitHistory => "git-history",
+            Self::JsonLines => "jsonl",
+            Self::Properties => "properties",
+            Self::Subtitle => "subtitle",
+            Self::Markdown => "markdown",
+            Self::Bson => "bson",
+            Self::Hcl => "hcl",
+            Self::Midi => "midi",
+            Self::Numpy => "numpy",
+            Self::Safetensors => "safetensors",
+            Self::Gguf => "gguf",
+            Self::Onnx => "onnx",
+            Self::Certificate => "certificate",
             Self::Unknown => "unknown",
         }
     }
@@ -182,6 +210,11 @@ impl FileKind {
                 | Self::Csv
                 | Self::Structured
                 | Self::Notebook
+                | Self::JsonLines
+                | Self::Properties
+                | Self::Subtitle
+                | Self::Markdown
+                | Self::Hcl
         )
     }
 
@@ -207,6 +240,18 @@ impl FileKind {
                 | Self::Rtf
                 | Self::Eml
                 | Self::GitHistory
+                | Self::JsonLines
+                | Self::Properties
+                | Self::Subtitle
+                | Self::Markdown
+                | Self::Bson
+                | Self::Hcl
+                | Self::Midi
+                | Self::Numpy
+                | Self::Safetensors
+                | Self::Gguf
+                | Self::Onnx
+                | Self::Certificate
         )
     }
 
@@ -239,6 +284,8 @@ impl FileKind {
                 | Self::Bzip2
                 | Self::Xz
                 | Self::Lz4
+                | Self::Lzma
+                | Self::Snappy
                 | Self::Pdf
                 | Self::Ofd
                 | Self::Docx
@@ -808,6 +855,10 @@ pub struct StructuredDiff {
     pub format: String,
     pub changes: Vec<StructuredChange>,
     pub truncated: bool,
+    /// Optional measured content ratio for collection-oriented textual formats
+    /// (Markdown blocks, JSONL records, subtitle cues, properties keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difference_ratio: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1162,6 +1213,10 @@ pub struct ImageDiff {
     pub bounding_box: Option<BoundingBox>,
     pub regions: Vec<BoundingBox>,
     pub regions_truncated: bool,
+    /// Container/animation metadata differences (format, frame count, loop
+    /// count, bit depth, animation timing digest, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<FieldChange>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

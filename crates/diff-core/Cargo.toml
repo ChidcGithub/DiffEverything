@@ -22,23 +22,41 @@ syntax-full = [
     "lang-bash",
     "lang-cpp",
     "lang-c-sharp",
+    "lang-dart",
+    "lang-elixir",
+    "lang-haskell",
+    "lang-kotlin",
+    "lang-php",
+    "lang-powershell",
     "lang-ruby",
+    "lang-scala",
+    "lang-sql",
     "lang-swift",
     "lang-typescript",
+    "lang-zig",
 ]
 lang-bash = ["dep:tree-sitter-bash"]
 lang-c = ["dep:tree-sitter-c"]
 lang-c-sharp = ["dep:tree-sitter-c-sharp"]
 lang-cpp = ["dep:tree-sitter-cpp"]
+lang-dart = ["dep:tree-sitter-dart"]
+lang-elixir = ["dep:tree-sitter-elixir"]
 lang-go = ["dep:tree-sitter-go"]
+lang-haskell = ["dep:tree-sitter-haskell"]
 lang-java = ["dep:tree-sitter-java"]
 lang-javascript = ["dep:tree-sitter-javascript"]
+lang-kotlin = ["dep:tree-sitter-kotlin-ng"]
 lang-lua = ["dep:tree-sitter-lua"]
+lang-php = ["dep:tree-sitter-php"]
+lang-powershell = ["dep:tree-sitter-powershell"]
 lang-python = ["dep:tree-sitter-python"]
 lang-ruby = ["dep:tree-sitter-ruby"]
 lang-rust = ["dep:tree-sitter-rust"]
+lang-scala = ["dep:tree-sitter-scala"]
+lang-sql = ["dep:tree-sitter-sequel"]
 lang-swift = ["dep:tree-sitter-swift"]
 lang-typescript = ["dep:tree-sitter-typescript"]
+lang-zig = ["dep:tree-sitter-zig"]
 pdf-report = ["dep:printpdf"]
 pdf-fallback = ["dep:pdf-extract"]
 full = ["syntax-full", "pdf-report", "pdf-fallback"]
@@ -104,15 +122,24 @@ tree-sitter-bash = { version = "0.25.1", optional = true }
 tree-sitter-c = { version = "0.24.2", optional = true }
 tree-sitter-c-sharp = { version = "0.24.0", optional = true }
 tree-sitter-cpp = { version = "0.23.4", optional = true }
+tree-sitter-dart = { version = "0.3.0", optional = true }
+tree-sitter-elixir = { version = "0.3.5", optional = true }
 tree-sitter-go = { version = "0.25.0", optional = true }
+tree-sitter-haskell = { version = "0.24.1", optional = true }
 tree-sitter-java = { version = "0.23.5", optional = true }
 tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-kotlin-ng = { version = "1.1.0", optional = true }
 tree-sitter-lua = { version = "0.5.0", optional = true }
+tree-sitter-php = { version = "0.25.2", optional = true }
+tree-sitter-powershell = { version = "0.26.6", optional = true }
 tree-sitter-python = { version = "0.25.0", optional = true }
 tree-sitter-ruby = { version = "0.23.1", optional = true }
 tree-sitter-rust = { version = "0.24.2", optional = true }
+tree-sitter-scala = { version = "0.26.15", optional = true }
+tree-sitter-sequel = { version = "0.3.13", optional = true }
 tree-sitter-swift = { version = "0.7.4", optional = true }
 tree-sitter-typescript = { version = "0.23.2", optional = true }
+tree-sitter-zig = { version = "1.1.2", optional = true }
 walkdir.workspace = true
 zip.workspace = true
 zstd.workspace = true

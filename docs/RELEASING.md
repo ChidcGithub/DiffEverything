@@ -14,7 +14,7 @@ Every release builds three Cargo feature combinations per platform:
 |---|---|---|
 | `minimal` | `--no-default-features` | Local comparisons and all non-optional formats; no Tree-sitter grammars, no HTTP(S)/remote inputs, no PDF fallback/report PDF |
 | `standard` (default) | `--no-default-features --features syntax-core` | `minimal` + Tree-sitter for Rust, Python, JavaScript, C, Go, Java, Lua |
-| `full` | `--all-features` | `standard` + `syntax-full` languages, `linked-input`, `remote`, `pdf-report`, `pdf-fallback` |
+| `full` | `--all-features` | `standard` + `syntax-full` languages (including Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell, Zig), `linked-input`, `remote`, `pdf-report`, `pdf-fallback` |
 
 ## Version rules
 

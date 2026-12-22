@@ -54,10 +54,183 @@ fn maps_additional_languages() {
     expected.extend([("app.ts", "typescript"), ("app.tsx", "tsx")]);
     #[cfg(feature = "lang-python")]
     expected.push(("app.py", "python"));
+    #[cfg(feature = "lang-kotlin")]
+    expected.extend([("Main.kt", "kotlin"), ("build.gradle.kts", "kotlin")]);
+    #[cfg(feature = "lang-php")]
+    expected.extend([("index.php", "php"), ("index.phtml", "php")]);
+    #[cfg(feature = "lang-sql")]
+    expected.push(("schema.sql", "sql"));
+    #[cfg(feature = "lang-powershell")]
+    expected.extend([
+        ("script.ps1", "powershell"),
+        ("module.psm1", "powershell"),
+        ("data.psd1", "powershell"),
+    ]);
+    #[cfg(feature = "lang-scala")]
+    expected.extend([("Main.scala", "scala"), ("script.sc", "scala")]);
+    #[cfg(feature = "lang-dart")]
+    expected.push(("main.dart", "dart"));
+    #[cfg(feature = "lang-elixir")]
+    expected.extend([("lib.ex", "elixir"), ("test.exs", "elixir")]);
+    #[cfg(feature = "lang-haskell")]
+    expected.extend([("Main.hs", "haskell"), ("Main.lhs", "haskell")]);
+    #[cfg(feature = "lang-zig")]
+    expected.push(("main.zig", "zig"));
     for (name, language_name) in expected {
         let (language, _) = language_for_name(name).unwrap();
         assert_eq!(language, language_name);
     }
+}
+
+#[cfg(feature = "lang-kotlin")]
+#[test]
+fn tokenizes_kotlin_and_ignores_comments() {
+    let source = "fun main() {\n    // note\n    val value = 1\n}";
+    let (_, language) = language_for_name("Main.kt").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"fun"));
+    assert!(texts.contains(&"val"));
+    assert!(texts.contains(&"value"));
+    assert!(tokens.iter().any(|token| token.kind.contains("comment")));
+    let filtered = tokenize(
+        source,
+        &language,
+        TokenizeOptions {
+            ignore_comments: true,
+            max_tokens: 1000,
+        },
+    )
+    .unwrap();
+    assert!(!filtered.iter().any(|token| token.kind.contains("comment")));
+}
+
+#[cfg(feature = "lang-php")]
+#[test]
+fn tokenizes_php_and_ignores_comments() {
+    let source = "<?php\n// note\n$value = 1;\necho $value;\n";
+    let (_, language) = language_for_name("index.php").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"echo"));
+    assert!(texts.contains(&"value"));
+    assert!(tokens.iter().any(|token| token.kind.contains("comment")));
+    let filtered = tokenize(
+        source,
+        &language,
+        TokenizeOptions {
+            ignore_comments: true,
+            max_tokens: 1000,
+        },
+    )
+    .unwrap();
+    assert!(!filtered.iter().any(|token| token.kind.contains("comment")));
+}
+
+#[cfg(feature = "lang-sql")]
+#[test]
+fn tokenizes_sql_and_ignores_comments() {
+    let source = "SELECT id FROM users; -- note\n";
+    let (_, language) = language_for_name("schema.sql").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"SELECT"));
+    assert!(texts.contains(&"FROM"));
+    assert!(texts.contains(&"users"));
+    assert!(tokens.iter().any(|token| token.kind.contains("comment")));
+    let filtered = tokenize(
+        source,
+        &language,
+        TokenizeOptions {
+            ignore_comments: true,
+            max_tokens: 1000,
+        },
+    )
+    .unwrap();
+    assert!(!filtered.iter().any(|token| token.kind.contains("comment")));
+}
+
+#[cfg(feature = "lang-powershell")]
+#[test]
+fn tokenizes_powershell_and_ignores_comments() {
+    let source = "function Get-Value {\n    # note\n    return 1\n}";
+    let (_, language) = language_for_name("script.ps1").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"function"));
+    assert!(texts.contains(&"return"));
+    assert!(texts.contains(&"1"));
+    assert!(tokens.iter().any(|token| token.kind.contains("comment")));
+    let filtered = tokenize(
+        source,
+        &language,
+        TokenizeOptions {
+            ignore_comments: true,
+            max_tokens: 1000,
+        },
+    )
+    .unwrap();
+    assert!(!filtered.iter().any(|token| token.kind.contains("comment")));
+}
+
+#[cfg(feature = "lang-scala")]
+#[test]
+fn tokenizes_scala() {
+    let source = "object Main { val value = 1 } // note";
+    let (_, language) = language_for_name("Main.scala").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"object"));
+    assert!(texts.contains(&"val"));
+    assert!(texts.contains(&"value"));
+}
+
+#[cfg(feature = "lang-dart")]
+#[test]
+fn tokenizes_dart() {
+    let source = "void main() { final value = 1; } // note";
+    let (_, language) = language_for_name("main.dart").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"void"));
+    assert!(texts.contains(&"final"));
+    assert!(texts.contains(&"value"));
+}
+
+#[cfg(feature = "lang-elixir")]
+#[test]
+fn tokenizes_elixir() {
+    let source = "defmodule Demo do\n  # note\n  def value, do: 1\nend";
+    let (_, language) = language_for_name("lib.ex").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"defmodule"));
+    assert!(texts.contains(&"value"));
+    assert!(texts.contains(&"1"));
+}
+
+#[cfg(feature = "lang-haskell")]
+#[test]
+fn tokenizes_haskell() {
+    let source = "module Main where\n-- note\nvalue = 1";
+    let (_, language) = language_for_name("Main.hs").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"module"));
+    assert!(texts.contains(&"value"));
+    assert!(texts.contains(&"="));
+}
+
+#[cfg(feature = "lang-zig")]
+#[test]
+fn tokenizes_zig() {
+    let source = "const value = 1; // note";
+    let (_, language) = language_for_name("main.zig").unwrap();
+    let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
+    let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
+    assert!(texts.contains(&"const"));
+    assert!(texts.contains(&"value"));
+    assert!(texts.contains(&"1"));
 }
 
 #[test]

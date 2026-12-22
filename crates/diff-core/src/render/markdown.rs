@@ -791,6 +791,15 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                     sample.join("; ")
                 );
             }
+            for field in &diff.metadata {
+                let _ = writeln!(
+                    out,
+                    "- `{}`: `{}` -> `{}`",
+                    escape_inline(&field.path),
+                    escape_inline(field.left.as_deref().unwrap_or("-")),
+                    escape_inline(field.right.as_deref().unwrap_or("-"))
+                );
+            }
             let _ = writeln!(out);
         }
         DiffBody::Audio(diff) => {

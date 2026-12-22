@@ -72,6 +72,24 @@ pub fn language_for_name(name: &str) -> Option<(&'static str, tree_sitter::Langu
         "swift" => ("swift", tree_sitter_swift::LANGUAGE.into()),
         #[cfg(feature = "lang-lua")]
         "lua" => ("lua", tree_sitter_lua::LANGUAGE.into()),
+        #[cfg(feature = "lang-kotlin")]
+        "kt" | "kts" => ("kotlin", tree_sitter_kotlin_ng::LANGUAGE.into()),
+        #[cfg(feature = "lang-php")]
+        "php" | "phtml" => ("php", tree_sitter_php::LANGUAGE_PHP.into()),
+        #[cfg(feature = "lang-sql")]
+        "sql" => ("sql", tree_sitter_sequel::LANGUAGE.into()),
+        #[cfg(feature = "lang-powershell")]
+        "ps1" | "psm1" | "psd1" => ("powershell", tree_sitter_powershell::LANGUAGE.into()),
+        #[cfg(feature = "lang-scala")]
+        "scala" | "sc" => ("scala", tree_sitter_scala::LANGUAGE.into()),
+        #[cfg(feature = "lang-dart")]
+        "dart" => ("dart", tree_sitter_dart::LANGUAGE.into()),
+        #[cfg(feature = "lang-elixir")]
+        "ex" | "exs" => ("elixir", tree_sitter_elixir::LANGUAGE.into()),
+        #[cfg(feature = "lang-haskell")]
+        "hs" | "lhs" => ("haskell", tree_sitter_haskell::LANGUAGE.into()),
+        #[cfg(feature = "lang-zig")]
+        "zig" => ("zig", tree_sitter_zig::LANGUAGE.into()),
         _ => return None,
     };
     Some(language)

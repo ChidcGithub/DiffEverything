@@ -2535,7 +2535,7 @@ impl DiffEngine {
             (Ok(left_value), Ok(right_value)) => {
                 let openapi = structured::looks_like_openapi(&left_value)
                     && structured::looks_like_openapi(&right_value);
-                let diff = if openapi {
+                let mut diff = if openapi {
                     structured::compare_openapi(
                         &left_value,
                         &right_value,
@@ -2549,6 +2549,13 @@ impl DiffEngine {
                         self.options.max_json_changes,
                     )
                 };
+                diff.difference_ratio = structured_collection_ratio(
+                    left_kind,
+                    right_kind,
+                    &left_value,
+                    &right_value,
+                    &diff,
+                );
                 ctx.summary.structured_changes += diff.changes.len();
                 let status = if diff.changes.is_empty() {
                     DiffStatus::Equal
@@ -2567,11 +2574,21 @@ impl DiffEngine {
                     .err()
                     .or_else(|| right_result.err())
                     .unwrap_or_default();
-                ctx.warn(format!(
-                    "{}: invalid {format} ({reason}); falling back to text diff",
-                    display_label(label)
-                ));
-                self.compare_text_bytes(label, left, right, &format, left_kind, ctx)
+                if structured_fallback_is_binary(left_kind, left)
+                    || structured_fallback_is_binary(right_kind, right)
+                {
+                    ctx.warn(format!(
+                        "{}: invalid {format} ({reason}); falling back to binary diff",
+                        display_label(label)
+                    ));
+                    self.compare_binary_bytes(label, left, right, ctx)
+                } else {
+                    ctx.warn(format!(
+                        "{}: invalid {format} ({reason}); falling back to text diff",
+                        display_label(label)
+                    ));
+                    self.compare_text_bytes(label, left, right, &format, left_kind, ctx)
+                }
             }
         }
     }
@@ -3477,12 +3494,13 @@ impl DiffEngine {
         }
         match (decode_image_bounded(left), decode_image_bounded(right)) {
             (Ok(left_image), Ok(right_image)) => {
-                let diff = image_diff::compare_images(
+                let mut diff = image_diff::compare_images(
                     &left_image,
                     &right_image,
                     self.options.image_threshold,
                 );
-                let status = if diff.differing_pixels == 0 {
+                attach_image_metadata(&mut diff, left, right);
+                let status = if diff.differing_pixels == 0 && diff.metadata.is_empty() {
                     DiffStatus::Equal
                 } else {
                     DiffStatus::Different
@@ -6109,6 +6127,52 @@ impl DiffEngine {
         self.read_decompressed(decoder, label, "xz", ctx)
     }
 
+    fn decompress_lzma(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
+        let result =
+            crate::diff::compression_extra::decompress_lzma(bytes, self.options.max_file_bytes);
+        self.finish_extra_decompression(result, label, "lzma", ctx)
+    }
+
+    fn decompress_snappy(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
+        let result = crate::diff::compression_extra::decompress_snappy_framed(
+            bytes,
+            self.options.max_file_bytes,
+        );
+        self.finish_extra_decompression(result, label, "snappy", ctx)
+    }
+
+    fn finish_extra_decompression(
+        &self,
+        result: std::result::Result<Vec<u8>, String>,
+        label: &str,
+        format: &str,
+        ctx: &mut Ctx,
+    ) -> Decompressed {
+        match result {
+            Ok(data) => {
+                if !ctx.charge_expanded(label, data.len()) {
+                    return Decompressed::Limit;
+                }
+                Decompressed::Data(data)
+            }
+            Err(error) => {
+                if error.contains("limit") || error.contains("exceeds") {
+                    ctx.warn(format!(
+                        "{}: decompressed {format} exceeds the detailed-diff limit",
+                        display_label(label)
+                    ));
+                    Decompressed::Limit
+                } else {
+                    ctx.warn(format!(
+                        "{}: could not decompress {format} ({error}); falling back to binary",
+                        display_label(label)
+                    ));
+                    Decompressed::Invalid
+                }
+            }
+        }
+    }
+
     fn read_decompressed<R: Read>(
         &self,
         decoder: R,
@@ -6548,6 +6612,18 @@ impl FormatParser for StructuredParser {
             FileKind::Msix,
             FileKind::Aab,
             FileKind::Ext4,
+            FileKind::JsonLines,
+            FileKind::Properties,
+            FileKind::Subtitle,
+            FileKind::Markdown,
+            FileKind::Bson,
+            FileKind::Hcl,
+            FileKind::Midi,
+            FileKind::Numpy,
+            FileKind::Safetensors,
+            FileKind::Gguf,
+            FileKind::Onnx,
+            FileKind::Certificate,
         ]
     }
 
@@ -6711,6 +6787,8 @@ impl FormatParser for CompressionParser {
             FileKind::Bzip2,
             FileKind::Xz,
             FileKind::Lz4,
+            FileKind::Lzma,
+            FileKind::Snappy,
         ]
     }
 
@@ -6750,6 +6828,14 @@ impl FormatParser for CompressionParser {
             FileKind::Lz4 => (
                 engine.decompress_lz4(args.left, args.label, ctx),
                 engine.decompress_lz4(args.right, args.label, ctx),
+            ),
+            FileKind::Lzma => (
+                engine.decompress_lzma(args.left, args.label, ctx),
+                engine.decompress_lzma(args.right, args.label, ctx),
+            ),
+            FileKind::Snappy => (
+                engine.decompress_snappy(args.left, args.label, ctx),
+                engine.decompress_snappy(args.right, args.label, ctx),
             ),
             _ => unreachable!(),
         };
@@ -6801,6 +6887,11 @@ fn strip_compression_suffix(kind: FileKind, hint: &str) -> &str {
         FileKind::Bzip2 => hint.strip_suffix(".bz2").unwrap_or(hint),
         FileKind::Xz => hint.strip_suffix(".xz").unwrap_or(hint),
         FileKind::Lz4 => hint.strip_suffix(".lz4").unwrap_or(hint),
+        FileKind::Lzma => hint.strip_suffix(".lzma").unwrap_or(hint),
+        FileKind::Snappy => hint
+            .strip_suffix(".snappy")
+            .or_else(|| hint.strip_suffix(".sz"))
+            .unwrap_or(hint),
         _ => hint,
     }
 }
@@ -7120,6 +7211,7 @@ fn body_difference_ratio(body: &DiffBody) -> f64 {
                 waveform.left.len().max(waveform.right.len()) as u64,
             )
         }),
+        DiffBody::Structured(diff) => diff.difference_ratio.unwrap_or(0.0),
         DiffBody::OneSided(_) => 1.0,
         _ => 0.0,
     }
@@ -7185,6 +7277,7 @@ fn measurable_body_ratio(body: &DiffBody) -> Option<f64> {
         | DiffBody::Audio(_)
         | DiffBody::OneSided(_)
         | DiffBody::Equal(_) => Some(body_difference_ratio(body)),
+        DiffBody::Structured(diff) => diff.difference_ratio,
         _ => None,
     }
 }
@@ -7830,9 +7923,100 @@ fn hex_excerpt(data: &[u8], first: usize) -> String {
         .join(" ")
 }
 
+fn attach_image_metadata(diff: &mut ImageDiff, left: &[u8], right: &[u8]) {
+    let (Ok(left_meta), Ok(right_meta)) = (
+        crate::diff::image_meta::inspect_image(left),
+        crate::diff::image_meta::inspect_image(right),
+    ) else {
+        return;
+    };
+    let (Some(left_map), Some(right_map)) = (left_meta.as_object(), right_meta.as_object()) else {
+        return;
+    };
+    let mut keys: BTreeSet<&String> = left_map.keys().chain(right_map.keys()).collect();
+    keys.retain(|key| key.as_str() != "width" && key.as_str() != "height");
+    for key in keys {
+        let left_value = left_map.get(key);
+        let right_value = right_map.get(key);
+        if left_value == right_value {
+            continue;
+        }
+        diff.metadata.push(FieldChange {
+            path: format!("metadata/{key}"),
+            left: left_value.map(|value| value.to_string()),
+            right: right_value.map(|value| value.to_string()),
+        });
+    }
+}
+
+fn structured_collection_ratio(
+    left_kind: FileKind,
+    right_kind: FileKind,
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+    diff: &StructuredDiff,
+) -> Option<f64> {
+    if left_kind != right_kind {
+        return None;
+    }
+    let count = |value: &serde_json::Value| -> Option<usize> {
+        match left_kind {
+            FileKind::JsonLines => value.as_array().map(Vec::len),
+            FileKind::Subtitle => value.get("cues").and_then(|v| v.as_array()).map(Vec::len),
+            FileKind::Markdown => value.get("blocks").and_then(|v| v.as_array()).map(Vec::len),
+            FileKind::Properties => value.as_object().map(|map| map.len()),
+            FileKind::Hcl => {
+                value
+                    .get("attributes")
+                    .and_then(|v| v.as_object())
+                    .map(|attributes| {
+                        attributes.len()
+                            + value
+                                .get("blocks")
+                                .and_then(|v| v.as_object())
+                                .map_or(0, |blocks| {
+                                    blocks
+                                        .values()
+                                        .map(|v| v.as_array().map_or(0, Vec::len))
+                                        .sum()
+                                })
+                    })
+            }
+            _ => None,
+        }
+    };
+    let (Some(left_count), Some(right_count)) = (count(left), count(right)) else {
+        return None;
+    };
+    let total = left_count.max(right_count);
+    let ratio = if total == 0 {
+        if diff.changes.is_empty() { 0.0 } else { 1.0 }
+    } else {
+        (diff.changes.len() as f64 / total as f64).clamp(0.0, 1.0)
+    };
+    Some(ratio)
+}
+
+fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
+    match kind {
+        FileKind::Bson
+        | FileKind::Midi
+        | FileKind::Numpy
+        | FileKind::Safetensors
+        | FileKind::Gguf
+        | FileKind::Onnx => true,
+        FileKind::Certificate => !std::str::from_utf8(bytes)
+            .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
+        _ => false,
+    }
+}
+
 fn structured_format(kind: FileKind, hint: &str) -> String {
+    let lower = hint.to_ascii_lowercase();
+    if kind == FileKind::Properties && (lower == ".env" || lower.ends_with(".env")) {
+        return "dotenv".to_string();
+    }
     if kind == FileKind::Json {
-        let lower = hint.to_ascii_lowercase();
         if lower.ends_with(".ipynb") {
             return "notebook".to_string();
         }

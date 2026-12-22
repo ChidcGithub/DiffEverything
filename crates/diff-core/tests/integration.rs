@@ -22,6 +22,9 @@ macro_rules! options {
 #[path = "cases/engine.rs"]
 mod engine;
 
+#[path = "cases/extended_format_additions.rs"]
+mod extended_format_additions;
+
 #[path = "cases/extended_formats.rs"]
 mod extended_formats;
 

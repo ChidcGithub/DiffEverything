@@ -47,6 +47,18 @@ pub fn format_label(kind: FileKind) -> &'static str {
         FileKind::Msix => "msix",
         FileKind::Aab => "aab",
         FileKind::Ext4 => "ext4",
+        FileKind::JsonLines => "jsonl",
+        FileKind::Properties => "properties",
+        FileKind::Subtitle => "subtitle",
+        FileKind::Markdown => "markdown",
+        FileKind::Bson => "bson",
+        FileKind::Hcl => "hcl",
+        FileKind::Midi => "midi",
+        FileKind::Numpy => "numpy",
+        FileKind::Safetensors => "safetensors",
+        FileKind::Gguf => "gguf",
+        FileKind::Onnx => "onnx",
+        FileKind::Certificate => "certificate",
         _ => "structured",
     }
 }
@@ -339,6 +351,18 @@ pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Val
         FileKind::Msix => crate::diff::packages::parse_msix(bytes),
         FileKind::Aab => crate::diff::packages::parse_aab(bytes),
         FileKind::Ext4 => crate::diff::packages::parse_ext4(bytes),
+        FileKind::JsonLines => crate::diff::text_formats::parse_json_lines(bytes),
+        FileKind::Properties => crate::diff::text_formats::parse_properties(bytes),
+        FileKind::Subtitle => crate::diff::text_formats::parse_subtitles(bytes),
+        FileKind::Markdown => crate::diff::text_formats::parse_markdown(bytes),
+        FileKind::Bson => crate::diff::bson::parse_bson(bytes),
+        FileKind::Hcl => crate::diff::config_formats::parse_hcl(bytes),
+        FileKind::Midi => crate::diff::midi::parse_midi(bytes),
+        FileKind::Numpy => crate::diff::numpy::parse_npy(bytes),
+        FileKind::Safetensors => crate::diff::safetensors::parse_safetensors(bytes),
+        FileKind::Gguf => crate::diff::gguf::parse_gguf(bytes),
+        FileKind::Onnx => crate::diff::onnx::parse_onnx(bytes),
+        FileKind::Certificate => crate::diff::certificate::parse_certificate(bytes),
         _ => Err(format!("{} is not a structured format", kind.label())),
     }
 }
@@ -954,6 +978,7 @@ pub fn compare_values(
         format: format.to_string(),
         changes,
         truncated,
+        difference_ratio: None,
     }
 }
 
@@ -1000,6 +1025,7 @@ pub fn try_compare_large_json_arrays(
             format: "json".to_string(),
             changes: Vec::new(),
             truncated: false,
+            difference_ratio: None,
         });
     }
 
@@ -1109,6 +1135,7 @@ pub fn try_compare_large_json_arrays(
         format: "json".to_string(),
         changes,
         truncated,
+        difference_ratio: None,
     })
 }
 

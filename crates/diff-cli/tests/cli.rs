@@ -4369,6 +4369,76 @@ fn lazy_mode_matches_default_reports_and_accepts_legacy_spelling() {
 }
 
 #[test]
+fn new_format_families_compare_from_cli() {
+    let cases = [
+        ("extended/old.jsonl", "extended/new.jsonl", "jsonl"),
+        ("extended/old.env", "extended/new.env", "dotenv"),
+        ("extended/old.srt", "extended/new.srt", "subtitle"),
+        ("extended/old.md", "extended/new.md", "markdown"),
+        ("extended/old.bson", "extended/new.bson", "bson"),
+        ("extended/old.tf", "extended/new.tf", "hcl"),
+        ("extended/old.mid", "extended/new.mid", "midi"),
+        ("extended/old.npy", "extended/new.npy", "numpy"),
+        (
+            "extended/old.safetensors",
+            "extended/new.safetensors",
+            "safetensors",
+        ),
+        ("extended/old.gguf", "extended/new.gguf", "gguf"),
+        ("extended/old.onnx", "extended/new.onnx", "onnx"),
+        ("extended/old.pem", "extended/new.pem", "certificate"),
+    ];
+    for (old, new, expected_format) in cases {
+        let left = fixture(old).to_string_lossy().into_owned();
+        let right = fixture(new).to_string_lossy().into_owned();
+        let output = run_str(&[&left, &right, "--format", "json"]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{old}/{new}: {}",
+            stderr(&output)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["root"]["body"]["type"], "structured", "{old}/{new}");
+        assert_eq!(
+            value["root"]["body"]["format"], expected_format,
+            "{old}/{new}"
+        );
+        assert_eq!(
+            value["warnings"].as_array().unwrap().len(),
+            0,
+            "{old}/{new}"
+        );
+
+        let lazy = run_str(&[&left, &right, "--format", "json", "--lazy"]);
+        assert_eq!(lazy.status.code(), Some(1), "{old}/{new} lazy");
+        let lazy_value: Value = serde_json::from_slice(&lazy.stdout).unwrap();
+        assert_eq!(
+            lazy_value["root"]["body"]["format"], expected_format,
+            "{old}/{new} lazy"
+        );
+    }
+
+    let help = run_str(&["--support"]);
+    let text = stdout(&help);
+    for name in [
+        "markdown",
+        "certificate",
+        "safetensors",
+        "gguf",
+        "numpy",
+        "onnx",
+        "midi",
+        "bson",
+    ] {
+        assert!(
+            text.contains(name),
+            "support catalog missing {name}: {text}"
+        );
+    }
+}
+
+#[test]
 fn piped_output_has_no_ansi_escapes() {
     let output = run_str(&[
         fixture("text/old.txt").to_str().unwrap(),

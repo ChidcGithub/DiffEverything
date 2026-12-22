@@ -14,7 +14,7 @@ const FORMATS: &[FormatInfo] = &[
     FormatInfo {
         name: "text",
         category: "Text and code",
-        aliases: &["txt", "log", "md", "markdown", "reg", "plain"],
+        aliases: &["txt", "log", "reg", "plain"],
         summary: "Plain text and source files, including UTF-8, UTF-16 and GBK input.",
         features: &[
             "Line diff with configurable context",
@@ -50,6 +50,15 @@ const FORMATS: &[FormatInfo] = &[
             "c#",
             "swift",
             "lua",
+            "kotlin",
+            "php",
+            "sql",
+            "powershell",
+            "scala",
+            "dart",
+            "elixir",
+            "haskell",
+            "zig",
         ],
         summary: "Source code with language-aware token and syntax-tree comparison.",
         features: &[
@@ -163,6 +172,41 @@ const FORMATS: &[FormatInfo] = &[
         notes: &["Malformed catalogs fall back to binary comparison."],
     },
     FormatInfo {
+        name: "jsonl",
+        category: "Structured data",
+        aliases: &["jsonl", "ndjson", "json-lines"],
+        summary: "JSON Lines / NDJSON record streams.",
+        features: &[
+            "Each non-blank line parsed as JSON and compared as an array of records",
+            "Line-level add/remove/change paths with semantic JSON diffing",
+        ],
+        notes: &["Invalid JSON reports the failing line and falls back to text diff."],
+    },
+    FormatInfo {
+        name: "properties",
+        category: "Structured data",
+        aliases: &["properties", "env", "dotenv"],
+        summary: "Java .properties and .env key/value files.",
+        features: &[
+            "Key-level added, removed and changed values",
+            "Comments, escapes, line continuations, quoted values and export prefixes",
+        ],
+        notes: &["Malformed data falls back to text diff."],
+    },
+    FormatInfo {
+        name: "hcl",
+        category: "Structured data",
+        aliases: &["hcl", "tf", "tfvars", "terraform", "nomad"],
+        summary: "HCL / Terraform configuration subset.",
+        features: &[
+            "Attribute and labelled block tree comparison",
+            "Strings, heredocs, numbers, booleans, null, lists, maps and raw expressions",
+        ],
+        notes: &[
+            "Unknown expression syntax is preserved as raw expression text; parse errors fall back to text diff.",
+        ],
+    },
+    FormatInfo {
         name: "structured",
         category: "Structured data",
         aliases: &["structured", "cross-format", "json+yaml", "yaml+json"],
@@ -172,6 +216,18 @@ const FORMATS: &[FormatInfo] = &[
             "Path-level semantic diff across formats",
         ],
         notes: &["Available whenever both inputs have a structured representation."],
+    },
+    FormatInfo {
+        name: "bson",
+        category: "Structured data",
+        aliases: &["bson"],
+        summary: "BSON binary documents.",
+        features: &[
+            "Recursive document, array and typed-value comparison",
+            "ObjectId, binary, regex, date, timestamp, decimal128, code-with-scope and min/max keys",
+            "Concatenated top-level documents exposed as $documents",
+        ],
+        notes: &["Malformed BSON falls back to binary/text diff."],
     },
     FormatInfo {
         name: "notebook",
@@ -340,6 +396,28 @@ const FORMATS: &[FormatInfo] = &[
         notes: &[],
     },
     FormatInfo {
+        name: "markdown",
+        category: "Documents and mail",
+        aliases: &["markdown"],
+        summary: "Markdown documents compared by block structure.",
+        features: &[
+            "Headings, paragraphs, code fences, lists, blockquotes, rules and pipe tables",
+            "Optional YAML front matter captured separately",
+        ],
+        notes: &["Malformed Markdown falls back to text diff."],
+    },
+    FormatInfo {
+        name: "subtitle",
+        category: "Documents and mail",
+        aliases: &["subtitle", "srt", "vtt", "ass", "ssa"],
+        summary: "Subtitle files (SRT, WebVTT, ASS/SSA).",
+        features: &[
+            "Cue timing, speaker, style and text comparison",
+            "Auto-detects SRT, WebVTT and ASS/SSA",
+        ],
+        notes: &["Malformed or empty subtitle files fall back to text diff."],
+    },
+    FormatInfo {
         name: "image",
         category: "Images and media",
         aliases: &[
@@ -349,10 +427,14 @@ const FORMATS: &[FormatInfo] = &[
         features: &[
             "Pixel difference ratio and changed-region bounding boxes",
             "YIQ perceptual tolerance with `--image-threshold`",
+            "Container/animation metadata (format, frame count, loop count, bit depth, animation timing digest)",
             "Heatmap and side-by-side image output",
             "Optional OCR text comparison",
         ],
-        notes: &["OCR requires Tesseract."],
+        notes: &[
+            "Pixel comparison uses the first decoded frame; animation/container metadata is compared separately.",
+            "OCR requires Tesseract.",
+        ],
     },
     FormatInfo {
         name: "ico",
@@ -376,6 +458,17 @@ const FORMATS: &[FormatInfo] = &[
         notes: &["Concise caps waveform/tag detail; full shows more."],
     },
     FormatInfo {
+        name: "midi",
+        category: "Images and media",
+        aliases: &["midi", "mid"],
+        summary: "Standard MIDI files.",
+        features: &[
+            "Format, timing division, tracks and per-track event digests",
+            "Notes, channels, programs, tempo/time-signature/key-signature changes and text events",
+        ],
+        notes: &["Malformed or truncated MIDI falls back to binary diff."],
+    },
+    FormatInfo {
         name: "video",
         category: "Images and media",
         aliases: &["mp4", "mkv", "avi", "mov", "webm", "video"],
@@ -396,13 +489,13 @@ const FORMATS: &[FormatInfo] = &[
         category: "Archives and packages",
         aliases: &[
             "zip", "jar", "7z", "sevenzip", "tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "tar.zst",
-            "tar.lz4", "gz", "gzip", "bz2", "bzip2", "xz", "zst", "zstd", "lz4", "cpio", "cab",
-            "xar", "pkg", "ar",
+            "tar.lz4", "gz", "gzip", "bz2", "bzip2", "xz", "zst", "zstd", "lz4", "lzma", "sz",
+            "snappy", "cpio", "cab", "xar", "pkg", "ar",
         ],
         summary: "Recursive archive containers and single-file compression.",
         features: &[
             "Recursive entry tree and per-entry format dispatch",
-            "ZIP bzip2/LZMA/zstd, TAR.gz/bz2/xz/zst/lz4, CAB MSZIP/LZX, XAR/AR/CPIO",
+            "ZIP bzip2/LZMA/zstd, TAR.gz/bz2/xz/zst/lz4, LZMA-Alone and Snappy framed, CAB MSZIP/LZX, XAR/AR/CPIO",
             "Per-entry and entry-count limits",
         ],
         notes: &["Limits: `--max-entries`, `--no-entry-limit`, `--no-limits`."],
@@ -537,6 +630,52 @@ const FORMATS: &[FormatInfo] = &[
         notes: &["Schema is inferred from wire data; use JSON for schema-aware comparison."],
     },
     FormatInfo {
+        name: "numpy",
+        category: "AI and model files",
+        aliases: &["numpy", "npy", "npz"],
+        summary: "NumPy .npy arrays and .npz archives.",
+        features: &[
+            "Safe NumPy header parsing (dtype, shape, Fortran order) and payload SHA-256",
+            "NPZ archives recurse through the standard ZIP reader into .npy entries",
+        ],
+        notes: &[
+            "Structured headers are parsed without executing Python; invalid headers fall back.",
+        ],
+    },
+    FormatInfo {
+        name: "safetensors",
+        category: "AI and model files",
+        aliases: &["safetensors"],
+        summary: "Hugging Face safetensors model files.",
+        features: &[
+            "JSON header metadata and tensor dtype/shape/offset validation",
+            "Per-tensor byte length and SHA-256 digest",
+        ],
+        notes: &["Invalid offsets or truncated payloads fall back to binary diff."],
+    },
+    FormatInfo {
+        name: "gguf",
+        category: "AI and model files",
+        aliases: &["gguf"],
+        summary: "GGUF model files (llama.cpp ecosystem).",
+        features: &[
+            "Typed metadata key/value decoding and tensor directory",
+            "Per-tensor dimensions, type, offset, byte length and SHA-256",
+        ],
+        notes: &["Malformed metadata/tensor tables fall back to binary diff."],
+    },
+    FormatInfo {
+        name: "onnx",
+        category: "AI and model files",
+        aliases: &["onnx"],
+        summary: "ONNX model protobuf files.",
+        features: &[
+            "Schema-aware protobuf decoding of graph nodes, inputs/outputs, opsets and initializers",
+            "Tensor dtype/shape metadata plus raw/typed data digests; unknown fields preserved",
+        ],
+        notes: &["Malformed protobuf falls back to binary diff."],
+    },
+    FormatInfo {
         name: "java-class",
         category: "Other formats",
         aliases: &["class", "java-class", "jvm"],
@@ -577,6 +716,17 @@ const FORMATS: &[FormatInfo] = &[
         summary: "Git index (DIRC) files.",
         features: &["Path, mode, stage, SHA and stat comparison"],
         notes: &[],
+    },
+    FormatInfo {
+        name: "certificate",
+        category: "Other formats",
+        aliases: &["certificate", "x509", "pem", "crt", "cer", "der"],
+        summary: "X.509 certificates in PEM or DER form.",
+        features: &[
+            "Serial, signature algorithm, issuer/subject DN, validity and public key metadata",
+            "Extension OIDs, critical flags and value digests; full certificate SHA-256",
+        ],
+        notes: &["PEM chains compare as an ordered certificate array; malformed input falls back."],
     },
     FormatInfo {
         name: "ssh-key",

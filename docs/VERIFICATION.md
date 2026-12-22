@@ -6,6 +6,30 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Extended Format Batches 1 & 2 (post v2.0.0-indev1222-fastup working tree)
+
+Added semantic/streaming support without removing existing formats or options:
+
+- **Batch 1**: JSON Lines/NDJSON, Java `.properties`/`.env`, SRT/WebVTT/ASS subtitles, Markdown block diff, BSON, HCL/Terraform subset, MIDI, LZMA-Alone and Snappy framed single-file compression, and tree-sitter grammars for Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell and Zig (`syntax-full`).
+- **Batch 2**: NumPy `.npy`/`.npz`, safetensors, GGUF, ONNX, X.509 PEM/DER certificates, OpenSSH certificates, image container/animation metadata (PNG/APNG/GIF/WebP/JPEG/BMP/TIFF), plus Markdown/JSONL/properties/subtitle/HCL collection ratio support and new fixtures under `fixtures/extended/`.
+- Every parser is bounded and panic-isolated through the existing engine fallback path; malformed binary formats fall back to binary comparison, textual formats to text comparison with warnings. Lazy mode is covered for representative new formats.
+- Regression coverage added: `diff::text_formats` (20), `diff::numpy`/`safetensors`/`gguf` (25), `diff::onnx` (6), `diff::certificate` (5), `diff::openssh_key` (11, including certificates), `diff::config_formats` (12), `diff::midi` (8), `diff::bson` (8), `diff::compression_extra` (4), `diff::image_meta` (18), token tests for all new languages, and integration/CLI tests `compares_extended_semantic_formats`, `compares_extended_compression_archive_and_cross_format_cases`, `compares_snappy_framed_compressed_files`, `compares_image_animation_metadata_even_when_first_frame_matches`, `extended_formats_work_in_lazy_mode`, and `new_format_families_compare_from_cli`.
+
+Local verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 912 tests
+cargo test --workspace --locked --no-default-features                        passed: 871 tests
+cargo test --workspace --locked --all-features                               passed: 941 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 (full release binary)                                 passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
+```
+
 ## Lazy Mode (post v2.0.0-indev1222-fastup working tree)
 
 `--lazy` (also accepted as `-lazy`) adds a minimal-memory execution path that

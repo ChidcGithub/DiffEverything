@@ -35,6 +35,17 @@ crates/
 │  │  ├─ packages.rs         SquashFS/Snap/AppImage/Flatpak/DMG/MSIX/AAB/ext4
 │  │  ├─ serialization.rs    CBOR/MessagePack/generic protobuf wire decoding
 │  │  ├─ tabular.rs          Parquet/Avro/ORC schema and record comparison
+│  │  ├─ bson.rs            BSON binary documents
+│  │  ├─ certificate.rs     X.509 certificate parser and OpenSSH cert model
+│  │  ├─ compression_extra.rs bounded LZMA-Alone and Snappy framed decoders
+│  │  ├─ config_formats.rs  HCL/Terraform subset parser
+│  │  ├─ gguf.rs            GGUF model parser
+│  │  ├─ image_meta.rs      image container and animation metadata
+│  │  ├─ midi.rs            Standard MIDI file parser
+│  │  ├─ numpy.rs           NumPy .npy parser
+│  │  ├─ onnx.rs            ONNX protobuf parser
+│  │  ├─ safetensors.rs     safetensors model parser
+│  │  ├─ text_formats.rs    JSONL, properties/.env, subtitles and Markdown parsers
 │  │  └─ binary.rs           hex / byte-level diff
 │  ├─ src/render/
 │  │  ├─ ansi.rs             terminal report
@@ -189,7 +200,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 
 ## Syntax Token / Tree Diff
 
-- Select a tree-sitter `Language` by file extension (13 languages: Rust/Python/JS/TS/C/C++/Go/Java/Bash/Ruby/C#/Swift/Lua).
+- Select a tree-sitter `Language` by file extension (22 languages: Rust/Python/JS/TS/C/C++/Go/Java/Kotlin/Bash/Ruby/C#/Swift/Lua/PHP/SQL/PowerShell/Scala/Dart/Elixir/Haskell/Zig).
 - Token mode: recursively collect leaf nodes, compare token sequences with Myers, emit `TokenChunk`.
 - Tree mode: recursively build `SyntaxNode`, align by node kind/child signatures, emit added/removed/modified nodes.
 - Notebook: align by cell id/signature, detect moved cells, and align three-way merges by id while preserving the `ours` move order.
@@ -234,6 +245,17 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 - XLSX/XLS/ODS: calamine reads sheet order, visibility, cached values and formulas; an XLSX OOXML pass adds merged ranges, hidden rows/columns, defined names, drawing references, chart XML hashes and conditional-formatting rules (range, type, operator, priority, expanded dxf font/fill/border attributes, text, formulas). Rows are aligned by signature before cells are compared, so a single inserted row does not mark every later cell as changed.
 - EPUB/RTF/EML continue to use `StructuredDiff` / `TextDiff`; audio uses `AudioDiff`.
 - Any structural parse failure falls back to extracted text or binary comparison with a warning. Limits that skip compared input (pages, blocks, slides, input rows) propagate `ComparisonCompleteness::Truncated`; caps that only omit rendered detail (changed rows/cells, structured changes, hunks, binary rows, DEX class bodies) propagate `ComparisonCompleteness::DetailTruncated` and leave exit codes unchanged.
+
+## Extended Format Parsers
+
+The extended-format batch adds bounded semantic parsers under `src/diff/` while reusing `StructuredDiff` where possible:
+
+- **Text/config**: JSON Lines (`$[n]` record paths), Java `.properties`/`.env`, Markdown blocks (front matter, headings, paragraphs, fenced code, lists, quotes, rules, pipe tables), subtitles (SRT/WebVTT/ASS with cue timing/speaker/style/text), HCL/Terraform subset (`attributes` + labelled `blocks` with raw `{"$expr": ...}` for unevaluated expressions), and MIDI (tracks, notes, channels, programs, tempo/time/key signatures, canonical event digests).
+- **Serialized/security**: BSON (typed documents/arrays/binary/ObjectId/date/decimal128/code-with-scope), X.509 PEM/DER certificates (issuer/subject DN, validity, public key, extensions, SHA-256), and OpenSSH certificate fields in the existing key parser.
+- **AI/model files**: NumPy `.npy` safe header parsing plus payload digest (`.npz` recurses through ZIP), safetensors header/tensor validation and digests, GGUF typed metadata and aligned tensor digests, and schema-aware ONNX protobuf decoding with unknown-field preservation.
+- **Compression**: LZMA-Alone and Snappy framed single-file streams share the compression parser's depth gate and expanded-bytes budget.
+- **Images**: `image_meta.rs` inspects PNG/APNG, GIF, WebP, JPEG, BMP and TIFF container/animation metadata (frame count, loop count, bit depth, timing digest); `ImageDiff.metadata` exposes differences even when the first decoded frame matches.
+- Malformed extended-format inputs return parser errors so the engine falls back to text or binary comparison with a warning; panic isolation, limits and lazy mode apply uniformly.
 
 ## Rendering Strategy
 
@@ -285,7 +307,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 
 ## Cargo Features and Build Variants
 
-- `diff-core` keeps the Tree-sitter runtime always linked but gates every grammar crate behind a `lang-*` feature (`lang-rust`, `lang-python`, `lang-javascript`, `lang-c`, `lang-go`, `lang-java`, `lang-lua`, `lang-bash`, `lang-cpp`, `lang-c-sharp`, `lang-ruby`, `lang-swift`, `lang-typescript`). `syntax-core` selects Rust, Python, JavaScript, C, Go, Java and Lua; `syntax-full` adds Bash, C++, C#, Ruby, Swift and TypeScript/TSX.
+- `diff-core` keeps the Tree-sitter runtime always linked but gates every grammar crate behind a `lang-*` feature (`lang-rust`, `lang-python`, `lang-javascript`, `lang-c`, `lang-go`, `lang-java`, `lang-lua`, `lang-bash`, `lang-cpp`, `lang-c-sharp`, `lang-ruby`, `lang-swift`, `lang-typescript`, `lang-kotlin`, `lang-php`, `lang-sql`, `lang-powershell`, `lang-scala`, `lang-dart`, `lang-elixir`, `lang-haskell`, `lang-zig`). `syntax-core` selects Rust, Python, JavaScript, C, Go, Java and Lua; `syntax-full` adds Bash, C++, C#, Ruby, Swift, TypeScript/TSX, Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell and Zig. Kotlin uses `tree-sitter-kotlin-ng` and SQL uses `tree-sitter-sequel` for tree-sitter 0.26 compatibility.
 - `pdf-report` gates `printpdf` (`report.pdf` and `report-overlay.pdf`); without it `--pdf-visual` still writes HTML, PNG, JSON and the `lopdf`-based `report-vector.pdf`. `pdf-fallback` gates the optional `pdf-extract` pass used when the built-in `lopdf` page extractor finds no text.
 - `diff-cli` forwards the syntax/PDF features. `linked-input` gates `ureq`, the embedded Windows aria2 asset and HTTP(S) file downloads. `remote` implies `linked-input` and adds `quick-xml`, `ssh2`, `smb2` and `tokio` for WebDAV/SFTP/SMB. Local `--git-history` and `git` clone support need none of those network crates.
 - `diff-core` defaults to `syntax-core`; `diff-cli` defaults to `syntax-core` as well. `full` enables `syntax-full`, `pdf-report`, `pdf-fallback` and `remote`. `language_for_name` compiles only enabled match arms; disabled languages fall back to text diff with a warning. Disabled URL inputs fail with a message naming the required feature.

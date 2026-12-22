@@ -108,6 +108,68 @@ fn extensionless_utf8_is_text() {
 }
 
 #[test]
+fn detects_extended_semantic_compression_and_media_formats() {
+    assert_eq!(
+        detect_bytes("data.jsonl", b"{\"a\":1}\n"),
+        FileKind::JsonLines
+    );
+    assert_eq!(
+        detect_bytes("data.ndjson", b"{\"a\":1}\n"),
+        FileKind::JsonLines
+    );
+    assert_eq!(
+        detect_bytes("app.properties", b"a=1\n"),
+        FileKind::Properties
+    );
+    assert_eq!(detect_bytes(".env", b"KEY=value\n"), FileKind::Properties);
+    assert_eq!(
+        detect_bytes("captions.srt", b"1\n00:00:00,000 --> 00:00:01,000\nhi\n"),
+        FileKind::Subtitle
+    );
+    assert_eq!(detect_bytes("notes.md", b"# title\n"), FileKind::Markdown);
+    assert_eq!(
+        detect_bytes("data.bson", b"\x05\x00\x00\x00\x00"),
+        FileKind::Bson
+    );
+    assert_eq!(detect_bytes("main.tf", b"locals {}\n"), FileKind::Hcl);
+    assert_eq!(
+        detect_bytes("song.mid", b"MThd\x00\x00\x00\x06"),
+        FileKind::Midi
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"MThd\x00\x00\x00\x06"),
+        FileKind::Midi
+    );
+    assert_eq!(detect_bytes("array.npy", b"\x93NUMPY"), FileKind::Numpy);
+    assert_eq!(
+        detect_bytes("model.safetensors", b"{}"),
+        FileKind::Safetensors
+    );
+    assert_eq!(
+        detect_bytes("model.gguf", b"GGUF\x03\x00\x00\x00"),
+        FileKind::Gguf
+    );
+    assert_eq!(detect_bytes("model.onnx", b"\x08\x07"), FileKind::Onnx);
+    assert_eq!(
+        detect_bytes(
+            "unknown",
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        ),
+        FileKind::Certificate
+    );
+    assert_eq!(
+        detect_bytes("cert.crt", b"\x30\x82\x01\x00"),
+        FileKind::Certificate
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"\xff\x06\x00\x00sNaPpYrest"),
+        FileKind::Snappy
+    );
+    assert_eq!(detect_bytes("archive.sz", b"anything"), FileKind::Snappy);
+    assert_eq!(detect_bytes("archive.lzma", b"anything"), FileKind::Lzma);
+}
+
+#[test]
 fn xml_magic_is_detected() {
     assert_eq!(
         detect_bytes("unknown", b"<?xml version=\"1.0\"?><root/>"),

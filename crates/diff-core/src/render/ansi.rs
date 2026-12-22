@@ -973,6 +973,15 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 ));
             }
             let _ = writeln!(out, "{pad}  {detail}");
+            for field in &diff.metadata {
+                let _ = writeln!(
+                    out,
+                    "{pad}  ~ {}: {} -> {}",
+                    field.path,
+                    truncate_chars(field.left.as_deref().unwrap_or("-"), 300),
+                    truncate_chars(field.right.as_deref().unwrap_or("-"), 300)
+                );
+            }
         }
         DiffBody::Audio(diff) => {
             let _ = writeln!(

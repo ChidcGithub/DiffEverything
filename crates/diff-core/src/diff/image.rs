@@ -143,6 +143,7 @@ where
         bounding_box,
         regions,
         regions_truncated,
+        metadata: Vec::new(),
     }
 }
 
