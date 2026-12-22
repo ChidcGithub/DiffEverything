@@ -1035,6 +1035,31 @@ fn xar_rejects_bounds_trailing_data_bad_fields_and_duplicates() {
         error.to_string().contains("unsupported header version 2"),
         "{error}"
     );
+
+    // Duplicate XML attributes are rejected instead of silently taking the
+    // first value (both on elements whose attributes drive parsing and on
+    // unrelated metadata attributes).
+    let duplicate_attribute = br#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1"><name>real.txt</name><type>file</type><data><length>5</length><offset>0</offset><size>5</size><encoding style="application/octet-stream" style="application/x-gzip"/></data></file></toc></xar>"#;
+    let bytes = xar_archive(duplicate_attribute, b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "duplicate-attribute.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate attribute 'style'"),
+        "{error}"
+    );
+
+    let duplicate_unknown_attribute = br#"<?xml version="1.0"?><xar><toc><checksum style="none"/><file id="1" id="2"><name>real.txt</name><type>file</type><data><length>5</length><offset>0</offset><size>5</size><encoding style="application/octet-stream"/></data></file></toc></xar>"#;
+    let bytes = xar_archive(duplicate_unknown_attribute, b"hello");
+    let mut ctx = Ctx::default();
+    let error = engine
+        .read_xar_entries(&bytes, "duplicate-id.xar", &mut ctx)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate attribute 'id'"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1522,23 +1547,24 @@ fn streaming_decompression_charges_budget_before_growing_output() {
     );
 }
 
-#[test]
-fn seven_zip_duplicate_entries_mark_the_archive_incomplete() {
+fn seven_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let cursor = std::io::Cursor::new(Vec::new());
     let mut writer = sevenz_rust::SevenZWriter::new(cursor).unwrap();
     writer.set_encrypt_header(false);
-    for (name, data) in [
-        ("dup.txt", b"first".as_slice()),
-        ("./dup.txt", b"second".as_slice()),
-    ] {
+    for (name, data) in entries {
         let mut entry = sevenz_rust::SevenZArchiveEntry::new();
-        entry.name = name.to_string();
+        entry.name = (*name).to_string();
         entry.has_stream = true;
         writer
             .push_archive_entry(entry, Some(std::io::Cursor::new(data.to_vec())))
             .unwrap();
     }
-    let bytes = writer.finish().unwrap().into_inner();
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn seven_zip_duplicate_entries_mark_the_archive_incomplete() {
+    let bytes = seven_zip_bytes(&[("dup.txt", b"first"), ("./dup.txt", b"second")]);
     let engine = DiffEngine::new(DiffOptions::default());
     let mut ctx = Ctx::default();
     let entries = engine.read_7z_entries(&bytes, "dup.7z", &mut ctx).unwrap();
@@ -1555,4 +1581,70 @@ fn seven_zip_duplicate_entries_mark_the_archive_incomplete() {
         "{:?}",
         ctx.warnings
     );
+}
+
+#[test]
+fn parallel_seven_zip_budget_results_are_deterministic_across_jobs() {
+    let names: Vec<String> = (0..8).map(|index| format!("f{index:02}.txt")).collect();
+    let left_values: Vec<Vec<u8>> = (0..8)
+        .map(|index| format!("{index:02}:{}", "x".repeat(125)).into_bytes())
+        .collect();
+    let right_values: Vec<Vec<u8>> = (0..8)
+        .map(|index| format!("{index:02}:{}y", "x".repeat(124)).into_bytes())
+        .collect();
+    assert!(left_values.iter().all(|value| value.len() == 128));
+    assert!(right_values.iter().all(|value| value.len() == 128));
+    let left_refs: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(&left_values)
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .collect();
+    let right_refs: Vec<(&str, &[u8])> = names
+        .iter()
+        .zip(&right_values)
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .collect();
+    let left = seven_zip_bytes(&left_refs);
+    let right = seven_zip_bytes(&right_refs);
+
+    // Combined declared size is 2 * 8 * 128 = 2048 bytes. Tight budgets force
+    // the sequential fallback; budgets at/above the total exercise the
+    // reserved parallel path. Both must match jobs=1 exactly.
+    for budget in [600u64, 1024, 1280, 2048, 4096] {
+        let run = |jobs: usize| {
+            let engine = DiffEngine::new(DiffOptions {
+                jobs,
+                max_zip_entries: 100,
+                max_expanded_bytes: budget,
+                ..DiffOptions::default()
+            });
+            let mut ctx = Ctx {
+                budget: Arc::new(ResourceBudget::new(budget)),
+                ..Ctx::default()
+            };
+            let node = engine
+                .compare_bytes_internal(
+                    "a.7z",
+                    "b.7z",
+                    &left,
+                    &right,
+                    FileKind::SevenZip,
+                    FileKind::SevenZip,
+                    0,
+                    &mut ctx,
+                )
+                .unwrap();
+            (node, ctx.warnings, ctx.omitted, ctx.budget.expanded_bytes())
+        };
+        let sequential = run(1);
+        let parallel = run(4);
+        assert_eq!(
+            serde_json::to_value(&parallel.0).unwrap(),
+            serde_json::to_value(&sequential.0).unwrap(),
+            "budget {budget}"
+        );
+        assert_eq!(parallel.1, sequential.1, "budget {budget}");
+        assert_eq!(parallel.2, sequential.2, "budget {budget}");
+        assert_eq!(parallel.3, sequential.3, "budget {budget}");
+    }
 }

@@ -1350,7 +1350,7 @@ fn parse_ntfs_record(
     Ok(Value::Object(record))
 }
 
-fn apply_ntfs_fixups(raw: &[u8], _bytes_per_sector: u16) -> Result<Vec<u8>, String> {
+fn apply_ntfs_fixups(raw: &[u8], bytes_per_sector: u16) -> Result<Vec<u8>, String> {
     let usa_offset = usize::from(
         read_u16_le(raw, 4).ok_or_else(|| "ntfs: truncated update sequence offset".to_string())?,
     );
@@ -1369,15 +1369,21 @@ fn apply_ntfs_fixups(raw: &[u8], _bytes_per_sector: u16) -> Result<Vec<u8>, Stri
     {
         return Err("ntfs: update sequence array exceeds record".to_string());
     }
-    // The update sequence array protects fixed 512-byte NTFS record blocks.
-    const STRIDE: usize = 512;
-    let expected_count = raw.len() / STRIDE + 1;
+    // The update sequence array protects each logical sector of the record;
+    // the sector size comes from the BPB (512, 1024, 2048 or 4096 bytes).
+    let stride = usize::from(bytes_per_sector);
+    if stride == 0 || raw.len() < stride || !raw.len().is_multiple_of(stride) {
+        return Err(format!(
+            "ntfs: record size {} is not a positive multiple of sector size {stride}",
+            raw.len()
+        ));
+    }
+    let expected_count = raw.len() / stride + 1;
     if usa_count != expected_count {
         return Err(format!(
             "ntfs: update sequence count {usa_count} does not match record size (expected {expected_count})"
         ));
     }
-    let stride = STRIDE;
     let mut fixed = raw.to_vec();
     let usn = raw
         .get(usa_offset..usa_offset + 2)

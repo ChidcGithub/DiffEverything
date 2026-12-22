@@ -4892,15 +4892,48 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
         let (left_entries, right_entries) = if self.options.jobs > 1 {
-            let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-            let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-            let (left_result, right_result) = rayon::join(
-                || self.read_7z_entries(left, label, &mut left_local),
-                || self.read_7z_entries(right, label, &mut right_local),
-            );
-            ctx.merge(left_local);
-            ctx.merge(right_local);
-            (left_result?, right_result?)
+            // Reserve both sides' declared sizes atomically before decoding in
+            // parallel. Workers then share a private budget capped at the
+            // reservation (settled to actual bytes afterwards), so thread
+            // scheduling cannot change which side consumes the shared budget.
+            // If the reservation does not fit, fall back to sequential reads
+            // so tight-budget results stay identical to `jobs == 1`.
+            let estimate = match (
+                seven_zip_declared_total(left, self.options.max_file_bytes),
+                seven_zip_declared_total(right, self.options.max_file_bytes),
+            ) {
+                (Ok(left_total), Ok(right_total)) => Some(left_total.saturating_add(right_total)),
+                _ => None,
+            };
+            let shared_budget = ctx.budget.clone();
+            if let Some(estimated) = estimate
+                && let Some(mut reservation) = shared_budget.reserve(estimated)
+            {
+                let budget = Arc::new(ResourceBudget::new(estimated));
+                let mut left_local = Ctx::child(ctx.excludes.clone(), budget.clone());
+                let mut right_local = Ctx::child(ctx.excludes.clone(), budget.clone());
+                let (left_result, right_result) = rayon::join(
+                    || self.read_7z_entries(left, label, &mut left_local),
+                    || self.read_7z_entries(right, label, &mut right_local),
+                );
+                ctx.merge(left_local);
+                ctx.merge(right_local);
+                let actual = budget.expanded_bytes();
+                if !reservation.record(actual) {
+                    // Unreachable while the private budget cap matches the
+                    // reservation, but charge the actual bytes defensively.
+                    drop(reservation);
+                    if !ctx.budget.charge(actual) {
+                        ctx.budget_exhausted(label);
+                    }
+                }
+                (left_result?, right_result?)
+            } else {
+                (
+                    self.read_7z_entries(left, label, ctx)?,
+                    self.read_7z_entries(right, label, ctx)?,
+                )
+            }
         } else {
             (
                 self.read_7z_entries(left, label, ctx)?,
@@ -5298,6 +5331,20 @@ impl DiffEngine {
             TocChecksum,
         }
 
+        let validate_attributes = |event: &quick_xml::events::BytesStart<'_>| -> Result<()> {
+            let mut seen = BTreeSet::new();
+            for attribute in event.attributes().with_checks(false) {
+                let attribute =
+                    attribute.map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
+                let key = attribute.key.as_ref().to_string();
+                if !seen.insert(key.clone()) {
+                    return Err(DiffError::Invalid(format!(
+                        "xar toc: duplicate attribute '{key}'"
+                    )));
+                }
+            }
+            Ok(())
+        };
         let attribute =
             |event: &quick_xml::events::BytesStart<'_>, wanted: &str| -> Result<Option<String>> {
                 let mut found = None;
@@ -5305,13 +5352,17 @@ impl DiffEngine {
                     let attribute = attribute
                         .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
                     if attribute.key.local_name().as_ref() == wanted {
+                        if found.is_some() {
+                            return Err(DiffError::Invalid(format!(
+                                "xar toc: duplicate attribute '{wanted}'"
+                            )));
+                        }
                         found = Some(
                             attribute
                                 .normalized_value(XmlVersion::Implicit1_0)
                                 .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?
                                 .into_owned(),
                         );
-                        break;
                     }
                 }
                 Ok(found)
@@ -5333,6 +5384,7 @@ impl DiffEngine {
         loop {
             match reader.read_event() {
                 Ok(Event::Start(start)) => {
+                    validate_attributes(&start)?;
                     let name = start.local_name().as_ref().to_string();
                     let parent = stack.last().cloned();
                     let grandparent = if stack.len() >= 2 {
@@ -5433,6 +5485,7 @@ impl DiffEngine {
                     stack.push(name);
                 }
                 Ok(Event::Empty(empty)) => {
+                    validate_attributes(&empty)?;
                     let name = empty.local_name().as_ref().to_string();
                     let parent = stack.last().cloned();
                     let grandparent = if stack.len() >= 2 {
@@ -8360,6 +8413,30 @@ const MAX_DECLARED_RESERVE: u64 = 16 * 1024 * 1024;
 
 fn reserve_for_declared(declared: u64) -> usize {
     declared.min(MAX_DECLARED_RESERVE) as usize
+}
+
+/// Upper bound on the expanded bytes a 7z archive can charge when its entries
+/// are decoded. Only entries within `max_file_bytes` reserve budget, so
+/// skipped entries do not inflate the estimate; saturating arithmetic keeps
+/// malicious declared sizes bounded.
+fn seven_zip_declared_total(bytes: &[u8], max_file_bytes: u64) -> Result<u64> {
+    let reader = sevenz_rust::SevenZReader::new(
+        std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        sevenz_rust::Password::empty(),
+    )
+    .map_err(|error| DiffError::Invalid(format!("7z: {error}")))?;
+    let mut total = 0u64;
+    for entry in &reader.archive().files {
+        if entry.is_directory() {
+            continue;
+        }
+        let size = entry.size();
+        if size <= max_file_bytes {
+            total = total.saturating_add(size);
+        }
+    }
+    Ok(total)
 }
 
 fn xar_parse_u64_field(text: &str, label: &str) -> Result<u64> {

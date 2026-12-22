@@ -4,6 +4,10 @@
 //! value-delta indexes and corrupt inputs).
 #![allow(clippy::field_reassign_with_default)]
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use std::io::Write as _;
 
 fn put_varint32(output: &mut Vec<u8>, mut value: u32) {
@@ -867,4 +871,15 @@ fn rejects_corrupt_footer_and_block_data() {
     let mut bad_index_type = specification.clone();
     bad_index_type.index_type = 99;
     assert!(parse_rocksdb_sstable(&build_sst(&bad_index_type)).is_err());
+}
+
+#[test]
+fn rocksdb_survives_generic_malformed_corpus() {
+    let mut specification = SstSpec::default();
+    specification.blocks = vec![vec![
+        (internal_key(b"alpha", 5, 1), b"one".to_vec()),
+        (internal_key(b"beta", 1, 1), b"two".to_vec()),
+    ]];
+    let seed = build_sst(&specification);
+    malicious::audit_parser("rocksdb", &seed, &[], parse_rocksdb_sstable);
 }

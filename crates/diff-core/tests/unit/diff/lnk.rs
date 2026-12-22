@@ -1,5 +1,9 @@
 //! Unit tests for the Windows Shell Link (.lnk) parser with synthesized files.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use crate::detect::detect_bytes;
 use crate::model::FileKind;
 
@@ -471,4 +475,10 @@ fn detects_shell_link_by_extension_and_header() {
     );
     let error = parse_lnk_file(&sample[..20]).expect_err("truncated header");
     assert!(error.contains("ShellLinkHeader"), "{error}");
+}
+
+#[test]
+fn lnk_survives_generic_malformed_corpus() {
+    let seed = build_sample_lnk();
+    malicious::audit_parser("lnk", &seed, &[], parse_lnk_file);
 }

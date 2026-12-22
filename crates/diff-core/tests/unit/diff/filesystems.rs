@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
+use malicious::{FieldSpec, MalformedCorpus, MalformedKind};
+
 fn put_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -663,6 +669,283 @@ fn hfs_invalid_headers_are_rejected_without_false_detection() {
     // Everything else stays zero: block size/total blocks are invalid.
     assert!(parse_hfs(&bogus).is_err());
     assert!(!is_hfs_volume(&bogus));
+}
+
+#[test]
+fn filesystem_parsers_survive_generic_malformed_corpus() {
+    let fat12 = build_fat12_image();
+    let fields = [
+        FieldSpec::le("bytes_per_sector", 11, 2),
+        FieldSpec::le("sectors_per_cluster", 13, 1),
+        FieldSpec::le("reserved_sectors", 14, 2),
+        FieldSpec::le("fat_count", 16, 1),
+        FieldSpec::le("root_entries", 17, 2),
+        FieldSpec::le("total_sectors_16", 19, 2),
+        FieldSpec::le("fat_size_16", 22, 2),
+        FieldSpec::le("total_sectors_32", 32, 4),
+    ];
+    malicious::audit_parser("fat12", &fat12, &fields, parse_fat);
+
+    let fat32 = build_fat32_image();
+    let fields = [
+        FieldSpec::le("bytes_per_sector", 11, 2),
+        FieldSpec::le("sectors_per_cluster", 13, 1),
+        FieldSpec::le("reserved_sectors", 14, 2),
+        FieldSpec::le("fat_count", 16, 1),
+        FieldSpec::le("total_sectors_32", 32, 4),
+        FieldSpec::le("fat_size_32", 36, 4),
+        FieldSpec::le("root_cluster", 44, 4),
+    ];
+    malicious::audit_parser("fat32", &fat32, &fields, parse_fat);
+
+    let ntfs = build_ntfs_image();
+    let fields = [
+        FieldSpec::le("bytes_per_sector", 11, 2),
+        FieldSpec::le("sectors_per_cluster", 13, 1),
+        FieldSpec::le("total_sectors", 40, 8),
+        FieldSpec::le("mft_cluster", 48, 8),
+        FieldSpec::le("mftmirr_cluster", 56, 8),
+        FieldSpec::le("clusters_per_file_record", 64, 1),
+    ];
+    malicious::audit_parser("ntfs", &ntfs, &fields, parse_ntfs);
+
+    let hfs_plus = build_hfs_plus_image();
+    let fields = [
+        FieldSpec::be("journal_info_block", 1024 + 12, 4),
+        FieldSpec::be("block_size", 1024 + 40, 4),
+        FieldSpec::be("total_blocks", 1024 + 44, 4),
+        FieldSpec::be("free_blocks", 1024 + 48, 4),
+        FieldSpec::be("allocation_fork_logical_size", 1024 + 112, 8),
+        FieldSpec::be("catalog_fork_logical_size", 1024 + 272, 8),
+        FieldSpec::be("catalog_fork_extent_start", 1024 + 272 + 16, 4),
+        FieldSpec::be("catalog_fork_extent_count", 1024 + 272 + 20, 4),
+    ];
+    malicious::audit_parser("hfs-plus", &hfs_plus, &fields, parse_hfs);
+
+    let hfs_classic = build_hfs_classic_image();
+    let fields = [
+        FieldSpec::be("allocation_block_count", 1024 + 18, 2),
+        FieldSpec::be("allocation_block_size", 1024 + 20, 4),
+        FieldSpec::be("allocation_start_block", 1024 + 28, 2),
+        FieldSpec::be("free_blocks", 1024 + 34, 2),
+        FieldSpec::be("name_length", 1024 + 36, 1),
+        FieldSpec::be("catalog_extent_start", 1024 + 150, 2),
+        FieldSpec::be("catalog_extent_count", 1024 + 152, 2),
+    ];
+    malicious::audit_parser("hfs-classic", &hfs_classic, &fields, parse_hfs);
+}
+
+#[test]
+fn filesystem_malformed_structures_cycles_and_fixups_are_handled() {
+    let fat12 = build_fat12_image();
+    let mut cases = MalformedCorpus::new();
+    cases.add_corrupt_byte(
+        MalformedKind::TruncatedHeader,
+        "short fat boot sector",
+        &fat12[..fat12.len().min(511)],
+        510,
+        0x00,
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("bytes_per_sector", 11, 2),
+        &[0, 256, 513, 65535],
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("sectors_per_cluster", 13, 1),
+        &[0, 3, 255],
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("reserved_sectors", 14, 2),
+        &[0],
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("fat_count", 16, 1),
+        &[0, 5],
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("media", 21, 1),
+        &[0, 0x0f],
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("fat_size_16", 22, 2),
+        &[0, 0xffff],
+    );
+    cases.add_field_values(
+        &fat12,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("total_sectors_16", 19, 2),
+        &[1, 0],
+    );
+    malicious::assert_rejected("fat", &cases.cases, parse_fat);
+
+    // A corrupted or duplicated LFN sequence falls back to the short name
+    // instead of trusting a malformed chain.
+    let mut bad_lfn_checksum = fat12.clone();
+    bad_lfn_checksum[1024 + 13] ^= 0x5a;
+    let value = parse_fat(&bad_lfn_checksum).unwrap();
+    assert_eq!(
+        value["root_directory"]["entries"][0]["name"],
+        "LONGFI~1.TXT"
+    );
+    let mut duplicate_lfn_sequence = fat12.clone();
+    duplicate_lfn_sequence[1024] = 0x42;
+    let value = parse_fat(&duplicate_lfn_sequence).unwrap();
+    assert_eq!(
+        value["root_directory"]["entries"][0]["name"],
+        "LONGFI~1.TXT"
+    );
+
+    // FAT32 root directory cluster loop is detected and bounded.
+    let mut fat32 = build_fat32_image();
+    put_u32_le(&mut fat32, 512 + 12, 2); // cluster 3 -> cluster 2
+    let second_cluster = 2 * 512 + 512;
+    for entry in 1..16usize {
+        fat32[second_cluster + entry * 32] = 0xe5; // deleted entries: no end marker
+    }
+    let value = parse_fat(&fat32).unwrap();
+    assert_eq!(value["root_directory"]["cycle"], true);
+    assert!(value["root_directory"]["entries"].is_array());
+
+    // NTFS fixups use the BPB sector size. A 1024-byte record with two
+    // sectors needs two USA entries; keep the MFT at the same file offset
+    // while switching to 1024-byte sectors so the fixup stride is observed.
+    let ntfs = build_ntfs_image();
+    let mft_offset = 4 * 512;
+    let mut one_k_sector_ntfs = ntfs.clone();
+    put_u16_le(&mut one_k_sector_ntfs, 11, 1024);
+    put_u64_le(&mut one_k_sector_ntfs, 48, 2);
+    put_u16_le(&mut one_k_sector_ntfs, mft_offset + 6, 2);
+    put_u16_le(&mut one_k_sector_ntfs, mft_offset + 1024 + 6, 2);
+    let value = parse_ntfs(&one_k_sector_ntfs).unwrap();
+    assert_eq!(value["mft"]["record_count"], 2);
+    let mut mismatched_fixup = one_k_sector_ntfs;
+    put_u16_le(&mut mismatched_fixup, mft_offset + 6, 3);
+    assert!(parse_ntfs(&mismatched_fixup).is_err());
+
+    let ntfs = build_ntfs_image();
+    let mut cases = MalformedCorpus::new();
+    cases.add_field_values(
+        &ntfs,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("mft_cluster", 48, 8),
+        &[u64::MAX, 10_000],
+    );
+    cases.add_field_values(
+        &ntfs,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("clusters_per_file_record", 64, 1),
+        &[0, 1, 0x80],
+    );
+    cases.add_corrupt_byte(
+        MalformedKind::BadChecksum,
+        "ntfs update sequence tail corrupted",
+        &ntfs,
+        mft_offset + 510,
+        0xff,
+    );
+    malicious::assert_rejected("ntfs", &cases.cases, parse_ntfs);
+
+    let hfs_plus = build_hfs_plus_image();
+    let mut cases = MalformedCorpus::new();
+    cases.add_field_values(
+        &hfs_plus,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::be("block_size", 1024 + 40, 4),
+        &[0, 513, 2 * 1024 * 1024],
+    );
+    cases.add_field_values(
+        &hfs_plus,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("total_blocks", 1024 + 44, 4),
+        &[0],
+    );
+    cases.add_field_values(
+        &hfs_plus,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("free_blocks", 1024 + 48, 4),
+        &[17, u32::MAX as u64],
+    );
+    cases.add_field_values(
+        &hfs_plus,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("allocation_fork_logical_size", 1024 + 112, 8),
+        &[1u64 << 40],
+    );
+    cases.add_field_values(
+        &hfs_plus,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::be("catalog_fork_extent_start", 1024 + 272 + 16, 4),
+        &[16, 0xffff_ffff],
+    );
+    cases.add_field_values(
+        &hfs_plus,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("catalog_fork_extent_count", 1024 + 272 + 20, 4),
+        &[17, 0xffff_ffff],
+    );
+    malicious::assert_rejected("hfs+", &cases.cases, parse_hfs);
+
+    let mut bad_btree = hfs_plus.clone();
+    put_u16_be(&mut bad_btree, 4 * 512 + 14 + 18, 100); // invalid node size
+    let value = parse_hfs(&bad_btree).unwrap();
+    assert!(value["catalog_file"].get("btree_header").is_none());
+
+    let hfs_classic = build_hfs_classic_image();
+    let mut cases = MalformedCorpus::new();
+    cases.add_field_values(
+        &hfs_classic,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::be("allocation_block_count", 1024 + 18, 2),
+        &[0],
+    );
+    cases.add_field_values(
+        &hfs_classic,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::be("allocation_block_size", 1024 + 20, 4),
+        &[0, 511, 513, 2 * 1024 * 1024],
+    );
+    cases.add_field_values(
+        &hfs_classic,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("free_blocks", 1024 + 34, 2),
+        &[9, u16::MAX as u64],
+    );
+    cases.add_field_values(
+        &hfs_classic,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::be("name_length", 1024 + 36, 1),
+        &[0, 28, 255],
+    );
+    cases.add_field_values(
+        &hfs_classic,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::be("catalog_extent_start", 1024 + 150, 2),
+        &[8, u16::MAX as u64],
+    );
+    cases.add_field_values(
+        &hfs_classic,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("catalog_extent_count", 1024 + 152, 2),
+        &[9, u16::MAX as u64],
+    );
+    cases.add(
+        MalformedKind::TruncatedHeader,
+        "hfs mdb truncated",
+        vec![0u8; 1185],
+    );
+    malicious::assert_rejected("hfs", &cases.cases, parse_hfs);
 }
 
 #[test]

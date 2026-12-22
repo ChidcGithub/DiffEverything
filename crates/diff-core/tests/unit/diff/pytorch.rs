@@ -1,5 +1,9 @@
 //! Unit tests for the bounded PyTorch ZIP/pickle checkpoint parser.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
@@ -381,4 +385,10 @@ fn detects_pytorch_zip_headers() {
     assert!(!looks_like_pytorch_zip(b"not a zip"));
     let root_pickle = zip_bytes(&[("data.pkl", b"\x80\x02}.")]);
     assert!(looks_like_pytorch_zip(&root_pickle));
+}
+
+#[test]
+fn pytorch_survives_generic_malformed_corpus() {
+    let seed = sample_checkpoint();
+    malicious::audit_parser("pytorch", &seed, &[], parse_pytorch);
 }

@@ -1,5 +1,9 @@
 //! Unit tests for the DICOM parser with synthesized Part 10 and raw files.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -525,4 +529,13 @@ fn bounded_sequence_depth_returns_error() {
     let bytes = part10("1.2.840.10008.1.2.1", &inner);
     let error = parse_dicom(&bytes).expect_err("depth limit");
     assert!(error.contains("nesting"), "{error}");
+}
+
+#[test]
+fn dicom_survives_generic_malformed_corpus() {
+    let pixels = [0u8, 0, 1, 0, 2, 0, 3, 0];
+    let seed = sample_dataset(true, Endian::Little, "Doe^Jane", &pixels);
+    malicious::audit_parser("dicom", &seed, &[], parse_dicom);
+    let implicit = sample_dataset(false, Endian::Little, "Roe^Jane", &pixels);
+    malicious::audit_parser("dicom-implicit", &implicit, &[], parse_dicom);
 }

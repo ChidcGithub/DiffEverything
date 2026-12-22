@@ -1,5 +1,9 @@
 //! Unit tests for the Windows Event Log (EVTX) parser with synthesized files.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use crate::detect::detect_bytes;
 use crate::model::FileKind;
 
@@ -633,4 +637,10 @@ fn detects_evtx_by_header_magic() {
     assert_ne!(detect_bytes("plain.bin", b"plain text"), FileKind::Evtx);
     let error = parse_evtx_file(b"ElfFile\0").expect_err("truncated header");
     assert!(error.contains("truncated file header"), "{error}");
+}
+
+#[test]
+fn evtx_survives_generic_malformed_corpus() {
+    let seed = build_sample_evtx();
+    malicious::audit_parser("evtx", &seed, &[], parse_evtx_file);
 }

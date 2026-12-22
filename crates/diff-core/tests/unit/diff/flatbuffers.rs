@@ -1,5 +1,9 @@
 //! Unit tests for FlatBuffers schema text and generic binary validation.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use serde_json::json;
 
 #[derive(Clone)]
@@ -298,4 +302,12 @@ fn detects_schema_text_only_for_schema_keywords() {
     assert!(!looks_like_schema_text(b"\x0c\x00\x00\x00TFL3"));
     assert!(!looks_like_schema_text(b"hello world"));
     assert!(!looks_like_schema_text(b"namespace A\0;"));
+}
+
+#[test]
+fn flatbuffers_survives_generic_malformed_corpus() {
+    let binary = sample_binary(Some(b"DEMO"));
+    malicious::audit_parser("flatbuffers-binary", &binary, &[], parse_flatbuffers);
+    let schema = b"namespace demo; table Item { value: int; } root_type Item;";
+    malicious::audit_parser("flatbuffers-schema", schema, &[], parse_flatbuffers);
 }

@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
 const GEOMETRY_PRIMARY: usize = 4096;
 const GEOMETRY_BACKUP: usize = 8192;
 const METADATA_PRIMARY: usize = 12288;
@@ -357,4 +361,10 @@ fn android_lp_rejects_bad_magic_checksums_and_semantic_ranges() {
     header_only_detection[GEOMETRY_BACKUP..GEOMETRY_BACKUP + 52].fill(0);
     assert!(is_android_lp_volume(&header_only_detection));
     assert!(parse_android_lp(&header_only_detection).is_err());
+}
+
+#[test]
+fn android_lp_survives_generic_malformed_corpus() {
+    let seed = build_lp("system_a", 1024, true, 2);
+    malicious::audit_parser("android-lp", &seed, &[], parse_android_lp);
 }

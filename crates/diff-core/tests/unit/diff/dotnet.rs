@@ -1,6 +1,12 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
+use malicious::{FieldSpec, MalformedCorpus, MalformedKind};
+
 fn push_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_le_bytes());
 }
@@ -473,6 +479,217 @@ fn rejects_malformed_dotnet_metadata() {
     let file = build_pe(&bad_version);
     assert!(parse_dotnet_metadata(&file).is_err());
     bad_version.clear();
+}
+
+#[test]
+fn dotnet_survives_generic_malformed_corpus() {
+    let metadata = build_metadata(2);
+    let file = build_pe(&metadata);
+    let table = find_table_stream(&file);
+    let metadata_offset = file
+        .windows(4)
+        .position(|window| window == b"BSJB")
+        .unwrap();
+    let fields = vec![
+        FieldSpec::le("dos.e_lfanew", 0x3c, 4),
+        FieldSpec::le("coff.section_count", 0x86, 2),
+        FieldSpec::le("coff.optional_size", 0x94, 2),
+        FieldSpec::le("optional.number_of_rva", 0x98 + 92, 4),
+        FieldSpec::le("optional.cli_rva", 0x98 + 96 + 14 * 8, 4),
+        FieldSpec::le("optional.cli_size", 0x98 + 96 + 14 * 8 + 4, 4),
+        FieldSpec::le("section.virtual_size", 0x178 + 8, 4),
+        FieldSpec::le("section.virtual_address", 0x178 + 12, 4),
+        FieldSpec::le("section.raw_size", 0x178 + 16, 4),
+        FieldSpec::le("section.raw_pointer", 0x178 + 20, 4),
+        FieldSpec::le("metadata.version_length", metadata_offset + 12, 4),
+        FieldSpec::le("metadata.stream_count", metadata_offset + 16 + 12 + 2, 2),
+        FieldSpec::le("tables.valid", table + 8, 8),
+        FieldSpec::le("tables.sorted", table + 16, 8),
+        FieldSpec::le("tables.module_rows", table + 24, 4),
+    ];
+    malicious::audit_parser("dotnet", &file, &fields, parse_dotnet_metadata);
+}
+
+#[test]
+fn dotnet_rejects_rva_overlap_duplicate_records_and_bad_compression() {
+    let metadata = build_metadata(2);
+    let file = build_pe(&metadata);
+    let table = find_table_stream(&file);
+    let metadata_offset = file
+        .windows(4)
+        .position(|window| window == b"BSJB")
+        .unwrap();
+    malicious::assert_valid_parses("dotnet", &file, parse_dotnet_metadata);
+
+    // Truncated headers, PE/RVA bounds, metadata signature and table masks.
+    let mut cases = MalformedCorpus::new();
+    for cut in [0usize, 0x3f, 0x80, 0x200, file.len() - 1] {
+        cases.add_truncation(
+            MalformedKind::TruncatedHeader,
+            format!("truncated at {cut}"),
+            &file,
+            cut,
+        );
+    }
+    cases.add_corrupt_byte(
+        MalformedKind::TruncatedHeader,
+        "metadata BSJB signature corrupted",
+        &file,
+        metadata_offset,
+        b'X',
+    );
+    cases.add_corrupt_byte(
+        MalformedKind::TruncatedHeader,
+        "PE signature corrupted",
+        &file,
+        0x80,
+        b'X',
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("dos.e_lfanew", 0x3c, 4),
+        &[0, 0xffff_ffff],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("coff.optional_size", 0x94, 2),
+        &[0, 0xffff],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("optional.cli_size", 0x98 + 96 + 14 * 8 + 4, 4),
+        &[0, 71],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("optional.cli_rva", 0x98 + 96 + 14 * 8, 4),
+        &[0, 0xffff_ffff],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("section.raw_pointer", 0x178 + 20, 4),
+        &[0xffff_ffff],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("metadata.version_length", metadata_offset + 12, 4),
+        &[0, 0xffff_ffff],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("metadata.stream_count", metadata_offset + 16 + 12 + 2, 2),
+        &[0, u16::MAX as u64],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("tables.valid", table + 8, 8),
+        &[1u64 << 45, u64::MAX],
+    );
+    cases.add_field_values(
+        &file,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("tables.module_rows", table + 24, 4),
+        &[0x7fff_ffff, u32::MAX as u64],
+    );
+
+    // Metadata stream ranges must stay inside the section raw data. This file
+    // keeps the metadata bytes in the file but shrinks raw_size by one byte so
+    // the range starts in-bounds yet ends one byte past the raw section.
+    let mut crossing_raw = file.clone();
+    let original_raw_size = read_u32_at(&crossing_raw, 0x178 + 16).unwrap();
+    push_u32_at(&mut crossing_raw, 0x178 + 16, original_raw_size - 1);
+    let error = parse_dotnet_metadata(&crossing_raw).unwrap_err();
+    assert!(error.contains("outside section raw data"), "{error}");
+
+    // Overlapping stream ranges are rejected instead of trusting the second
+    // header to point back into another heap.
+    let mut overlapping = file.clone();
+    let first_stream_offset = metadata_offset + 32;
+    let second_stream_offset = metadata_offset + 44;
+    let first_data_offset = overlapping[first_stream_offset..first_stream_offset + 4].to_vec();
+    overlapping[second_stream_offset..second_stream_offset + 4].copy_from_slice(&first_data_offset);
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "overlapping metadata stream ranges",
+        overlapping,
+    );
+
+    // Duplicate stream names remain rejected; distinct #~ and #- table
+    // streams are also rejected as ambiguous.
+    let mut duplicate_stream_name = file.clone();
+    duplicate_stream_name[metadata_offset + 72..metadata_offset + 76].copy_from_slice(b"#~\0\0");
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate metadata stream name",
+        duplicate_stream_name,
+    );
+    let mut duplicate_table_stream = file.clone();
+    duplicate_table_stream[metadata_offset + 72..metadata_offset + 76].copy_from_slice(b"#-\0\0");
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "both #~ and #- table streams",
+        duplicate_table_stream,
+    );
+
+    // Duplicate Module rows in a two-row table stream.
+    let mut tables = Vec::new();
+    push_u32(&mut tables, 0);
+    tables.push(2);
+    tables.push(0);
+    tables.push(0);
+    tables.push(1);
+    push_u64(&mut tables, 1); // only Module table
+    push_u64(&mut tables, 0);
+    push_u32(&mut tables, 2); // Module rows
+    for _ in 0..2 {
+        push_u16(&mut tables, 0);
+        push_u16(&mut tables, 0);
+        push_u16(&mut tables, 0);
+        push_u16(&mut tables, 0);
+        push_u16(&mut tables, 0);
+    }
+    let duplicate_module_file = build_pe(&build_metadata_root(&tables, &HeapsBuilder::new()));
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate Module rows",
+        duplicate_module_file,
+    );
+
+    // Malformed compressed blob length in a Field signature heap reference.
+    let mut heaps = HeapsBuilder::new();
+    heaps.blobs = vec![0, 0xc0]; // claims a 4-byte compressed integer, truncated
+    let mut tables = Vec::new();
+    push_u32(&mut tables, 0);
+    tables.push(2);
+    tables.push(0);
+    tables.push(0);
+    tables.push(1);
+    push_u64(&mut tables, (1 << 0) | (1 << 4)); // Module + Field
+    push_u64(&mut tables, 0);
+    push_u32(&mut tables, 1); // Module rows
+    push_u32(&mut tables, 1); // Field rows
+    for _ in 0..5 {
+        push_u16(&mut tables, 0);
+    }
+    push_u16(&mut tables, 0); // Field flags
+    push_u16(&mut tables, 0); // Field name
+    push_u16(&mut tables, 1); // Field signature blob index 1
+    let bad_blob_file = build_pe(&build_metadata_root(&tables, &heaps));
+    cases.add(
+        MalformedKind::CorruptCompression,
+        "truncated compressed blob length",
+        bad_blob_file,
+    );
+
+    malicious::assert_rejected("dotnet", &cases.cases, parse_dotnet_metadata);
 }
 
 #[test]

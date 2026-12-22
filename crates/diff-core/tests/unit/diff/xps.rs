@@ -1,5 +1,9 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
 
@@ -329,4 +333,10 @@ fn rejects_malformed_and_over_limit_xps_packages() {
     no_root_rels_files[2].1 =
         b"<FixedDocument><PageContent Source=\"Missing.fxml\"/></FixedDocument>".to_vec();
     assert!(parse_xps(&build_zip(&no_root_rels_files, false)).is_err());
+}
+
+#[test]
+fn xps_survives_generic_malformed_corpus() {
+    let seed = build_xps("xps", "Title", "One", "Two", false);
+    malicious::audit_parser("xps", &seed, &[], parse_xps);
 }

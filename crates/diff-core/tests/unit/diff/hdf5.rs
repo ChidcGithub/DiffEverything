@@ -1,6 +1,12 @@
 //! Unit tests for the HDF5 parser with synthesized superblocks/object headers.
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
+use malicious::{FieldSpec, MalformedCorpus, MalformedKind};
+
 fn message_v2(msg_type: u8, data: &[u8]) -> Vec<u8> {
     let mut out = vec![msg_type, 0, 0, 0];
     out[1..3].copy_from_slice(&(data.len() as u16).to_le_bytes());
@@ -657,4 +663,241 @@ fn reports_truncated_dataset_ranges_and_malformed_layouts() {
         None,
     );
     assert!(parse_hdf5(&malformed).is_err());
+}
+
+#[test]
+fn hdf5_survives_generic_malformed_corpus() {
+    let raw = [1u8, 0, 0, 0, 2, 0, 0, 0];
+    let seed = file_with_dataset(
+        &[
+            dataspace_v2(&[2]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+        ],
+        None,
+    );
+    let fields = [
+        FieldSpec::le("superblock.version", 8, 1),
+        FieldSpec::le("superblock.offset_size", 9, 1),
+        FieldSpec::le("superblock.length_size", 10, 1),
+        FieldSpec::le("superblock.base_address", 12, 8),
+        FieldSpec::le("superblock.superblock_extension", 20, 8),
+        FieldSpec::le("superblock.eof", 28, 8),
+        FieldSpec::le("superblock.root_address", 36, 8),
+        FieldSpec::le("superblock.checksum", 44, 4),
+        FieldSpec::le("root.object_header.chunk_size", 48 + 6, 1),
+    ];
+    malicious::audit_parser("hdf5", &seed, &fields, parse_hdf5);
+}
+
+#[test]
+fn hdf5_rejects_duplicate_records_bad_nesting_and_oversized_messages() {
+    let raw = [1u8, 0, 0, 0];
+    let base_messages = [
+        dataspace_v2(&[1]),
+        datatype_fixed(true, 4),
+        layout_compact_v3(&raw),
+    ];
+    let valid = file_with_dataset(&base_messages, None);
+    malicious::assert_valid_parses("hdf5", &valid, parse_hdf5);
+
+    let mut cases = MalformedCorpus::new();
+    cases.add(
+        MalformedKind::TruncatedHeader,
+        "missing superblock",
+        vec![0u8; 47],
+    );
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "superblock signature cut",
+        &valid,
+        7,
+    );
+    cases.add_truncation(
+        MalformedKind::TruncatedBody,
+        "last child checksum truncated",
+        &valid,
+        valid.len() - 1,
+    );
+    cases.add_field_values(
+        &valid,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("superblock.version", 8, 1),
+        &[4, 255],
+    );
+    cases.add_field_values(
+        &valid,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("superblock.offset_size", 9, 1),
+        &[0, 9, 255],
+    );
+    cases.add_field_values(
+        &valid,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("superblock.length_size", 10, 1),
+        &[0, 9, 255],
+    );
+    cases.add_field_values(
+        &valid,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("superblock.root_address", 36, 8),
+        &[u64::MAX, 1 << 40],
+    );
+    cases.add_corrupt_byte(
+        MalformedKind::BadChecksum,
+        "superblock checksum corrupted",
+        &valid,
+        44,
+        valid[44] ^ 0xff,
+    );
+
+    let duplicate_dataspace = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            dataspace_v2(&[1]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+        ],
+        None,
+    );
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate dataspace message",
+        duplicate_dataspace,
+    );
+    let duplicate_datatype = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_fixed(true, 4),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+        ],
+        None,
+    );
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate datatype message",
+        duplicate_datatype,
+    );
+    let duplicate_layout = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+            layout_compact_v3(&raw),
+        ],
+        None,
+    );
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate data layout message",
+        duplicate_layout,
+    );
+    let duplicate_filter = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+            filter_pipeline_v2(&[]),
+            filter_pipeline_v2(&[]),
+        ],
+        None,
+    );
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate filter pipeline message",
+        duplicate_filter,
+    );
+
+    let duplicate_compound = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_compound_v2(
+                8,
+                &[
+                    ("a", 0, datatype_fixed_payload_order(true, 4, false)),
+                    ("a", 4, datatype_fixed_payload_order(false, 2, false)),
+                ],
+            ),
+            layout_compact_v3(&[1, 0, 0, 0, 2, 0, 0, 0]),
+        ],
+        None,
+    );
+    cases.add(
+        MalformedKind::DuplicateRecord,
+        "duplicate compound member",
+        duplicate_compound,
+    );
+
+    let malformed_filter = file_with_dataset(
+        &[
+            dataspace_v2(&[1]),
+            datatype_fixed(true, 4),
+            layout_compact_v3(&raw),
+            message_v2(11, &[2, 2]),
+        ],
+        None,
+    );
+    cases.add(
+        MalformedKind::CorruptCompression,
+        "filter pipeline truncated",
+        malformed_filter,
+    );
+
+    let mut oversized_message = valid.clone();
+    let child_offset = 512usize;
+    oversized_message[child_offset + 7 + 1..child_offset + 7 + 3]
+        .copy_from_slice(&0xffffu16.to_le_bytes());
+    cases.add(
+        MalformedKind::OversizedLength,
+        "object header message extends past chunk",
+        oversized_message,
+    );
+
+    // Non-zero trailing bytes that look like a truncated/oversized message
+    // header are rejected instead of being treated as checksum padding.
+    let mut chunk = dataspace_v2(&[1]);
+    chunk.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    let mut trailing_header = b"OHDR".to_vec();
+    trailing_header.push(2);
+    trailing_header.push(1); // 2-byte chunk size
+    trailing_header.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+    trailing_header.extend_from_slice(&chunk);
+    let checksum = checksum_lookup3(&trailing_header, 0);
+    trailing_header.extend_from_slice(&checksum.to_le_bytes());
+    let total = (48 + trailing_header.len()) as u64;
+    let mut trailing_file = superblock_v2(0, total, 48);
+    trailing_file.extend_from_slice(&trailing_header);
+    cases.add(
+        MalformedKind::BadNesting,
+        "nonzero gap before object header checksum",
+        trailing_file,
+    );
+
+    // Two continuation messages pointing at the same chunk form a cycle.
+    let block = {
+        let mut block = b"OCHK".to_vec();
+        let checksum = checksum_lookup3(&block, 0);
+        block.extend_from_slice(&checksum.to_le_bytes());
+        block
+    };
+    let mut continuation_data = Vec::new();
+    continuation_data.extend_from_slice(&512u64.to_le_bytes());
+    continuation_data.extend_from_slice(&(block.len() as u64).to_le_bytes());
+    let root_header = object_header_v2(&[
+        message_v2(16, &continuation_data),
+        message_v2(16, &continuation_data),
+    ]);
+    let total = 512 + block.len();
+    let mut cycle_file = superblock_v2(0, total as u64, 48);
+    cycle_file.extend_from_slice(&root_header);
+    cycle_file.resize(512, 0);
+    cycle_file.extend_from_slice(&block);
+    cases.add(
+        MalformedKind::CyclicReference,
+        "duplicate continuation range",
+        cycle_file,
+    );
+
+    malicious::assert_rejected("hdf5", &cases.cases, parse_hdf5);
 }

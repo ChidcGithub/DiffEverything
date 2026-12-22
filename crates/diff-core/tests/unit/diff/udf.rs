@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
 const VDS_START: usize = 257;
 const PARTITION_START: usize = 263;
 const TOTAL_SECTORS: usize = 266;
@@ -478,4 +482,10 @@ fn udf_falls_back_when_anchor_is_missing_but_detection_uses_vrs() {
     no_anchor[anchor..anchor + UDF_SECTOR_SIZE].fill(0);
     assert!(is_udf_volume(&no_anchor));
     assert!(parse_udf(&no_anchor).is_err());
+}
+
+#[test]
+fn udf_survives_generic_malformed_corpus() {
+    let seed = build_udf("VOL", "LV", "normal");
+    malicious::audit_parser("udf", &seed, &[], parse_udf);
 }

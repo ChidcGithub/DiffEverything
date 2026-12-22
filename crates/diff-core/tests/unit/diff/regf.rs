@@ -1,5 +1,9 @@
 //! Unit tests for the Windows Registry hive (REGF) parser with synthesized hives.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use crate::detect::detect_bytes;
 use crate::model::FileKind;
 
@@ -505,4 +509,10 @@ fn detects_regf_by_magic_with_extension_validation_fallback() {
         detect_bytes("not-a-hive.hiv", b"plain text content"),
         FileKind::Regf
     );
+}
+
+#[test]
+fn regf_survives_generic_malformed_corpus() {
+    let seed = build_sample_hive();
+    malicious::audit_parser("regf", &seed, &[], parse_regf_hive);
 }

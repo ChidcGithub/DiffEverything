@@ -2860,12 +2860,17 @@ pub fn parse_android_sparse(bytes: &[u8]) -> Result<Value, String> {
             .checked_mul(u64::from(block_size))
             .ok_or_else(|| "android-sparse: expanded chunk size overflow".to_string())?;
 
-        let mut chunk_report = Map::new();
-        chunk_report.insert("index".to_string(), json!(index));
-        chunk_report.insert("type_code".to_string(), json!(chunk_type));
-        chunk_report.insert("file_offset".to_string(), json!(cursor));
-        chunk_report.insert("total_size".to_string(), json!(total_sz));
-        chunk_report.insert("output_blocks".to_string(), json!(chunk_sz));
+        let mut chunk_report = if chunk_reports.len() < MAX_SPARSE_REPORTED_CHUNKS {
+            let mut report = Map::new();
+            report.insert("index".to_string(), json!(index));
+            report.insert("type_code".to_string(), json!(chunk_type));
+            report.insert("file_offset".to_string(), json!(cursor));
+            report.insert("total_size".to_string(), json!(total_sz));
+            report.insert("output_blocks".to_string(), json!(chunk_sz));
+            Some(report)
+        } else {
+            None
+        };
 
         match chunk_type {
             ANDROID_SPARSE_RAW => {
@@ -2892,15 +2897,19 @@ pub fn parse_android_sparse(bytes: &[u8]) -> Result<Value, String> {
                 digest.update(&payload[..digest_take]);
                 crc.update(&payload[..digest_take]);
                 digest_bytes += digest_take as u64;
-                chunk_report.insert("type".to_string(), Value::String("raw".to_string()));
-                chunk_report.insert("data_bytes".to_string(), json!(output_data_bytes));
-                if u64::from(chunk_sz) == 0 {
-                    chunk_report.insert("sha256".to_string(), Value::String(sha256_hex(&[])));
-                } else if (payload.len() as u64) <= raw_hash_budget {
+                if let Some(report) = chunk_report.as_mut() {
+                    report.insert("type".to_string(), Value::String("raw".to_string()));
+                    report.insert("data_bytes".to_string(), json!(output_data_bytes));
+                    if u64::from(chunk_sz) == 0 {
+                        report.insert("sha256".to_string(), Value::String(sha256_hex(&[])));
+                    } else if (payload.len() as u64) <= raw_hash_budget {
+                        report.insert("sha256".to_string(), Value::String(sha256_hex(payload)));
+                    } else {
+                        report.insert("sha256_omitted".to_string(), Value::Bool(true));
+                    }
+                }
+                if u64::from(chunk_sz) != 0 && (payload.len() as u64) <= raw_hash_budget {
                     raw_hash_budget -= payload.len() as u64;
-                    chunk_report.insert("sha256".to_string(), Value::String(sha256_hex(payload)));
-                } else {
-                    chunk_report.insert("sha256_omitted".to_string(), Value::Bool(true));
                 }
             }
             ANDROID_SPARSE_FILL => {
@@ -2943,9 +2952,11 @@ pub fn parse_android_sparse(bytes: &[u8]) -> Result<Value, String> {
                 } else {
                     fill_values_truncated = true;
                 }
-                chunk_report.insert("type".to_string(), Value::String("fill".to_string()));
-                chunk_report.insert("data_bytes".to_string(), json!(output_data_bytes));
-                chunk_report.insert("fill_value".to_string(), Value::String(fill_hex));
+                if let Some(report) = chunk_report.as_mut() {
+                    report.insert("type".to_string(), Value::String("fill".to_string()));
+                    report.insert("data_bytes".to_string(), json!(output_data_bytes));
+                    report.insert("fill_value".to_string(), Value::String(fill_hex));
+                }
             }
             ANDROID_SPARSE_DONT_CARE => {
                 if u64::from(total_sz) != u64::from(chunk_header_size) {
@@ -2964,8 +2975,10 @@ pub fn parse_android_sparse(bytes: &[u8]) -> Result<Value, String> {
                     .min(output_data_bytes);
                 feed_zeros_to_digest(&mut digest, &mut crc, remaining_digest);
                 digest_bytes += remaining_digest;
-                chunk_report.insert("type".to_string(), Value::String("dont_care".to_string()));
-                chunk_report.insert("data_bytes".to_string(), json!(output_data_bytes));
+                if let Some(report) = chunk_report.as_mut() {
+                    report.insert("type".to_string(), Value::String("dont_care".to_string()));
+                    report.insert("data_bytes".to_string(), json!(output_data_bytes));
+                }
             }
             ANDROID_SPARSE_CRC32 => {
                 if chunk_sz != 0 {
@@ -2981,11 +2994,13 @@ pub fn parse_android_sparse(bytes: &[u8]) -> Result<Value, String> {
                 }
                 let stored_crc = read_u32_le(payload, 0).unwrap_or(0);
                 crc32_chunks += 1;
-                chunk_report.insert("type".to_string(), Value::String("crc32".to_string()));
-                chunk_report.insert(
-                    "crc32".to_string(),
-                    Value::String(format!("0x{stored_crc:08x}")),
-                );
+                if let Some(report) = chunk_report.as_mut() {
+                    report.insert("type".to_string(), Value::String("crc32".to_string()));
+                    report.insert(
+                        "crc32".to_string(),
+                        Value::String(format!("0x{stored_crc:08x}")),
+                    );
+                }
             }
             other => {
                 return Err(format!(
@@ -2993,8 +3008,8 @@ pub fn parse_android_sparse(bytes: &[u8]) -> Result<Value, String> {
                 ));
             }
         }
-        if chunk_reports.len() < MAX_SPARSE_REPORTED_CHUNKS {
-            chunk_reports.push(Value::Object(chunk_report));
+        if let Some(report) = chunk_report {
+            chunk_reports.push(Value::Object(report));
         }
         cursor = chunk_end;
     }

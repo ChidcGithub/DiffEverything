@@ -2,6 +2,10 @@
 //! `diff::pdb`.
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
 #[path = "../../support/pdb_builder.rs"]
 mod builder;
 
@@ -317,4 +321,12 @@ fn magic_constants_have_expected_lengths() {
     assert!(looks_like_pdb(MSF7_MAGIC));
     assert!(looks_like_pdb(MSF2_MAGIC));
     assert!(!looks_like_pdb(b"not a pdb"));
+}
+
+#[test]
+fn pdb_survives_generic_malformed_corpus() {
+    let msf7 = sample_pdb(0);
+    malicious::audit_parser("pdb-msf7", &msf7, &[], parse_pdb);
+    let msf2 = sample_msf2(0);
+    malicious::audit_parser("pdb-msf2", &msf2, &[], parse_pdb);
 }

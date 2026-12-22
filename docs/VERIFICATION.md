@@ -7,6 +7,70 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.0-Epre` (Cyprus)
 
+## Adversarial Input Hardening and Boundary Audit (v2.0.0-Epre working tree)
+
+Follow-up hardening for archive budget determinism, strict XAR XML attributes
+and reusable hostile-input coverage across new parsers:
+
+- **7z parallel budget race**: parallel left/right decoding previously shared
+  a single budget dynamically, so scheduling could change which side consumed
+  the remaining expanded bytes. `compare_7z_bytes` now atomically reserves both
+  archives' declared totals before parallel decoding, gives workers a private
+  budget capped at that reservation, settles actual bytes once, and falls back
+  to sequential reads when the reservation does not fit so `--jobs 1` and
+  `--jobs 4` reports, warnings and omission counts match exactly. Covered by
+  `parallel_seven_zip_budget_results_are_deterministic_across_jobs`.
+- **XAR duplicate attributes**: all TOC start/empty elements now validate every
+  attribute and reject duplicate raw keys (and duplicate local names for
+  consulted attributes), instead of silently taking the first value. Covered in
+  `xar_rejects_bounds_trailing_data_bad_fields_and_duplicates`.
+- **Unified hostile-input harness** (`tests/support/malicious.rs`): shared
+  `MalformedKind` categories, `MalformedCase`/`MalformedCorpus`, endian-aware
+  `FieldSpec` integer boundary/length-mismatch injection, truncations, byte
+  flips, trailing data, panic-catching `invoke_parser`, and
+  `audit_parser`/`assert_rejected`/`assert_resilient` assertions. The harness is
+  reused by the unit suites for PyTorch, TFLite, FlatBuffers, PDB/MSF, XPS,
+  Visio, UDF, exFAT, Android LP, RocksDB SSTable, REGF, LNK, EVTX, DICOM, FITS,
+  MATLAB, disk images, filesystems, HDF5 and .NET metadata.
+- **Boundary audit fixes**:
+  - `disk_images.rs`: Android sparse chunk reports allocate JSON maps only for
+    the first 1,024 chunks while still counting/validating all chunks (verified
+    with a 1,030-chunk fixture); generic truncation/field/byte/trailing-input
+    audits cover WIM, VHD, VHDX, VMDK, QCOW2, sparse and EROFS parsers, with
+    targeted malformed offset/length/nesting/checksum cases.
+  - `filesystems.rs`: NTFS update-sequence fixups now use the BPB sector size
+    (`512/1024/2048/4096`) and reject records that are not a positive multiple
+    of it; valid 1024-byte-sector records are accepted and mismatched USA counts
+    rejected. Generic audits cover FAT12/16/32, NTFS and HFS/HFS+/HFSX plus
+    targeted malformed BPB/MDB/fork/extent/LFN decisions and FAT32 root cycles.
+  - `hdf5.rs`: duplicate dataspace/link-info/datatype/data-layout/filter-pipeline
+    messages and duplicate compound/enum member names are rejected; version-2
+    object header chunks reject nonzero trailing gaps and messages whose
+    declared size extends past the chunk instead of silently stopping. Generic
+    audits and targeted truncation/integer/offset/cycle/duplicate/compression/
+    checksum cases cover the parser.
+  - `dotnet.rs`: PE RVA resolution now requires the entire requested range to
+    stay within section raw data; CLI header directories must be at least 72
+    bytes; metadata streams must not overlap and multiple `#~`/`#-` table
+    streams, duplicate Module/Assembly rows and duplicate stream names are
+    rejected; compressed-uint reads use checked offsets. Generic audits and
+    targeted RVA/truncation/overlap/compressed-blob cases cover the parser.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 1257 tests
+cargo test --workspace --locked --no-default-features                        passed: 1216 tests
+cargo test --workspace --locked --all-features                               passed: 1286 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 -Exe target/release/diff-everything.exe               passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-Epre (Cyprus)
+```
+
 ## Priority Format Batches 1–6 (v2.0.0-Epre working tree)
 
 Added bounded, panic-safe semantic parsers in parallel worktrees and integrated

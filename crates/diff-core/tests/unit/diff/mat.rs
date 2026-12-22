@@ -1,5 +1,9 @@
 //! Unit tests for the MATLAB `.mat` parser with synthesized v4/v5/v7.3 files.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use serde_json::json;
@@ -717,4 +721,22 @@ fn rejects_malformed_and_bounded_nested_matlab_inputs() {
     // Invalid compressed payload.
     let compressed = top_element(MI_COMPRESSED, b"not zlib", Endian::Little);
     assert!(parse_mat(&v5_file(&[compressed], Endian::Little)).is_err());
+}
+
+#[test]
+fn mat_survives_generic_malformed_corpus() {
+    let real = encode_f64(&[1.0, 2.0], Endian::Little);
+    let matrix = numeric_matrix(
+        "a",
+        MX_DOUBLE_CLASS,
+        MI_DOUBLE,
+        false,
+        false,
+        &[2],
+        &real,
+        &[],
+        Endian::Little,
+    );
+    let seed = v5_file(&[matrix], Endian::Little);
+    malicious::audit_parser("mat", &seed, &[], parse_mat);
 }

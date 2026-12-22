@@ -1,5 +1,9 @@
 //! Unit tests for the FITS parser with synthesized primary/extension HDUs.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -376,4 +380,12 @@ fn detection_helpers_validate_primary_card_and_structure() {
     truncated.truncate(160);
     assert!(looks_like_fits(&truncated));
     assert!(!looks_like_fits_structure(&truncated));
+}
+
+#[test]
+fn fits_survives_generic_malformed_corpus() {
+    let data = [0u8, 1, 0, 2, 0, 3, 0, 4];
+    let cards = primary_cards();
+    let seed = hdu_file(&[(&cards, &data)]);
+    malicious::audit_parser("fits", &seed, &[], parse_fits);
 }

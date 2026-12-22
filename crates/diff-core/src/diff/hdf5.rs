@@ -757,9 +757,13 @@ fn parse_datatype_full(data: &[u8], depth: usize) -> Result<(Value, Hdf5Type, us
             let mut cursor = 8usize;
             let mut members = Vec::with_capacity(member_count);
             let mut members_json = Vec::with_capacity(member_count);
+            let mut member_names = BTreeSet::new();
             for _ in 0..member_count {
                 let padded_name = version < 3;
                 let (name, name_consumed) = read_cstring_region(data, cursor, padded_name)?;
+                if !member_names.insert(name.clone()) {
+                    return Err(format!("HDF5: duplicate compound member name {name:?}"));
+                }
                 cursor = cursor
                     .checked_add(name_consumed)
                     .ok_or_else(|| "HDF5: compound cursor overflow".to_string())?;
@@ -816,9 +820,13 @@ fn parse_datatype_full(data: &[u8], depth: usize) -> Result<(Value, Hdf5Type, us
                 .ok_or_else(|| "HDF5: enum cursor overflow".to_string())?;
             let mut enum_members = Vec::with_capacity(member_count);
             let mut members_json = Vec::with_capacity(member_count);
+            let mut enum_names = BTreeSet::new();
             for _ in 0..member_count {
                 let padded = version < 3;
                 let (name, name_consumed) = read_cstring_region(data, cursor, padded)?;
+                if !enum_names.insert(name.clone()) {
+                    return Err(format!("HDF5: duplicate enum member name {name:?}"));
+                }
                 cursor = cursor
                     .checked_add(name_consumed)
                     .ok_or_else(|| "HDF5: enum cursor overflow".to_string())?;
@@ -1962,14 +1970,23 @@ fn process_message(
     match msg_type {
         0 => {}
         1 => {
+            if accumulator.dataspace.is_some() {
+                return Err("HDF5: duplicate dataspace message".to_string());
+            }
             let dataspace = parse_dataspace(h5, data)?;
             accumulator.dataspace_info = Some(DataspaceInfo::from_json(&dataspace));
             accumulator.dataspace = Some(dataspace);
         }
         2 => {
+            if accumulator.link_info.is_some() {
+                return Err("HDF5: duplicate link info message".to_string());
+            }
             accumulator.link_info = Some(parse_link_info(h5, data)?);
         }
         3 => {
+            if accumulator.datatype.is_some() {
+                return Err("HDF5: duplicate datatype message".to_string());
+            }
             let (datatype, datatype_info, _) = parse_datatype_full(data, 0)?;
             accumulator.datatype = Some(datatype);
             accumulator.datatype_info = Some(datatype_info);
@@ -1983,6 +2000,9 @@ fn process_message(
             }
         }
         8 => {
+            if accumulator.data_layout.is_some() {
+                return Err("HDF5: duplicate data layout message".to_string());
+            }
             let layout = parse_data_layout(h5, data)?;
             accumulator.data_layout = Some(layout.json);
             accumulator.layout_storage = Some(layout.storage);
@@ -1991,6 +2011,9 @@ fn process_message(
             accumulator.has_group_info = true;
         }
         11 => {
+            if accumulator.filter_pipeline.is_some() {
+                return Err("HDF5: duplicate filter pipeline message".to_string());
+            }
             accumulator.filter_pipeline = Some(parse_filter_pipeline(data)?);
         }
         12 => {
@@ -2047,12 +2070,17 @@ fn parse_message_chunk(
         4usize
     };
     while cursor < chunk_end {
+        let all_zero_tail = || {
+            h5.data
+                .get(cursor..chunk_end)
+                .is_some_and(|tail| tail.iter().all(|&byte| byte == 0))
+        };
         if cursor
             .checked_add(header_len)
             .is_none_or(|end| end > chunk_end)
         {
             let remaining = chunk_end.saturating_sub(cursor);
-            if version == 2 && remaining < 8 {
+            if version == 2 && remaining < 8 && all_zero_tail() {
                 break;
             }
             return Err("HDF5: truncated object header message header".to_string());
@@ -2072,8 +2100,9 @@ fn parse_message_chunk(
             .checked_add(size)
             .ok_or_else(|| "HDF5: object header message overflow".to_string())?;
         if data_end > chunk_end {
-            if version == 2 {
-                // Optional gap before the chunk checksum.
+            if version == 2 && all_zero_tail() {
+                // Zero padding before the chunk checksum, not a declared
+                // message that extends past the chunk.
                 break;
             }
             return Err("HDF5: object header message extends past chunk".to_string());

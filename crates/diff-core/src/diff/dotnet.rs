@@ -42,7 +42,7 @@ fn read_u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
+    let mut output = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(output, "{byte:02x}");
@@ -115,10 +115,15 @@ fn rva_to_offset(
         let end = start.saturating_add(span);
         if rva >= start && rva < end {
             let delta = rva - start;
-            if delta >= raw_size {
+            let range_end = delta
+                .checked_add(length)
+                .ok_or_else(|| "PE RVA range overflow".to_string())?;
+            if range_end > raw_size {
                 return Err("PE RVA points outside section raw data".to_string());
             }
-            let offset = u64::from(section.raw_pointer).saturating_add(delta);
+            let offset = u64::from(section.raw_pointer)
+                .checked_add(delta)
+                .ok_or_else(|| "PE RVA offset overflow".to_string())?;
             let end = offset
                 .checked_add(length)
                 .ok_or_else(|| "PE RVA offset overflow".to_string())?;
@@ -200,8 +205,8 @@ fn parse_pe_parts(bytes: &[u8]) -> Result<PeHeaderParts, String> {
         .ok_or_else(|| "truncated PE CLI directory".to_string())?;
     let cli_size = read_u32_at(bytes, cli_directory_offset + 4)
         .ok_or_else(|| "truncated PE CLI directory".to_string())?;
-    if cli_rva == 0 || cli_size == 0 {
-        return Err("PE has an empty CLI header directory".to_string());
+    if cli_rva == 0 || cli_size < 72 {
+        return Err("PE has an empty or undersized CLI header directory".to_string());
     }
     Ok(PeHeaderParts {
         machine,
@@ -232,7 +237,8 @@ fn peek_dotnet_pe(bytes: &[u8]) -> Option<bool> {
     let Some(metadata_offset) = rva_to_offset(&sections, metadata_rva, 4, bytes.len()).ok() else {
         return Some(false);
     };
-    Some(bytes.get(metadata_offset..metadata_offset + 4) == Some(b"BSJB"))
+    let metadata_end = metadata_offset.checked_add(4)?;
+    Some(bytes.get(metadata_offset..metadata_end) == Some(b"BSJB"))
 }
 
 /// Detection helper for `.dll`/`.exe` .NET PE files. Non-PE inputs return
@@ -423,9 +429,20 @@ fn parse_metadata_root(metadata: &[u8]) -> Result<MetadataRoot<'_>, String> {
     }
     let header_end = pos;
     let mut streams = Vec::with_capacity(headers.len());
+    let mut ranges: Vec<(usize, usize, String)> = Vec::with_capacity(headers.len());
     for header in headers {
-        let offset_usize = header.offset as usize;
-        let size_usize = header.size as usize;
+        let offset_usize = usize::try_from(header.offset).map_err(|_| {
+            format!(
+                "metadata stream {:?} offset exceeds address space",
+                header.name
+            )
+        })?;
+        let size_usize = usize::try_from(header.size).map_err(|_| {
+            format!(
+                "metadata stream {:?} size exceeds address space",
+                header.name
+            )
+        })?;
         if offset_usize < header_end {
             return Err(format!(
                 "metadata stream {:?} overlaps the metadata header",
@@ -441,12 +458,25 @@ fn parse_metadata_root(metadata: &[u8]) -> Result<MetadataRoot<'_>, String> {
                 header.name
             )
         })?;
+        if size_usize > 0 {
+            ranges.push((offset_usize, end, header.name.clone()));
+        }
         streams.push(StreamHeader {
             name: header.name,
             offset: header.offset,
             size: header.size,
             data,
         });
+    }
+    ranges.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+    for pair in ranges.windows(2) {
+        let (_, previous_end, previous_name) = &pair[0];
+        let (next_start, _, next_name) = &pair[1];
+        if next_start < previous_end {
+            return Err(format!(
+                "metadata stream {next_name:?} overlaps stream {previous_name:?}"
+            ));
+        }
     }
     Ok(MetadataRoot {
         major,
@@ -1293,23 +1323,24 @@ fn decode_compressed_uint(bytes: &[u8], offset: usize) -> Result<(u32, usize), S
     if first & 0x80 == 0 {
         return Ok((u32::from(first), 1));
     }
+    let read_at = |delta: usize| -> Result<u8, String> {
+        let position = offset
+            .checked_add(delta)
+            .ok_or_else(|| "metadata compressed integer offset overflow".to_string())?;
+        bytes
+            .get(position)
+            .copied()
+            .ok_or_else(|| "truncated metadata compressed integer".to_string())
+    };
     if first & 0xC0 == 0x80 {
-        let second = *bytes
-            .get(offset + 1)
-            .ok_or_else(|| "truncated metadata compressed integer".to_string())?;
+        let second = read_at(1)?;
         let value = (u32::from(first & 0x3f) << 8) | u32::from(second);
         return Ok((value, 2));
     }
     if first & 0xE0 == 0xC0 {
-        let second = *bytes
-            .get(offset + 1)
-            .ok_or_else(|| "truncated metadata compressed integer".to_string())?;
-        let third = *bytes
-            .get(offset + 2)
-            .ok_or_else(|| "truncated metadata compressed integer".to_string())?;
-        let fourth = *bytes
-            .get(offset + 3)
-            .ok_or_else(|| "truncated metadata compressed integer".to_string())?;
+        let second = read_at(1)?;
+        let third = read_at(2)?;
+        let fourth = read_at(3)?;
         let value = (u32::from(first & 0x1f) << 24)
             | (u32::from(second) << 16)
             | (u32::from(third) << 8)
@@ -1858,7 +1889,10 @@ pub fn parse_dotnet_metadata(bytes: &[u8]) -> Result<Value, String> {
             "#US" => user_strings = stream.data,
             "#GUID" => guid = stream.data,
             "#Blob" => blob = stream.data,
-            "#~" | "#-" if table_stream.is_none() => {
+            "#~" | "#-" => {
+                if table_stream.is_some() {
+                    return Err("CLI metadata has multiple table streams".to_string());
+                }
                 table_stream = Some((stream.name.as_str(), stream.data));
             }
             _ => {}
@@ -1883,6 +1917,9 @@ pub fn parse_dotnet_metadata(bytes: &[u8]) -> Result<Value, String> {
             enc_base_id_idx: expect_idx(fields, 4, "Module")?,
         })
     })?;
+    if module_rows.len() > 1 {
+        return Err("CLI metadata Module table has duplicate rows".to_string());
+    }
     let type_ref_rows: Vec<TypeRefRow> = tables.parse_rows(1, |fields| {
         Ok(TypeRefRow {
             scope: expect_coded(fields, 0, "TypeRef")?,
@@ -1944,6 +1981,9 @@ pub fn parse_dotnet_metadata(bytes: &[u8]) -> Result<Value, String> {
             culture_idx: expect_idx(fields, 8, "Assembly")?,
         })
     })?;
+    if assembly_rows.len() > 1 {
+        return Err("CLI metadata Assembly table has duplicate rows".to_string());
+    }
     let assembly_ref_rows: Vec<AssemblyRefRow> = tables.parse_rows(35, |fields| {
         Ok(AssemblyRefRow {
             major: expect_u16(fields, 0, "AssemblyRef")?,

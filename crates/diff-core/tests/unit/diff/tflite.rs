@@ -1,5 +1,9 @@
 //! Unit tests for the bounded TensorFlow Lite FlatBuffers parser.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -517,4 +521,10 @@ fn rejects_oversized_vectors_and_malformed_table_vectors() {
     fb.set_offset(&model, 1, vector);
     fb.root(&model);
     assert!(parse_tflite(&fb.finish()).is_err());
+}
+
+#[test]
+fn tflite_survives_generic_malformed_corpus() {
+    let seed = sample_model(3, "demo model", &[1, 2, 3, 4], "output");
+    malicious::audit_parser("tflite", &seed, &[], parse_tflite);
 }

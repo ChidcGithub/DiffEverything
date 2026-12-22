@@ -1,5 +1,9 @@
 //! Unit tests for this module, compiled as its child through `#[path]`.
 use super::*;
+
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
 use sha2::{Digest, Sha256};
 use std::io::Write as _;
 
@@ -482,4 +486,10 @@ fn rejects_malformed_and_over_limit_visio_packages() {
         b"<NotPage/>".to_vec(),
     );
     assert!(parse_visio(&build_zip(&bad_page_root, false)).is_err());
+}
+
+#[test]
+fn visio_survives_generic_malformed_corpus() {
+    let seed = build_visio("Title", "One", "Two", false, false, true, false);
+    malicious::audit_parser("visio", &seed, &[], parse_visio);
 }

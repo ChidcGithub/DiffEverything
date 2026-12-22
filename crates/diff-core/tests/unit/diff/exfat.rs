@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
 fn put_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -313,4 +317,10 @@ fn exfat_root_chain_cycle_and_truncation_are_bounded() {
     let value = parse_exfat(&truncated[..cut]).unwrap();
     assert_eq!(value["root_directory"]["truncated"], true);
     assert_eq!(value["truncated"], true);
+}
+
+#[test]
+fn exfat_survives_generic_malformed_corpus() {
+    let seed = build_exfat("VOL", "FILE.TXT", 0);
+    malicious::audit_parser("exfat", &seed, &[], parse_exfat);
 }

@@ -2,6 +2,12 @@
 use super::*;
 use crate::model::FileKind;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "../../support/malicious.rs"]
+mod malicious;
+
+use malicious::{FieldSpec, MalformedCase, MalformedCorpus, MalformedKind};
+
 fn put_u16_le(buf: &mut [u8], offset: usize, value: u16) {
     buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
@@ -992,6 +998,355 @@ fn erofs_rejects_bad_magic_truncation_and_out_of_range_inode() {
     let mut image = build_erofs_flat_plain();
     put_u32_le(&mut image, 1024 + 40, 1000);
     assert!(parse_erofs(&image).is_err());
+}
+
+#[test]
+fn disk_image_parsers_survive_generic_malformed_corpus() {
+    let wim = build_wim("Audit Image", false, false);
+    let fields = [
+        FieldSpec::le("header_size", 8, 4),
+        FieldSpec::le("image_count", 44, 4),
+        FieldSpec::le("blob_table_size", 48, 8),
+        FieldSpec::le("blob_table_offset", 56, 8),
+        FieldSpec::le("xml_size", 72, 8),
+        FieldSpec::le("xml_offset", 80, 8),
+    ];
+    malicious::audit_parser("wim", &wim, &fields, parse_wim);
+
+    let fixed_vhd = build_fixed_vhd(&vec![0x55; 4096]);
+    let footer = fixed_vhd.len() - 512;
+    let fields = [
+        FieldSpec::be("footer.data_offset", footer + 16, 8),
+        FieldSpec::be("footer.current_size", footer + 48, 8),
+        FieldSpec::be("footer.disk_type", footer + 60, 4),
+        FieldSpec::be("footer.checksum", footer + 64, 4),
+    ];
+    malicious::audit_parser("vhd-fixed", &fixed_vhd, &fields, parse_vhd);
+
+    let dynamic_vhd = build_dynamic_vhd("base.vhd", 4);
+    let fields = [
+        FieldSpec::be("footer.data_offset", 16, 8),
+        FieldSpec::be("footer.current_size", 48, 8),
+        FieldSpec::be("footer.checksum", 64, 4),
+        FieldSpec::be("dynamic.table_offset", 512 + 16, 8),
+        FieldSpec::be("dynamic.max_table_entries", 512 + 28, 4),
+        FieldSpec::be("dynamic.block_size", 512 + 32, 4),
+        FieldSpec::be("dynamic.checksum", 512 + 36, 4),
+    ];
+    malicious::audit_parser("vhd-dynamic", &dynamic_vhd, &fields, parse_vhd);
+
+    // VHDX fixtures are ~3 MiB due to fixed header/region offsets; exercise
+    // targeted header/region/metadata/BAT corruptions without copying the
+    // whole fixture for every generic boundary value.
+    let vhdx = build_vhdx(Some("parent=base.vhdx"), 0x0100_0000);
+    malicious::assert_valid_parses("vhdx", &vhdx, parse_vhdx);
+    for (label, offset, value) in [
+        ("header sequence", 0x1_0008usize, vec![0xffu8; 8]),
+        ("header log length", 0x1_0044usize, vec![0xffu8; 4]),
+        ("region entry count", 0x3_0008usize, vec![0xffu8; 4]),
+        ("metadata entry count", 0x10_000a, vec![0xffu8; 2]),
+        ("bat entry", 0x20_0000, vec![0xffu8; 8]),
+    ] {
+        let mut mutated = vhdx.clone();
+        mutated[offset..offset + value.len()].copy_from_slice(&value);
+        if let Err(panic) = malicious::invoke_parser(&parse_vhdx, &mutated) {
+            panic!("vhdx {label}: parser panicked: {panic}");
+        }
+    }
+    let mut truncated = vhdx.clone();
+    truncated.truncate(520);
+    assert!(parse_vhdx(&truncated).is_err());
+
+    let vmdk = build_vmdk_sparse(VMDK_DESCRIPTOR);
+    let fields = [
+        FieldSpec::le("capacity", 12, 8),
+        FieldSpec::le("grain_size", 20, 8),
+        FieldSpec::le("descriptor_offset", 28, 8),
+        FieldSpec::le("descriptor_size", 36, 8),
+        FieldSpec::le("num_gtes_per_gt", 44, 4),
+        FieldSpec::le("gd_offset", 56, 8),
+    ];
+    malicious::audit_parser("vmdk", &vmdk, &fields, parse_vmdk);
+
+    let qcow2 = build_qcow2(Some("base.qcow2"), 3);
+    let fields = [
+        FieldSpec::be("backing_offset", 8, 8),
+        FieldSpec::be("backing_size", 16, 4),
+        FieldSpec::be("cluster_bits", 20, 4),
+        FieldSpec::be("virtual_size", 24, 8),
+        FieldSpec::be("l1_size", 36, 4),
+        FieldSpec::be("l1_table_offset", 40, 8),
+        FieldSpec::be("refcount_table_offset", 48, 8),
+        FieldSpec::be("refcount_table_clusters", 56, 4),
+        FieldSpec::be("nb_snapshots", 60, 4),
+        FieldSpec::be("snapshots_offset", 64, 8),
+    ];
+    malicious::audit_parser("qcow2", &qcow2, &fields, parse_qcow2);
+
+    let sparse = build_sparse(
+        &[
+            (ANDROID_SPARSE_RAW, 1, vec![0x55; 4096]),
+            (
+                ANDROID_SPARSE_FILL,
+                1,
+                0x1234_5678u32.to_le_bytes().to_vec(),
+            ),
+            (ANDROID_SPARSE_DONT_CARE, 1, Vec::new()),
+            (ANDROID_SPARSE_CRC32, 0, 7u32.to_le_bytes().to_vec()),
+        ],
+        3,
+        0,
+    );
+    let fields = [
+        FieldSpec::le("file_header_size", 8, 2),
+        FieldSpec::le("chunk_header_size", 10, 2),
+        FieldSpec::le("block_size", 12, 4),
+        FieldSpec::le("total_blocks", 16, 4),
+        FieldSpec::le("total_chunks", 20, 4),
+        FieldSpec::le("image_checksum", 24, 4),
+    ];
+    malicious::audit_parser("android-sparse", &sparse, &fields, parse_android_sparse);
+
+    let erofs = build_erofs_flat_plain();
+    let fields = [
+        FieldSpec::le("superblock.blkszbits", 1024 + 12, 1),
+        FieldSpec::le("superblock.sb_extslots", 1024 + 13, 1),
+        FieldSpec::le("superblock.rootnid", 1024 + 14, 2),
+        FieldSpec::le("superblock.blocks_lo", 1024 + 36, 4),
+        FieldSpec::le("superblock.meta_blkaddr", 1024 + 40, 4),
+        FieldSpec::le("superblock.feature_incompat", 1024 + 80, 4),
+    ];
+    malicious::audit_parser("erofs", &erofs, &fields, parse_erofs);
+}
+
+#[test]
+fn disk_image_malformed_structures_and_checksums_are_rejected() {
+    let wim = build_wim("Broken", false, false);
+    let mut cases = MalformedCorpus::new();
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "wim header truncated",
+        &wim,
+        207,
+    );
+    cases.add_field_values(
+        &wim,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("header_size", 8, 4),
+        &[207, u32::MAX as u64, wim.len() as u64 + 1],
+    );
+    cases.add_field_values(
+        &wim,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("image_count", 44, 4),
+        &[MAX_WIM_IMAGES as u64 + 1],
+    );
+    cases.add_field_values(
+        &wim,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("blob_table_size", 48, 8),
+        &[u64::MAX],
+    );
+    cases.add_field_values(
+        &wim,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("xml_offset", 80, 8),
+        &[u64::MAX - 4],
+    );
+    malicious::assert_rejected("wim", &cases.cases, parse_wim);
+
+    let dynamic_vhd = build_dynamic_vhd("base.vhd", 4);
+    let mut cases = MalformedCorpus::new();
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "vhd footer truncated",
+        &dynamic_vhd,
+        511,
+    );
+    cases.add_field_values(
+        &dynamic_vhd,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::be("dynamic.table_offset", 512 + 16, 8),
+        &[u64::MAX],
+    );
+    cases.add_field_values(
+        &dynamic_vhd,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("dynamic.max_table_entries", 512 + 28, 4),
+        &[u64::from(MAX_VHD_BAT_ENTRIES) + 1],
+    );
+    cases.add_field_values(
+        &dynamic_vhd,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::be("dynamic.block_size", 512 + 32, 4),
+        &[0, 513],
+    );
+    malicious::assert_rejected("vhd", &cases.cases, parse_vhd);
+
+    let mut vhdx = build_vhdx(None, 0);
+    for region in [VHDX_REGION1_OFFSET, VHDX_REGION2_OFFSET] {
+        put_u64_le(&mut vhdx, region + 64, u64::MAX - 8);
+        put_u32_le(&mut vhdx, region + 72, u32::MAX);
+    }
+    let cases = vec![MalformedCase::new(
+        MalformedKind::OversizedLength,
+        "vhdx metadata region outside file",
+        vhdx,
+    )];
+    malicious::assert_rejected("vhdx", &cases, parse_vhdx);
+
+    let vmdk = build_vmdk_sparse(VMDK_DESCRIPTOR);
+    let mut cases = MalformedCorpus::new();
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "vmdk sparse header truncated",
+        &vmdk,
+        511,
+    );
+    cases.add_field_values(
+        &vmdk,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("gd_offset", 56, 8),
+        &[u64::MAX - 1, 1u64 << 60],
+    );
+    cases.add_field_values(
+        &vmdk,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("num_gtes_per_gt", 44, 4),
+        &[0, 1_048_577],
+    );
+    cases.add_field_values(
+        &vmdk,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("capacity", 12, 8),
+        &[u64::MAX],
+    );
+    malicious::assert_rejected("vmdk", &cases.cases, parse_vmdk);
+
+    let qcow2 = build_qcow2(Some("base.qcow2"), 3);
+    let mut cases = MalformedCorpus::new();
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "qcow2 header truncated",
+        &qcow2,
+        71,
+    );
+    cases.add_field_values(
+        &qcow2,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::be("cluster_bits", 20, 4),
+        &[8, 22, u32::MAX as u64],
+    );
+    cases.add_field_values(
+        &qcow2,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("l1_size", 36, 4),
+        &[QCOW2_MAX_L1_ENTRIES + 1],
+    );
+    cases.add_field_values(
+        &qcow2,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::be("l1_table_offset", 40, 8),
+        &[u64::MAX],
+    );
+    cases.add_field_values(
+        &qcow2,
+        MalformedKind::OversizedLength,
+        FieldSpec::be("nb_snapshots", 60, 4),
+        &[u64::from(QCOW2_MAX_SNAPSHOTS) + 1],
+    );
+    malicious::assert_rejected("qcow2", &cases.cases, parse_qcow2);
+
+    let sparse = build_sparse(&[(ANDROID_SPARSE_RAW, 1, vec![0x55; 4096])], 1, 0);
+    let mut cases = MalformedCorpus::new();
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "android sparse header truncated",
+        &sparse,
+        27,
+    );
+    cases.add_field_values(
+        &sparse,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("total_chunks", 20, 4),
+        &[u64::from(MAX_SPARSE_CHUNKS) + 1],
+    );
+    cases.add_field_values(
+        &sparse,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("block_size", 12, 4),
+        &[0, 3, u64::from(MAX_SPARSE_BLOCK_SIZE) + 4],
+    );
+    cases.add_field_values(
+        &sparse,
+        MalformedKind::OversizedLength,
+        FieldSpec::le("chunk_total_sz", 28 + 8, 4),
+        &[u32::MAX as u64],
+    );
+    malicious::assert_rejected("android-sparse", &cases.cases, parse_android_sparse);
+
+    let erofs = build_erofs_flat_plain();
+    let mut cases = MalformedCorpus::new();
+    cases.add_truncation(
+        MalformedKind::TruncatedHeader,
+        "erofs superblock truncated",
+        &erofs,
+        1151,
+    );
+    cases.add_field_values(
+        &erofs,
+        MalformedKind::IntegerBoundary,
+        FieldSpec::le("superblock.blkszbits", 1024 + 12, 1),
+        &[8, 17, 255],
+    );
+    cases.add_field_values(
+        &erofs,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("superblock.meta_blkaddr", 1024 + 40, 4),
+        &[u32::MAX as u64],
+    );
+    cases.add_field_values(
+        &erofs,
+        MalformedKind::CorruptedOffset,
+        FieldSpec::le("superblock.rootnid", 1024 + 14, 2),
+        &[u16::MAX as u64],
+    );
+    malicious::assert_rejected("erofs", &cases.cases, parse_erofs);
+
+    // Checksums are surfaced as validity flags rather than parse failures.
+    let mut fixed_vhd = build_fixed_vhd(&vec![0x55; 4096]);
+    let footer = fixed_vhd.len() - 512;
+    fixed_vhd[footer + 64] ^= 0xff;
+    let value = parse_vhd(&fixed_vhd).unwrap();
+    assert_eq!(value["footer"]["checksum_valid"], false);
+
+    let mut vhdx = build_vhdx(None, 0);
+    vhdx[VHDX_HEADER2_OFFSET + 4] ^= 0xff;
+    vhdx[VHDX_REGION2_OFFSET + 4] ^= 0xff;
+    let value = parse_vhdx(&vhdx).unwrap();
+    assert_eq!(value["headers"]["header2"]["checksum_valid"], false);
+    assert!(value["region_table"]["checksum_valid"].is_boolean());
+
+    let sparse = build_sparse(&[(ANDROID_SPARSE_RAW, 1, vec![0x55; 4096])], 1, 0xdead_beef);
+    let value = parse_android_sparse(&sparse).unwrap();
+    assert_eq!(value["checksum_valid"], false);
+}
+
+#[test]
+fn android_sparse_caps_reported_chunks_without_building_excess_maps() {
+    let chunks: Vec<(u16, u32, Vec<u8>)> = (0..1030)
+        .map(|_| (ANDROID_SPARSE_DONT_CARE, 1, Vec::new()))
+        .collect();
+    let bytes = build_sparse(&chunks, 1030, 0);
+    let value = parse_android_sparse(&bytes).unwrap();
+    assert_eq!(
+        value["chunks"].as_array().unwrap().len(),
+        MAX_SPARSE_REPORTED_CHUNKS
+    );
+    assert_eq!(value["chunks_truncated"], true);
+    assert_eq!(value["summary"]["chunk_count"], 1030);
+    assert_eq!(value["summary"]["dont_care_chunks"], 1030);
+    assert_eq!(value["summary"]["output_blocks"], 1030);
 }
 
 #[test]
