@@ -1,6 +1,6 @@
 # DiffEverything
 
-**Current release: 2.0.0-indev1221 (Cyprus)**
+**Current release: 2.0.0-indev1222 (Cyprus)**
 
 A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
 
@@ -231,7 +231,7 @@ Common examples:
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 2.0.0-indev1221 (Cyprus) built 2026-12-19 02:16:09 UTC
+diff-everything 2.0.0-indev1222 (Cyprus) built 2026-12-19 02:16:09 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Built:      <build-time>
@@ -395,7 +395,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 2.0.0-indev1221 (Cyprus)
+DiffEverything 2.0.0-indev1222 (Cyprus)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
@@ -450,6 +450,7 @@ elapsed  7 ms
 - Unit tests live outside `src/` in `tests/unit/<source path>.rs`; each source file mounts them with `#[cfg(test)] #[path]`, keeping private access without test code in the source files.
 - Every comparison carries a shared `ResourceBudget`: archive readers and decompressors charge the bytes they unpack atomically, so rayon workers cannot race past the cap, and the budget latches when spent. Containers that omitted entries (archive entry caps, directory scan stop, depth limit, budget exhaustion) propagate `ComparisonCompleteness::Truncated` (input skipped) up the `DiffNode` tree into `DiffReport.completeness`; the CLI then exits `3` instead of `0` when nothing differed but the input was not fully compared. Report-detail caps (changed table rows, workbook cells, structured changes, DEX class bodies/one-sided class sets, hunks, binary rows) propagate `ComparisonCompleteness::DetailTruncated` instead: all input was compared, the verdict covers it, and exit codes are unchanged. Summary counters carry a partial-comparison qualifier and the input-truncation notice with the first limit reasons appears next to the summary in every renderer.
 - Every format parser runs inside a panic guard with a child context: if a malformed input makes a parser panic, that parser's partial counters and warnings are discarded and the entry falls back to the binary comparison with a `{parser} parser panicked` warning. Directory and archive workers isolate panics per entry, shared ZIP/TAR/in-flight mutexes recover from poison, and the CLI reports any remaining root-level unwind as one clean `internal error` line with exit code `2`.
+- Parsing safety hardening removes `unwrap`/`expect`/`unreachable!` panic paths from the format parsers, bounds ISO directory-record iteration (corrupt ISO images cannot spin the directory iterator forever and mark input truncation at the record cap), grows WOFF decompression buffers lazily instead of trusting declared table sizes, and validates fixed-width serialization fields with checked reads. A corrupted-fixture corpus test mutates representative fixtures for every format family and asserts no parser-panic warning or error escape.
 - The scheduler bounds the parallel work set instead of only the thread count: every file task acquires its footprint (left + right size) from an in-flight gate (`--max-inflight-bytes`, default 256 MiB) before its contents are read. Leaf tasks release it when the node is built; container tasks release it before expanding nested entries, so a parent archive can never wait for children that need capacity the parent holds. A task larger than the budget is clamped and runs alone, and finished entry results are aggregated chunk by chunk.
 - Office/OpenDocument ZIP parts are charged to the same expanded-byte budget used by archives: DOCX/PPTX/ODT/ODP XML and media reads, XLSX metadata/preflight and declared shared strings consume the budget, and exhaustion yields a truncated document node instead of an unbudgeted fallback. XLSX worksheets are preflighted from the actual cell bounding box before Calamine's dense allocation; a sheet using `A1` and `XFD1048576` is skipped safely and marked truncated. `max_workbook_cells` is shared across all sheets, 7z counts skipped entries toward its cap and marks the comparison incomplete, and `DirectoryDiff.truncated` mirrors the merged scan/comparison state.
 - Format comparison is dispatched through a parser registry: every `FileKind` maps to a `FormatParser` (text, structured, notebook, sqlite, executable, dex, font, table, image, compression, archive, document, workbook, binary). Parsers charge unpacked bytes through the shared context, so a new format plugs in without touching the dispatcher or the resource model.

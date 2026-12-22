@@ -3,7 +3,7 @@ members = ["crates/diff-core", "crates/diff-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "2.0.0-indev1221"
+version = "2.0.0-indev1222"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

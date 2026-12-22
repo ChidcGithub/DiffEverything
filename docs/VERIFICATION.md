@@ -6,16 +6,33 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
-## Post-release Hardening (main after v2.0.0-indev1221)
+## Release Verification (v2.0.0-indev1222 - Cyprus)
 
-Additional stability/simplicity work merged after the release tag:
+DiffEverything 2.0.0-indev1222 focuses on parsing safety and global panic isolation:
 
 - Every format parser is wrapped in a child-context panic guard; a parser panic discards partial counters/warnings and falls back to the binary comparison with a warning naming the parser.
 - Directory and archive worker closures isolate panics per entry (archive entries fall back to binary; generic entry workers return a `Truncated` `Unsupported` node), and shared ZIP/TAR/in-flight mutexes recover from poison without cascading panics.
 - The CLI installs a friendly panic hook and catches root-level unwinds, printing one `internal error` line with an optional `RUST_BACKTRACE=1` backtrace and exit code `2` instead of a raw panic/exit `101`.
-- Coverage added: `parser_panic_falls_back_to_binary_with_warning`, `worker_panic_becomes_truncated_unsupported_entry`, `lock_helper_recovers_after_a_poisoned_worker_panic`.
+- Parsing safety audit: format parsers contain no `unwrap`/`expect`/`unreachable!` panic paths; CBOR/MessagePack fixed-width reads use checked arrays; WOFF decompression caps initial capacity instead of trusting declared sizes; ISO directory traversal enforces a 100,000-record cap and depth cap, fixing an infinite loop on corrupted ISO directory records discovered by the new corpus test; malformed ISO traversal marks input truncation.
+- Corrupted-fixture corpus: one representative fixture per directory/extension pair is mutated five ways (half/8-byte truncation, last/mid/header byte flips, header-flipped truncation) and compared through the engine; the corpus asserts no parser-panic warning or comparison error.
+- Coverage added: `parser_panic_falls_back_to_binary_with_warning`, `worker_panic_becomes_truncated_unsupported_entry`, `lock_helper_recovers_after_a_poisoned_worker_panic`, `corrupted_fixture_corpus_never_escapes_parser_panics`, `corrupted_iso_directory_records_are_bounded`.
 
-Local checks: `cargo fmt --all -- --check`, Clippy default and all-features, `cargo test --workspace --locked` (772 tests), `cargo test --workspace --locked --all-features` (792 tests).
+Local verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 774 tests
+cargo test --workspace --locked --all-features                               passed: 794 tests
+cargo test --workspace --locked --no-default-features                        passed: 733 tests
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1222 (Cyprus)
+```
+
+Release notes are in `docs/releases/v2.0.0-indev1222.md`; the tag-triggered
+workflow builds the `minimal`/`standard`/`full` matrix for Windows, Linux and
+macOS.
 
 ## Release Verification (v2.0.0-indev1221 - Cyprus)
 

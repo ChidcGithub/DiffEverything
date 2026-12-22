@@ -105,8 +105,10 @@ pub fn compare_workbooks_with_budget(
     let mut truncated = left_input_truncated || right_input_truncated;
     let mut remaining_cells = max_cells;
     for name in &common_left {
-        let left_sheet = left_book.sheet(name).expect("common sheet exists");
-        let right_sheet = right_book.sheet(name).expect("common sheet exists");
+        let (Some(left_sheet), Some(right_sheet)) = (left_book.sheet(name), right_book.sheet(name))
+        else {
+            continue;
+        };
         let (cells, rows_moved, columns_moved, sheet_truncated) = compare_sheet_cells(
             left_sheet,
             right_sheet,

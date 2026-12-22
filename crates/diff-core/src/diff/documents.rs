@@ -600,8 +600,7 @@ fn parse_ofd_manifest(xml: &str) -> std::result::Result<OfdManifest, String> {
                         && ((*kind == "docroot" && local == "DocRoot")
                             || (*kind == "signatures" && local == "Signatures"))
                 });
-                if finish_capture {
-                    let (kind, _, buffer) = capture.take().unwrap();
+                if finish_capture && let Some((kind, _, buffer)) = capture.take() {
                     let trimmed = buffer.trim();
                     if !trimmed.is_empty() {
                         match kind {
@@ -610,8 +609,9 @@ fn parse_ofd_manifest(xml: &str) -> std::result::Result<OfdManifest, String> {
                         }
                     }
                 }
-                if leaf.as_ref().is_some_and(|(_, at, _)| *at == depth) {
-                    let (key, _, buffer) = leaf.take().unwrap();
+                if leaf.as_ref().is_some_and(|(_, at, _)| *at == depth)
+                    && let Some((key, _, buffer)) = leaf.take()
+                {
                     let trimmed = buffer.trim();
                     if !trimmed.is_empty() {
                         manifest

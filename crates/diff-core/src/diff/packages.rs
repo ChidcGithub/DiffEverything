@@ -755,7 +755,7 @@ fn validate_dmg_mish(data: &[u8], data_fork_length: u64) -> Result<(), String> {
     if &data[..4] != b"mish" {
         return Err("dmg block map: invalid mish magic".to_string());
     }
-    let count = u32::from_be_bytes(data[200..204].try_into().expect("slice length")) as usize;
+    let count = u32::from_be_bytes([data[200], data[201], data[202], data[203]]) as usize;
     let runs_bytes = count
         .checked_mul(40)
         .ok_or_else(|| "dmg block map: block run count overflow".to_string())?;
@@ -771,7 +771,7 @@ fn validate_dmg_mish(data: &[u8], data_fork_length: u64) -> Result<(), String> {
     for index in 0..count {
         let start = 204 + index * 40;
         let run = &data[start..start + 40];
-        let block_type = u32::from_be_bytes(run[0..4].try_into().expect("run length"));
+        let block_type = u32::from_be_bytes([run[0], run[1], run[2], run[3]]);
         if !matches!(
             block_type,
             0 | 1 | 2 | 0x7fff_fffe | 0xffff_ffff | 0x8000_0004..=0x8000_0008
@@ -780,8 +780,12 @@ fn validate_dmg_mish(data: &[u8], data_fork_length: u64) -> Result<(), String> {
                 "dmg block map: unsupported block type 0x{block_type:08x}"
             ));
         }
-        let compressed_offset = u64::from_be_bytes(run[24..32].try_into().expect("run length"));
-        let compressed_length = u64::from_be_bytes(run[32..40].try_into().expect("run length"));
+        let compressed_offset = u64::from_be_bytes([
+            run[24], run[25], run[26], run[27], run[28], run[29], run[30], run[31],
+        ]);
+        let compressed_length = u64::from_be_bytes([
+            run[32], run[33], run[34], run[35], run[36], run[37], run[38], run[39],
+        ]);
         if compressed_length > 0 {
             let end = compressed_offset
                 .checked_add(compressed_length)

@@ -445,7 +445,10 @@ fn decode_woff(bytes: &[u8]) -> Result<Vec<u8>, String> {
         let raw = &file[offset..end];
         let data = if compressed_length < original_length {
             let mut decoder = flate2::read::ZlibDecoder::new(raw).take(original_length as u64 + 1);
-            let mut decoded = Vec::with_capacity(original_length);
+            // The declared length is untrusted until the bounded decode
+            // finishes; grow lazily instead of reserving the full claim up
+            // front from a tiny compressed table.
+            let mut decoded = Vec::with_capacity(original_length.min(64 * 1024));
             decoder
                 .read_to_end(&mut decoded)
                 .map_err(|error| format!("WOFF zlib: {error}"))?;

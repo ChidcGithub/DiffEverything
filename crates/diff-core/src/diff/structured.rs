@@ -351,7 +351,9 @@ fn parse_yaml(bytes: &[u8]) -> std::result::Result<Value, String> {
     }
     match documents.len() {
         0 => Err("YAML: empty document".to_string()),
-        1 => Ok(documents.pop().expect("single document")),
+        1 => documents
+            .pop()
+            .ok_or_else(|| "YAML: missing document".to_string()),
         _ => Ok(Value::Array(documents)),
     }
 }
@@ -520,10 +522,9 @@ fn pickle_to_json(value: &serde_pickle::Value) -> Value {
             {
                 let mut object = Map::new();
                 for (key, value) in values {
-                    let serde_pickle::HashableValue::String(key) = key else {
-                        unreachable!();
-                    };
-                    object.insert(key.clone(), pickle_to_json(value));
+                    if let serde_pickle::HashableValue::String(key) = key {
+                        object.insert(key.clone(), pickle_to_json(value));
+                    }
                 }
                 Value::Object(object)
             } else {

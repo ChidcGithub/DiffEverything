@@ -15,9 +15,10 @@ pub fn parse_mo(bytes: &[u8]) -> Result<Value, String> {
     if bytes.len() < 20 {
         return Err("truncated gettext header".to_string());
     }
-    let little = if u32::from_le_bytes(bytes[0..4].try_into().unwrap()) == MAGIC {
+    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    let little = if u32::from_le_bytes(magic) == MAGIC {
         true
-    } else if u32::from_be_bytes(bytes[0..4].try_into().unwrap()) == MAGIC {
+    } else if u32::from_be_bytes(magic) == MAGIC {
         false
     } else {
         return Err("invalid gettext magic".to_string());

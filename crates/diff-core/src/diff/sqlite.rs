@@ -431,7 +431,9 @@ fn canonicalize_sql(sql: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80 {
             let start = index;
             while index < bytes.len() {
-                let character = sql[index..].chars().next().expect("char boundary");
+                let Some(character) = sql[index..].chars().next() else {
+                    break;
+                };
                 if character.is_ascii_alphanumeric() || matches!(character, '_' | '$') {
                     index += 1;
                 } else if !character.is_ascii() {
@@ -443,7 +445,9 @@ fn canonicalize_sql(sql: &str) -> String {
             tokens.push(sql[start..index].to_ascii_uppercase());
             continue;
         }
-        let character = sql[index..].chars().next().expect("char boundary");
+        let Some(character) = sql[index..].chars().next() else {
+            break;
+        };
         tokens.push(character.to_string());
         index += character.len_utf8();
     }

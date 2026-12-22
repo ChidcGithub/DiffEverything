@@ -60,17 +60,19 @@ impl CborReader<'_> {
         Ok(slice)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| "CBOR: truncated fixed-width field".to_string())
+    }
+
     fn argument(&mut self, info: u8) -> Result<Option<u64>, String> {
         Ok(match info {
             0..=23 => Some(u64::from(info)),
             24 => Some(u64::from(self.byte()?)),
-            25 => Some(u64::from(u16::from_be_bytes(
-                self.take(2)?.try_into().unwrap(),
-            ))),
-            26 => Some(u64::from(u32::from_be_bytes(
-                self.take(4)?.try_into().unwrap(),
-            ))),
-            27 => Some(u64::from_be_bytes(self.take(8)?.try_into().unwrap())),
+            25 => Some(u64::from(u16::from_be_bytes(self.take_array::<2>()?))),
+            26 => Some(u64::from(u32::from_be_bytes(self.take_array::<4>()?))),
+            27 => Some(u64::from_be_bytes(self.take_array::<8>()?)),
             31 => None,
             _ => return Err(format!("CBOR: reserved additional information {info}")),
         })
@@ -224,15 +226,15 @@ impl CborReader<'_> {
             22 | 23 => Ok(Value::Null),
             24 => Ok(json!({"$simple": self.byte()?})),
             25 => {
-                let bits = u16::from_be_bytes(self.take(2)?.try_into().unwrap());
+                let bits = u16::from_be_bytes(self.take_array::<2>()?);
                 Ok(float_to_json(f64::from(f16_to_f32(bits))))
             }
             26 => {
-                let value = f32::from_be_bytes(self.take(4)?.try_into().unwrap()) as f64;
+                let value = f32::from_be_bytes(self.take_array::<4>()?) as f64;
                 Ok(float_to_json(value))
             }
             27 => {
-                let value = f64::from_be_bytes(self.take(8)?.try_into().unwrap());
+                let value = f64::from_be_bytes(self.take_array::<8>()?);
                 Ok(float_to_json(value))
             }
             _ => Err(format!("CBOR: unsupported simple value {info}")),
@@ -293,6 +295,12 @@ impl MsgPackReader<'_> {
         Ok(slice)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| "MessagePack: truncated fixed-width field".to_string())
+    }
+
     fn byte(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
@@ -315,11 +323,11 @@ impl MsgPackReader<'_> {
                 self.binary(len)
             }
             0xc5 => {
-                let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
+                let len = usize::from(u16::from_be_bytes(self.take_array::<2>()?));
                 self.binary(len)
             }
             0xc6 => {
-                let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+                let len = usize::try_from(u32::from_be_bytes(self.take_array::<4>()?))
                     .map_err(|_| "MessagePack: length overflow")?;
                 self.binary(len)
             }
@@ -328,41 +336,37 @@ impl MsgPackReader<'_> {
                 self.extension(len)
             }
             0xc8 => {
-                let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
+                let len = usize::from(u16::from_be_bytes(self.take_array::<2>()?));
                 self.extension(len)
             }
             0xc9 => {
-                let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+                let len = usize::try_from(u32::from_be_bytes(self.take_array::<4>()?))
                     .map_err(|_| "MessagePack: length overflow")?;
                 self.extension(len)
             }
-            0xca => Ok(float32(f32::from_be_bytes(
-                self.take(4)?.try_into().unwrap(),
-            ))),
-            0xcb => Ok(float64(f64::from_be_bytes(
-                self.take(8)?.try_into().unwrap(),
-            ))),
+            0xca => Ok(float32(f32::from_be_bytes(self.take_array::<4>()?))),
+            0xcb => Ok(float64(f64::from_be_bytes(self.take_array::<8>()?))),
             0xcc => Ok(Value::Number(Number::from(self.byte()?))),
             0xcd => Ok(Value::Number(Number::from(u16::from_be_bytes(
-                self.take(2)?.try_into().unwrap(),
+                self.take_array::<2>()?,
             )))),
             0xce => Ok(Value::Number(Number::from(u32::from_be_bytes(
-                self.take(4)?.try_into().unwrap(),
+                self.take_array::<4>()?,
             )))),
             0xcf => Ok(Value::Number(Number::from(u64::from_be_bytes(
-                self.take(8)?.try_into().unwrap(),
+                self.take_array::<8>()?,
             )))),
             0xd0 => Ok(Value::Number(Number::from(i64::from(i8::from_be_bytes(
-                self.take(1)?.try_into().unwrap(),
+                self.take_array::<1>()?,
             ))))),
             0xd1 => Ok(Value::Number(Number::from(i64::from(i16::from_be_bytes(
-                self.take(2)?.try_into().unwrap(),
+                self.take_array::<2>()?,
             ))))),
             0xd2 => Ok(Value::Number(Number::from(i64::from(i32::from_be_bytes(
-                self.take(4)?.try_into().unwrap(),
+                self.take_array::<4>()?,
             ))))),
             0xd3 => Ok(Value::Number(Number::from(i64::from_be_bytes(
-                self.take(8)?.try_into().unwrap(),
+                self.take_array::<8>()?,
             )))),
             0xd4..=0xd8 => {
                 let len = 1usize << (marker - 0xd4);
@@ -373,29 +377,29 @@ impl MsgPackReader<'_> {
                 self.string(len)
             }
             0xda => {
-                let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
+                let len = usize::from(u16::from_be_bytes(self.take_array::<2>()?));
                 self.string(len)
             }
             0xdb => {
-                let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+                let len = usize::try_from(u32::from_be_bytes(self.take_array::<4>()?))
                     .map_err(|_| "MessagePack: length overflow")?;
                 self.string(len)
             }
             0xdc => {
-                let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
+                let len = usize::from(u16::from_be_bytes(self.take_array::<2>()?));
                 self.array(len, depth + 1)
             }
             0xdd => {
-                let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+                let len = usize::try_from(u32::from_be_bytes(self.take_array::<4>()?))
                     .map_err(|_| "MessagePack: length overflow")?;
                 self.array(len, depth + 1)
             }
             0xde => {
-                let len = usize::from(u16::from_be_bytes(self.take(2)?.try_into().unwrap()));
+                let len = usize::from(u16::from_be_bytes(self.take_array::<2>()?));
                 self.map(len, depth + 1)
             }
             0xdf => {
-                let len = usize::try_from(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+                let len = usize::try_from(u32::from_be_bytes(self.take_array::<4>()?))
                     .map_err(|_| "MessagePack: length overflow")?;
                 self.map(len, depth + 1)
             }
@@ -416,7 +420,7 @@ impl MsgPackReader<'_> {
     }
 
     fn extension(&mut self, len: usize) -> Result<Value, String> {
-        let kind = i8::from_be_bytes(self.take(1)?.try_into().unwrap());
+        let kind = i8::from_be_bytes(self.take_array::<1>()?);
         let data = self.take(len)?;
         Ok(json!({"$ext": kind, "data": BASE64.encode(data)}))
     }

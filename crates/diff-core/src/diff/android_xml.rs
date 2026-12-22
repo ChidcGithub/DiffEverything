@@ -250,7 +250,9 @@ pub fn parse_android_xml(bytes: &[u8]) -> Result<Value, String> {
     }
     let root = match roots.len() {
         0 => return Err("Android XML has no root element".to_string()),
-        1 => roots.pop().unwrap(),
+        1 => roots
+            .pop()
+            .ok_or_else(|| "Android XML has no root element".to_string())?,
         _ => Value::Array(roots),
     };
     Ok(json!({

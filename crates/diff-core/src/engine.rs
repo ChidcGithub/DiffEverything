@@ -4330,10 +4330,12 @@ impl DiffEngine {
         let iso = iso9660::ISO9660::new(cursor)
             .map_err(|error| DiffError::Invalid(format!("iso: {error}")))?;
         let mut entries = BTreeMap::new();
-        self.collect_iso_dir(&iso.root, "", &mut entries, label, ctx, 0)?;
+        let mut records = 0usize;
+        self.collect_iso_dir(&iso.root, "", &mut entries, label, ctx, 0, &mut records)?;
         Ok(entries)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_iso_dir<T: iso9660::ISO9660Reader>(
         &self,
         dir: &iso9660::ISODirectory<T>,
@@ -4342,15 +4344,27 @@ impl DiffEngine {
         label: &str,
         ctx: &mut Ctx,
         depth: usize,
+        records: &mut usize,
     ) -> Result<()> {
+        const MAX_ISO_DIRECTORY_RECORDS: usize = 100_000;
         if depth > 32 {
             ctx.warn(format!(
                 "{}: ISO directory recursion limit reached",
                 display_label(label)
             ));
+            ctx.omit();
             return Ok(());
         }
         for entry in dir.contents() {
+            *records += 1;
+            if *records > MAX_ISO_DIRECTORY_RECORDS {
+                ctx.warn(format!(
+                    "{}: ISO directory record limit ({MAX_ISO_DIRECTORY_RECORDS}) reached; remaining entries were skipped",
+                    display_label(label)
+                ));
+                ctx.omit();
+                return Ok(());
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -4372,7 +4386,7 @@ impl DiffEngine {
             };
             match entry {
                 iso9660::DirectoryEntry::Directory(child) => {
-                    self.collect_iso_dir(&child, &path, entries, label, ctx, depth + 1)?;
+                    self.collect_iso_dir(&child, &path, entries, label, ctx, depth + 1, records)?;
                 }
                 iso9660::DirectoryEntry::File(file) => {
                     if entries.len() >= self.options.max_zip_entries {

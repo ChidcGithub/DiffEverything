@@ -684,6 +684,131 @@ fn xar_ignores_nested_attribute_metadata_fields() {
     );
 }
 
+fn collect_fixture_files(dir: &std::path::Path, output: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_fixture_files(&path, output);
+        } else if path.is_file() {
+            output.push(path);
+        }
+    }
+}
+
+#[test]
+fn corrupted_fixture_corpus_never_escapes_parser_panics() {
+    // One representative file per fixture directory and extension keeps the
+    // corpus broad without multiplying runtime for equivalent parsers.
+    let mut files = Vec::new();
+    collect_fixture_files(&fixture(""), &mut files);
+    let mut representatives: BTreeMap<(String, String), std::path::PathBuf> = BTreeMap::new();
+    for path in files {
+        let Some(metadata) = std::fs::metadata(&path).ok() else {
+            continue;
+        };
+        if metadata.len() < 8 || metadata.len() > 1024 * 1024 {
+            continue;
+        }
+        let folder = path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        representatives.entry((folder, extension)).or_insert(path);
+    }
+
+    let options = DiffOptions {
+        jobs: 1,
+        max_depth: 6,
+        max_zip_entries: 200,
+        max_file_bytes: 2 * 1024 * 1024,
+        max_expanded_bytes: 8 * 1024 * 1024,
+        ..DiffOptions::default()
+    };
+    let engine = DiffEngine::new(options);
+    let mut failures = Vec::new();
+    for path in representatives.into_values() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() < 8 {
+            continue;
+        }
+        let mut mutated = Vec::new();
+        // Truncated headers/bodies.
+        mutated.push(bytes[..bytes.len() / 2].to_vec());
+        mutated.push(bytes[..8.min(bytes.len())].to_vec());
+        // Corrupted final byte and mid-body byte.
+        let mut flipped = bytes.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xff;
+        mutated.push(flipped);
+        let mut flipped = bytes.clone();
+        let middle = flipped.len() / 3;
+        flipped[middle] ^= 0xff;
+        mutated.push(flipped);
+        // Truncated payload with a corrupted length-like field near the start.
+        let mut header_flip = bytes.clone();
+        header_flip[4] ^= 0xff;
+        mutated.push(header_flip[..(bytes.len() * 3 / 4).max(8)].to_vec());
+
+        for (case, mutated) in mutated.into_iter().enumerate() {
+            let left_kind = detect_bytes(&name, &bytes);
+            let right_kind = detect_bytes(&name, &mutated);
+            let mut ctx = Ctx {
+                budget: Arc::new(ResourceBudget::new(8 * 1024 * 1024)),
+                ..Ctx::default()
+            };
+            let result = engine.compare_bytes_internal(
+                &name, &name, &bytes, &mutated, left_kind, right_kind, 0, &mut ctx,
+            );
+            if let Err(error) = result {
+                failures.push(format!(
+                    "{} case {case}: compare returned error {error}",
+                    path.display()
+                ));
+            }
+            for warning in &ctx.warnings {
+                if warning.contains("parser panicked") || warning.contains("comparison panicked") {
+                    failures.push(format!("{} case {case}: {warning}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn corrupted_iso_directory_records_are_bounded() {
+    let bytes = std::fs::read(fixture("iso/new.iso")).unwrap();
+    let mut mutated = bytes.clone();
+    mutated[4] ^= 0xff;
+    mutated.truncate((bytes.len() * 3 / 4).max(8));
+    let engine = DiffEngine::new(DiffOptions {
+        jobs: 1,
+        max_zip_entries: 200,
+        ..DiffOptions::default()
+    });
+    let mut ctx = Ctx {
+        budget: Arc::new(ResourceBudget::new(8 * 1024 * 1024)),
+        ..Ctx::default()
+    };
+    let _ = engine.read_iso_entries(&mutated, "new.iso", &mut ctx);
+    assert!(
+        ctx.warnings.len() <= 60,
+        "warnings must stay bounded: {:?}",
+        ctx.warnings
+    );
+}
+
 #[test]
 fn parser_panic_falls_back_to_binary_with_warning() {
     let engine = DiffEngine::new(DiffOptions::default());

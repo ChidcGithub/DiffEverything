@@ -14,7 +14,7 @@ pub fn parse_wasm(bytes: &[u8]) -> Result<Value, String> {
     if bytes.len() < 8 || !bytes.starts_with(MAGIC) {
         return Err("invalid WebAssembly magic".to_string());
     }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if version != 1 {
         return Err(format!("unsupported WebAssembly version {version}"));
     }
@@ -469,7 +469,7 @@ impl<'a> Reader<'a> {
                 return Ok(value);
             }
         }
-        unreachable!("the fifth LEB128 byte always returns")
+        Err("WebAssembly LEB128 is too long".to_string())
     }
 
     fn uleb64(&mut self) -> Result<u64, String> {
@@ -488,7 +488,7 @@ impl<'a> Reader<'a> {
                 return Ok(value);
             }
         }
-        unreachable!("the tenth LEB128 byte always returns")
+        Err("WebAssembly LEB128 is too long".to_string())
     }
 
     fn sleb(&mut self, bits: u32) -> Result<(), String> {
@@ -518,7 +518,7 @@ impl<'a> Reader<'a> {
                 return Ok(());
             }
         }
-        unreachable!("the final signed LEB128 byte always returns")
+        Err("WebAssembly signed LEB128 is too long".to_string())
     }
 
     fn name(&mut self) -> Result<String, String> {
@@ -596,7 +596,7 @@ impl<'a> Reader<'a> {
             (name, false)
         };
         let Value::Object(mut table) = self.table_limits()? else {
-            unreachable!();
+            return Err("WebAssembly table limits are not an object".to_string());
         };
         table.insert("element".to_string(), Value::String(element));
         if has_init {
