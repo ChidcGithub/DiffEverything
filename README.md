@@ -264,77 +264,73 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | Option | Description |
 |---|---|
 | **General** | |
-| `-h, --help` / `-V, --version` | Grouped help / short version with compile time; `--version` adds commit, build target/profile, compile time, Rust, license and repository metadata |
-| `--support [FORMAT]` | List every supported format, or show all diff capabilities for one format |
-| **Input and comparison** | |
 | `<LEFT>` `<RIGHT>` | Two files or directories; HTTP(S) file links, Git repository URLs, and WebDAV / SFTP / SMB URLs are also accepted |
-| `--git-history` | Compare the refs, HEAD and commit metadata of two Git repositories or repository URLs (auto-enabled for two `.git` URLs) |
-| `--format <ansi\|tui\|json\|markdown\|html\|unified>` | Output format |
-| `--mode <text\|token\|tree\|graph>` | Line text / tree-sitter tokens / full syntax tree / syntax-event graph |
-| `--context <N>` | Context lines for text (default 3) |
+| `-h, --help` / `-V, --version` | Grouped help / short version with compile time; `--version` adds commit, build target/profile, compile time, Rust, license and repository metadata |
+| **Comparison** | |
+| `--mode <text\|token\|tree\|graph>` | Diff mode: line text, tokens, syntax tree, or graph events |
+| `--context <N>` | Lines of context around text changes (default 3) |
 | `--ignore-comments` | Ignore comments; supported languages use token mode automatically |
-| `--ignore-whitespace` / `--ignore-case` | Ignore whitespace / case in text comparison |
-| `--key <COLUMN>` | CSV/TSV row alignment key |
-| `--ignore-columns <COLUMNS>` | Comma-separated CSV/TSV column names or spreadsheet column letters (for example `B,D`) excluded from comparison |
-| `--numeric-tolerance <N>` | Absolute tolerance when both table cells parse as numbers; default `0` (exact) |
-| `--compare-formulas` | Compare spreadsheet formula text in addition to cached values |
+| `--ignore-whitespace` / `--ignore-case` | Ignore whitespace-only / case-only changes |
+| `--key <COLUMN>` | CSV/TSV row alignment column |
+| `--ignore-columns <COLUMNS>` | CSV/TSV or spreadsheet columns to ignore (comma-separated, for example `B,D`) |
+| `--numeric-tolerance <N>` | Numeric tolerance for CSV/TSV cells; default `0` (exact) |
+| `--compare-formulas` | Compare spreadsheet formulas, not just cached values |
 | `--exclude <GLOB>` | Exclude paths in directory comparisons; repeatable |
-| `--image-threshold <0..1>` | YIQ perceptual tolerance for images; higher ignores subtle color changes, default 0 |
-| **Output and filtering** | |
-| `-o, --output <FILE>` | Write the report to a file |
-| `--detail <N\|concise\|full>` | Concise removes equal context and keeps at most N changed units (default 10); numeric values set a custom limit; full keeps the complete report and enables decompilation. `--d`/`--detail` accepts `c`/`concise`, `f`/`full` or a number; unambiguous long options may be abbreviated (`--sum` = `--summary-only`) |
-| `--verdict` / `--verd` | Show the verdict and measured difference ratio even in concise mode; `--detail full` implies it. JSON exposes `verdict`, `difference_ratio` and the top-level `schema_version` (`"2.0"`, see [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md)) |
+| `--mapping <FILE>` | ProGuard/R8 `mapping.txt` for APK/DEX names (restores names, marks unmapped obfuscated names `[obfuscated]`) |
+| `--git-history` | Compare Git repository refs, HEAD and commit metadata (auto-enabled for two `.git` URLs) |
+| **Output & filtering** | |
+| `-f, --format <ansi\|tui\|json\|markdown\|html\|unified>` | Report format |
+| `-o, --output <FILE>` | Write report to a file |
+| `--detail <N\|concise\|full>` | Report detail: concise (default 10), full, or N changes. Concise removes equal context; full keeps the complete report and enables decompilation. Also accepts `c`/`f` and numeric limits; `--d` is an alias |
+| `--verdict` / `--verd` | Show verdict and measured difference ratio; `--detail full` implies it. JSON exposes `verdict`, `difference_ratio` and `schema_version` (`"2.0"`, see [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md)) |
 | `--style <auto\|plain\|rich>` | ANSI/TUI layout; `auto` uses rich only on a terminal, `plain` keeps the compact piped layout, `rich` forces the decorated layout |
-| `--head <N>` / `--last <N>` | Keep only the first/last N detail units per file or entry |
-| `--filter <PATTERN>` | Match paths/labels or content; repeatable, glob supported; text keeps matching lines and `--context` context |
-| `--name-only` / `--quiet` / `--summary-only` | Changed paths only / no output / summary and changed paths only |
+| `--summary-only` / `--name-only` / `--quiet` | Summary and changed paths / changed paths only / no output (exit code only) |
 | `--no-color` | Disable ANSI colors |
+| `--head <N>` / `--last <N>` | Keep only the first/last N detail units per file or entry |
+| `--filter <PATTERN>` | Keep matching paths/labels or content; repeatable, glob supported; text keeps matching lines and `--context` context |
+| **Limits** | |
+| `--no-limits` | Remove all analysis limits: size, entries, rows, cells, depth and PDF pages |
+| `--max-rows <N>` / `--max-table-rows <N>` / `--max-workbook-cells <N>` | Detail/hex rows, changed table rows and changed workbook cells |
+| `--max-file-bytes <BYTES>` / `--no-file-size-limit` | Per-file detailed-diff size limit (default 64 MiB), or remove it; removing it may exhaust memory |
+| `--max-entries <N>` / `--no-entry-limit` | Directory/archive/document/slide entry limit, or remove it entirely |
+| `--max-depth <N>` | Maximum directory/archive recursion depth, default 32 (1..1024) |
+| `--max-expanded-bytes <BYTES>` | Total unpacked-bytes budget per comparison (default 1 GiB) |
+| `--max-inflight-bytes <BYTES>` | In-flight file bytes held by workers (default 256 MiB, `0` = unlimited) |
+| **Performance & progress** | |
+| `--lazy` / `-lazy` | Minimal-memory mode: invoke only the parser selected for each input kind, defer tree-sitter probing and ProGuard mappings until needed, skip eager worker pools (defaults to `--jobs 1` unless `--jobs` is explicit), stream equal files, binary diffs, large UTF-8 text windows and file-backed ZIP/TAR inputs. Reports and exit codes stay identical; container comparisons can use an explicit `--jobs N` |
+| `--jobs <N>` | Worker threads for directories/archives; default 4, `0` = all cores, `1` = sequential |
 | `--progress` / `--no-progress` | Force/hide progress on stderr; auto when stderr is a terminal |
-| **Performance** | |
-| `--lazy` / `-lazy` | Lazy minimal-memory mode: invoke only the parser selected for each input kind, defer tree-sitter probing and ProGuard mappings until needed, skip eager worker pools (defaults to `--jobs 1` unless `--jobs` is explicit), stream equal files, binary diffs, large UTF-8 text windows and file-backed ZIP/TAR inputs. Reports and exit codes stay identical; container comparisons are usually faster with an explicit `--jobs N` |
-| `--aria2 <FILE>` | aria2c executable for linked files; Windows uses the embedded build, other platforms use `aria2c` from PATH, then the built-in HTTP client |
-| `--download-timeout <SECONDS>` | Timeout for linked downloads and Git clones, default 600 |
+| **Media & OCR** | |
+| `--image-heatmap <FILE>` / `--image-side-by-side <FILE>` | Write image diff heatmap / side-by-side image |
+| `--image-threshold <0..1>` | Image tolerance (0..=1); higher ignores subtle changes, default 0 |
+| `--pdf-visual` / `--pdftoppm <FILE>` / `--pdf-dpi <N>` / `--pdf-max-pages <N>` / `--pdf-output-dir <DIR>` | Rendered PDF visual diff (requires pdftoppm), with HTML/PNG/PDF artifacts |
+| `--ocr` / `--tesseract <FILE>` / `--tessdata <DIR>` / `--ocr-language <LANG>` | Image/PDF OCR and tool configuration (requires tesseract) |
+| **Merge, sync & patches** | |
+| `--base <FILE\|DIR>` / `--merge-output <FILE\|DIR>` | Three-way merge base (a directory enables folder merge) and output destination |
+| `--sync <MODE>` / `--sync-apply` / `--backup-dir <DIR>` | Folder sync plan / apply / backup overwritten or deleted files |
+| `--patch-output <FILE>` | Write a patch from left to right (folder patch for directories) |
+| `--patch-format <bsdiff\|hdiff\|hdiff-rust>` | Patch format; `hdiff` uses hdiffz/hpatchz, `hdiff-rust` uses the pure-Rust HDIFF13/HDIFF19 implementation |
+| `--patch-compress <none\|zstd\|zlib\|lzma2\|bzip2>` | Compression for hdiff-rust patches |
+| `--hdiffz <FILE>` / `--hpatchz <FILE>` | HDiffPatch tool paths (default: PATH) |
+| `--apply-patch <FILE>` | Apply a patch to LEFT and write `--merge-output` |
+| **Sessions, remote & downloads** | |
+| `--save-session <FILE>` / `--load-session <FILE>` | Save / load comparison paths and options |
+| `--remote-user` / `--remote-password` | WebDAV / SFTP / SMB credentials |
+| `--sftp-known-hosts <FILE>` | OpenSSH known_hosts file for SFTP |
+| `--aria2 <FILE>` | aria2c executable for linked files; Windows uses the embedded build, other platforms use PATH, then the built-in HTTP client |
+| `--download-timeout <SECONDS>` | Download and Git clone timeout, default 600 |
 | **Security** | |
-| `--security-scan` | Scan both inputs with installed Kaspersky before comparing |
-| `--no-security-scan` | Skip the automatic Kaspersky scan for linked inputs |
+| `--security-scan` / `--no-security-scan` | Force Kaspersky scanning / disable the automatic scan for linked inputs |
 | `--kaspersky <FILE>` | Kaspersky `avp.com` path; auto-detected when omitted |
 | `--scan-timeout <SECONDS>` | Kaspersky scan timeout, default 300 |
-| **Resource and recursion limits** | |
-| `--max-rows <N>` / `--max-table-rows <N>` / `--max-workbook-cells <N>` | Detail rows, table rows and workbook cell limits |
-| `--max-file-bytes <BYTES>` / `--no-file-size-limit` | Override or remove the 64 MiB per-file detailed-diff limit; removing it may exhaust memory |
-| `--max-entries <N>` / `--no-entry-limit` | Directory/archive/document/slide entry limit, or remove it entirely |
-| `--max-expanded-bytes <BYTES>` | Total unpacked bytes (archive entries and decompressed streams, every nesting level, both sides) one comparison may materialize; default 1 GiB |
-| `--max-inflight-bytes <BYTES>` | Maximum bytes of file contents held in flight at the same time by the parallel workers; default 256 MiB, `0` disables |
-| `--no-limits` | Remove all analysis limits: file size, expanded bytes, in-flight bytes, entries, rows, cells, depth and PDF pages |
-| `--max-depth <N>` | Container nesting limit counted from the input root, for directories, archives and compressed streams; default 32 (1..1024) |
-| **Merge and sync** | |
-| `--base <FILE\|DIR>` | Three-way merge base (a directory base enables directory merge) |
-| `--merge-output <FILE\|DIR>` | Merge output; a directory must be empty or new |
-| `--sync <MODE>` / `--sync-apply` / `--backup-dir <DIR>` | Directory sync plan / apply / backup before overwrite or delete |
-| **Patches** | |
-| `--patch-output <FILE>` | Create a single-file bsdiff or directory patch |
-| `--apply-patch <FILE>` | Apply a directory patch or HDiffPatch to LEFT, writing to `--merge-output` |
-| `--patch-format <bsdiff\|hdiff\|hdiff-rust>` | Patch format; `hdiff` uses hdiffz/hpatchz, `hdiff-rust` uses the pure-Rust HDIFF13/HDIFF19 implementation |
-| `--patch-compress <none\|zstd\|zlib\|lzma2\|bzip2>` | Compression for `hdiff-rust` file/directory patches |
-| `--hdiffz <FILE>` / `--hpatchz <FILE>` | HDiffPatch tool paths; PATH is used when omitted |
-| **Sessions and remote** | |
-| `--save-session <FILE>` / `--load-session <FILE>` | Save / load a comparison session |
-| `--remote-user` / `--remote-password` | WebDAV / SFTP / SMB credentials |
-| `--sftp-known-hosts <FILE>` | Verify SFTP host keys against OpenSSH known_hosts |
-| **Documents, images and OCR** | |
-| `--image-heatmap <FILE>` / `--image-side-by-side <FILE>` | Image heatmap / side-by-side image |
-| `--pdf-visual` / `--pdftoppm <FILE>` / `--pdf-dpi <N>` / `--pdf-max-pages <N>` / `--pdf-output-dir <DIR>` | Rendered PDF visual diff attached to the document report/JSON, with HTML/PNG/PDF artifacts |
-| `--ocr` / `--tesseract <FILE>` / `--tessdata <DIR>` / `--ocr-language <LANG>` | Image/PDF OCR and tool configuration |
-| **Decompilation and external tools** | |
-| `-y, --yes` | Accept external decompilation, large-download (>100 MiB) and packed-application prompts; built-in DEX decompilation uses `--detail full` and prompts only when interactive |
-| `--no-decompile` | Keep `--detail full` but skip all DEX/native code decompilation; same as `--no-dex-decompile --no-native-disasm` |
-| `--no-dex-decompile` | Keep native disassembly and comparison but skip embedded DEX-to-Java decompilation (DEX entries fall back to binary) |
-| `--no-native-disasm` | Keep DEX semantic comparison but skip native `.so`/executable disassembly |
-| `--include-dex-generated` | Show generated `R$*` resource holders and synthetic DEX classes in full (default: folded into a compact summary) |
-| `--ignore-dex-generated` | Exclude generated `R$*`/synthetic DEX classes from the comparison entirely (not counted as changes) |
-| `--mapping <FILE>` | ProGuard/R8 `mapping.txt`; restores APK/DEX class, method and field names and marks unmapped obfuscated names `[obfuscated]` |
-| `--objdump <FILE>` | Optional external llvm-objdump/objdump; embedded pure-Rust disassemblers are the default |
-| `--external-tool <PROGRAM>` / `--external-arg <ARG>` | Delegate comparison to an external program; LEFT/RIGHT are appended |
+| **Decompilation & approvals** | |
+| `-y, --yes` | Assume yes for prompts (decompilation, large downloads over 100 MiB, packed applications) |
+| `--no-decompile` / `--no-dex-decompile` / `--no-native-disasm` | Skip all decompilation / skip DEX→Java / skip native disassembly |
+| `--include-dex-generated` / `--ignore-dex-generated` | Show generated `R$*`/synthetic DEX classes in full / ignore them entirely |
+| `--objdump <FILE>` | External objdump path (embedded pure-Rust decoders are default) |
+| **External tools & help** | |
+| `--external-tool <PROGRAM>` / `--external-arg <ARG>` | Delegate comparison to an external program; LEFT/RIGHT are appended; extra args repeatable |
+| `--support [FORMAT]` | List every supported format, or show all diff capabilities for one format |
 
 Filtering affects display only; it does not change comparison status, exit codes or summary counts. `--head` / `--last` mark truncated output with `(truncated)`.
 
@@ -395,7 +391,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 ## Terminal UI, Parallelism, Progress and Security
 
 - ANSI reports use a decorated layout automatically when stdout is a terminal: a labeled banner, aligned inputs, a colored status badge, summary/elapsed fields, section rules, styled markers and line-number gutters. `--style rich` forces it for redirected output; `--style plain` keeps the compact layout for scripts and logs. `--no-color` removes colors but keeps the rich layout.
-- CLI help is grouped by task (`Comparison`, `Output & display`, `Progress`, `Limits`, `Images`, `PDF & OCR`, `Merge & sync`, `Patches`, `Sessions & remote`, `Performance`, `Security`, `Approvals & decompilation`, `External tools`), wraps to the terminal width, and ends with common examples and exit codes.
+- CLI help is grouped into 10 task-oriented sections (`Comparison`, `Output & filtering`, `Limits`, `Performance & progress`, `Media & OCR`, `Merge, sync & patches`, `Sessions, remote & downloads`, `Security`, `Decompilation & approvals`, `External tools & help`), wraps to the terminal width, and ends with an option-group overview, common examples and exit codes.
 - Runtime errors use a structured layout: missing inputs show the left/right path and a spelling hint; other failures list a concise cause chain with targeted hints. Colors follow `--no-color` and `NO_COLOR`.
 - Directory and archive entries are compared in parallel with rayon. `--jobs` defaults to `4`, `--jobs 0` uses all cores, `--jobs 1` is sequential, and larger values cap workers. Results are collected in path order, so reports remain deterministic. `--lazy` (or `-lazy`) defaults to one worker unless `--jobs` is given: it avoids creating a worker pool for single-file runs, resolves only the format parser selected for each input, skips tree-sitter grammar probing for plain line diffs, defers ProGuard mapping loading until a DEX/APK entry actually needs it and bounds packer-sampling reads. Equal inputs, binary diffs, large UTF-8 text pairs and top-level ZIP/TAR archives use streaming paths so both complete files are not materialized; a 48 MiB binary pair drops from about 104 MB to about 8 MB peak working set. Output reports and exit codes are identical to the default mode (verified by comparing JSON reports across formats).
 - Progress is written to stderr, never to the report. It uses a spinner plus a `[####----]` bar, item counts and percentage. It is enabled automatically when stderr is a terminal; `--progress` forces it and `--no-progress` (or `--quiet`) disables it.

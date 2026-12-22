@@ -71,6 +71,18 @@ Examples:
   diff-everything https://host/old.zip https://host/new.zip
   diff-everything repo-a repo-b --git-history --detail full
 
+Option groups:
+  Comparison                     how inputs are compared
+  Output & filtering             report format, detail and selection
+  Limits                         resource and size safety caps
+  Performance & progress         lazy mode, worker threads and progress
+  Media & OCR                    image/PDF visual diff and OCR
+  Merge, sync & patches          merge, folder sync and patch files
+  Sessions, remote & downloads   saved sessions, remote access and downloads
+  Security                       Kaspersky scanning
+  Decompilation & approvals      code decompilation and prompts
+  External tools & help          external tools and format reference
+
 Exit codes: 0 same, 1 differences or merge conflicts, 2 runtime error,
 3 equal but part of the input was skipped by limits (detail-only report caps do not change the exit code).
 Use --style rich for the decorated terminal layout; --style plain keeps the compact layout.
@@ -108,7 +120,7 @@ struct Cli {
     )]
     context: usize,
 
-    /// Text diff mode: line, tree-sitter token, syntax tree, or graph events
+    /// Diff mode: line text, tokens, syntax tree, or graph events
     #[arg(
         help_heading = "Comparison",
         long,
@@ -118,23 +130,23 @@ struct Cli {
     )]
     mode: Mode,
 
-    /// Ignore comments (enables token mode for supported source languages)
+    /// Ignore comments (automatic token mode for supported languages)
     #[arg(help_heading = "Comparison", long)]
     ignore_comments: bool,
 
-    /// Ignore whitespace-only changes in text comparisons
+    /// Ignore whitespace-only changes
     #[arg(help_heading = "Comparison", long)]
     ignore_whitespace: bool,
 
-    /// Ignore case-only changes in text comparisons
+    /// Ignore case-only changes
     #[arg(help_heading = "Comparison", long)]
     ignore_case: bool,
 
-    /// Column used to align CSV/TSV rows (default: row index)
+    /// CSV/TSV row alignment column
     #[arg(help_heading = "Comparison", long, value_name = "COLUMN")]
     key: Option<String>,
 
-    /// Comma-separated CSV/TSV column names or spreadsheet column letters to ignore
+    /// CSV/TSV or spreadsheet columns to ignore (comma-separated)
     #[arg(
         help_heading = "Comparison",
         long,
@@ -143,7 +155,7 @@ struct Cli {
     )]
     ignore_columns: Vec<String>,
 
-    /// Absolute tolerance used when both CSV/TSV cells parse as numbers
+    /// Numeric tolerance for CSV/TSV cells
     #[arg(
         help_heading = "Comparison",
         long,
@@ -152,25 +164,25 @@ struct Cli {
     )]
     numeric_tolerance: f64,
 
-    /// Also compare spreadsheet formulas (by default only cached values are compared)
+    /// Compare spreadsheet formulas, not just cached values
     #[arg(help_heading = "Comparison", long)]
     compare_formulas: bool,
 
-    /// Exclude paths in directory comparisons; may be repeated
+    /// Exclude paths in directory comparisons (repeatable)
     #[arg(help_heading = "Comparison", long = "exclude", value_name = "GLOB")]
     exclude: Vec<String>,
 
-    /// ProGuard/R8 mapping.txt used to restore obfuscated APK/DEX names
+    /// ProGuard/R8 mapping.txt for APK/DEX names
     #[arg(help_heading = "Comparison", long, value_name = "FILE")]
     mapping: Option<PathBuf>,
 
-    /// Compare the history of two Git repositories or repository URLs
+    /// Compare Git refs, HEAD and commit metadata
     #[arg(help_heading = "Comparison", long)]
     git_history: bool,
 
-    /// Output format
+    /// Report format
     #[arg(
-        help_heading = "Output & display",
+        help_heading = "Output & filtering",
         short,
         long,
         value_enum,
@@ -179,13 +191,13 @@ struct Cli {
     )]
     format: Format,
 
-    /// Write the report to a file instead of stdout
-    #[arg(help_heading = "Output & display", short, long, value_name = "FILE")]
+    /// Write report to a file
+    #[arg(help_heading = "Output & filtering", short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
-    /// Detail level: concise (default 10), full, or a numeric change limit
+    /// Report detail: concise (default 10), full, or N
     #[arg(
-        help_heading = "Output & display",
+        help_heading = "Output & filtering",
         long,
         visible_alias = "d",
         value_parser = parse_detail,
@@ -194,13 +206,13 @@ struct Cli {
     )]
     detail: DetailMode,
 
-    /// Show the verdict and difference ratio even outside full detail
-    #[arg(help_heading = "Output & display", long, visible_alias = "verd")]
+    /// Show verdict and difference ratio
+    #[arg(help_heading = "Output & filtering", long, visible_alias = "verd")]
     verdict: bool,
 
-    /// Terminal layout: auto, plain, or rich (Ansi/TUI only)
+    /// ANSI/TUI layout: auto, plain or rich
     #[arg(
-        help_heading = "Output & display",
+        help_heading = "Output & filtering",
         long,
         value_enum,
         default_value_t = StyleMode::Auto,
@@ -208,58 +220,49 @@ struct Cli {
     )]
     style: StyleMode,
 
-    /// Only print the summary and changed paths
-    #[arg(help_heading = "Output & display", long)]
+    /// Only print summary and changed paths
+    #[arg(help_heading = "Output & filtering", long)]
     summary_only: bool,
 
-    /// Print changed paths only
-    #[arg(help_heading = "Output & display", long)]
+    /// Only print changed paths
+    #[arg(help_heading = "Output & filtering", long)]
     name_only: bool,
 
-    /// No output; use the exit code only
-    #[arg(help_heading = "Output & display", long)]
+    /// No output; use exit code only
+    #[arg(help_heading = "Output & filtering", long)]
     quiet: bool,
 
     /// Disable ANSI colors
-    #[arg(help_heading = "Output & display", long)]
+    #[arg(help_heading = "Output & filtering", long)]
     no_color: bool,
 
-    /// Show only the first N detail units per file/entry
+    /// Keep only first N detail units per file/entry
     #[arg(
-        help_heading = "Output & display",
+        help_heading = "Output & filtering",
         long,
         value_name = "N",
         conflicts_with = "last"
     )]
     head: Option<usize>,
 
-    /// Show only the last N detail units per file/entry
+    /// Keep only last N detail units per file/entry
     #[arg(
-        help_heading = "Output & display",
+        help_heading = "Output & filtering",
         long,
         value_name = "N",
         conflicts_with = "head"
     )]
     last: Option<usize>,
 
-    /// Keep paths/labels or detail content matching PATTERN; may be repeated
+    /// Keep matching paths/labels or content (repeatable)
     #[arg(
-        help_heading = "Output & display",
+        help_heading = "Output & filtering",
         long = "filter",
         value_name = "PATTERN"
     )]
     filter: Vec<String>,
 
-    /// Force progress output even when stderr is not a terminal
-    #[arg(help_heading = "Progress", long, conflicts_with = "no_progress")]
-    progress: bool,
-
-    /// Hide progress output (auto-enabled when stderr is a terminal)
-    #[arg(help_heading = "Progress", long)]
-    no_progress: bool,
-
-    /// Remove all analysis limits (file size, expanded bytes, in-flight bytes,
-    /// entries, rows, cells, depth and PDF pages)
+    /// Remove all analysis limits (size, entries, rows, depth and more)
     #[arg(
         help_heading = "Limits",
         long,
@@ -279,15 +282,15 @@ struct Cli {
     )]
     no_limits: bool,
 
-    /// Maximum hex rows / detail rows
+    /// Maximum detail/hex rows
     #[arg(help_heading = "Limits", long, default_value_t = 200, value_name = "N")]
     max_rows: usize,
 
-    /// Maximum changed rows in a CSV/TSV table
+    /// Maximum changed table rows
     #[arg(help_heading = "Limits", long, default_value_t = 500, value_name = "N")]
     max_table_rows: usize,
 
-    /// Maximum changed cells in a workbook sheet
+    /// Maximum changed workbook cells
     #[arg(
         help_heading = "Limits",
         long,
@@ -296,28 +299,27 @@ struct Cli {
     )]
     max_workbook_cells: usize,
 
-    /// Maximum bytes per file for detailed diffing (overrides the 64 MiB default)
+    /// Per-file detailed-diff size limit (default 64 MiB)
     #[arg(help_heading = "Limits", long, value_name = "BYTES")]
     max_file_bytes: Option<u64>,
 
-    /// Remove the per-file detailed-diff size limit (may exhaust memory)
+    /// Remove the per-file size limit
     #[arg(help_heading = "Limits", long, conflicts_with = "max_file_bytes")]
     no_file_size_limit: bool,
 
-    /// Maximum entries in a directory, archive, document or presentation
+    /// Maximum entries in directories/archives/documents
     #[arg(help_heading = "Limits", long, value_name = "N")]
     max_entries: Option<usize>,
 
-    /// Remove directory, archive, document and presentation entry limits
+    /// Remove the entry-count limit
     #[arg(help_heading = "Limits", long, conflicts_with_all = ["max_entries", "no_limits"])]
     no_entry_limit: bool,
 
-    /// Maximum recursive archive/directory depth
+    /// Maximum directory/archive recursion depth
     #[arg(help_heading = "Limits", long, default_value_t = 32, value_name = "N")]
     max_depth: usize,
 
-    /// Total unpacked bytes (archive entries and decompressed streams, every
-    /// nesting level, both sides) one comparison may materialize
+    /// Total unpacked-bytes budget per comparison
     #[arg(
         help_heading = "Limits",
         long,
@@ -326,8 +328,7 @@ struct Cli {
     )]
     max_expanded_bytes: u64,
 
-    /// Maximum bytes of file contents held in flight at the same time by the
-    /// parallel workers; 0 disables the bound
+    /// In-flight file bytes held by workers (0 = unlimited)
     #[arg(
         help_heading = "Limits",
         long,
@@ -336,34 +337,59 @@ struct Cli {
     )]
     max_inflight_bytes: u64,
 
-    /// Write a visual heatmap for two image inputs
-    #[arg(help_heading = "Images", long, value_name = "FILE")]
+    /// Minimal-memory mode: stream files and load only the needed parsers (-lazy accepted)
+    #[arg(help_heading = "Performance & progress", long)]
+    lazy: bool,
+
+    /// Worker threads for directories/archives (0 = all cores, 1 = sequential)
+    #[arg(
+        help_heading = "Performance & progress",
+        long,
+        default_value_t = 4,
+        value_name = "N"
+    )]
+    jobs: usize,
+
+    /// Force progress output even when stderr is not a terminal
+    #[arg(
+        help_heading = "Performance & progress",
+        long,
+        conflicts_with = "no_progress"
+    )]
+    progress: bool,
+
+    /// Hide progress output (auto-enabled when stderr is a terminal)
+    #[arg(help_heading = "Performance & progress", long)]
+    no_progress: bool,
+
+    /// Write an image diff heatmap
+    #[arg(help_heading = "Media & OCR", long, value_name = "FILE")]
     image_heatmap: Option<PathBuf>,
 
-    /// Write a side-by-side image for two image inputs
-    #[arg(help_heading = "Images", long, value_name = "FILE")]
+    /// Write a side-by-side image
+    #[arg(help_heading = "Media & OCR", long, value_name = "FILE")]
     image_side_by_side: Option<PathBuf>,
 
-    /// Image comparison tolerance (0..=1); larger values ignore subtle color changes
+    /// Image tolerance (0..=1); higher ignores subtle changes
     #[arg(
-        help_heading = "Images",
+        help_heading = "Media & OCR",
         long,
         default_value_t = 0.0,
         value_name = "0..1"
     )]
     image_threshold: f64,
 
-    /// Render PDF pages and compare them visually (requires pdftoppm)
-    #[arg(help_heading = "PDF & OCR", long)]
+    /// Compare rendered PDF pages (requires pdftoppm)
+    #[arg(help_heading = "Media & OCR", long)]
     pdf_visual: bool,
 
-    /// Path to pdftoppm, if not on PATH
-    #[arg(help_heading = "PDF & OCR", long, value_name = "FILE")]
+    /// Path to pdftoppm
+    #[arg(help_heading = "Media & OCR", long, value_name = "FILE")]
     pdftoppm: Option<PathBuf>,
 
-    /// DPI for PDF page rendering
+    /// PDF render DPI
     #[arg(
-        help_heading = "PDF & OCR",
+        help_heading = "Media & OCR",
         long,
         default_value_t = 100,
         value_name = "N"
@@ -372,65 +398,70 @@ struct Cli {
 
     /// Maximum PDF pages to render
     #[arg(
-        help_heading = "PDF & OCR",
+        help_heading = "Media & OCR",
         long,
         default_value_t = 50,
         value_name = "N"
     )]
     pdf_max_pages: usize,
 
-    /// Directory for PDF visual images and report.html
-    #[arg(help_heading = "PDF & OCR", long, value_name = "DIR")]
+    /// PDF visual output directory
+    #[arg(help_heading = "Media & OCR", long, value_name = "DIR")]
     pdf_output_dir: Option<PathBuf>,
 
-    /// Compare images by OCR text (requires tesseract)
-    #[arg(help_heading = "PDF & OCR", long)]
+    /// Compare images/PDFs by OCR text (requires tesseract)
+    #[arg(help_heading = "Media & OCR", long)]
     ocr: bool,
 
-    /// Path to tesseract, if not on PATH
-    #[arg(help_heading = "PDF & OCR", long, value_name = "FILE")]
+    /// Path to tesseract
+    #[arg(help_heading = "Media & OCR", long, value_name = "FILE")]
     tesseract: Option<PathBuf>,
 
     /// Directory containing tessdata/*.traineddata
-    #[arg(help_heading = "PDF & OCR", long, value_name = "DIR")]
+    #[arg(help_heading = "Media & OCR", long, value_name = "DIR")]
     tessdata: Option<PathBuf>,
 
-    /// Tesseract language, for example eng or chi_sim
+    /// Tesseract language (for example eng or chi_sim)
     #[arg(
-        help_heading = "PDF & OCR",
+        help_heading = "Media & OCR",
         long,
         default_value = "eng",
         value_name = "LANG"
     )]
     ocr_language: String,
 
-    /// Three-way merge base file or directory; enables merge mode
-    #[arg(help_heading = "Merge & sync", long, value_name = "FILE|DIR")]
+    /// Three-way merge base file or directory
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "FILE|DIR")]
     base: Option<PathBuf>,
 
-    /// Output file (or empty directory for folder merge) for three-way merge
-    #[arg(help_heading = "Merge & sync", long, value_name = "FILE|DIR")]
+    /// Merge output file or directory
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "FILE|DIR")]
     merge_output: Option<PathBuf>,
 
-    /// Folder sync plan direction
-    #[arg(help_heading = "Merge & sync", long, value_enum, value_name = "MODE")]
+    /// Folder sync direction
+    #[arg(
+        help_heading = "Merge, sync & patches",
+        long,
+        value_enum,
+        value_name = "MODE"
+    )]
     sync: Option<SyncModeArg>,
 
-    /// Apply the folder sync plan instead of only printing it
-    #[arg(help_heading = "Merge & sync", long)]
+    /// Apply the sync plan
+    #[arg(help_heading = "Merge, sync & patches", long)]
     sync_apply: bool,
 
-    /// Backup overwritten/deleted files here when applying sync
-    #[arg(help_heading = "Merge & sync", long, value_name = "DIR")]
+    /// Backup directory for overwritten/deleted files
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "DIR")]
     backup_dir: Option<PathBuf>,
 
-    /// Write a bsdiff patch from left to right (directories use a folder patch)
-    #[arg(help_heading = "Patches", long, value_name = "FILE")]
+    /// Write a patch from left to right (folder patch for directories)
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "FILE")]
     patch_output: Option<PathBuf>,
 
-    /// Patch container format for --patch-output/--apply-patch
+    /// Patch format
     #[arg(
-        help_heading = "Patches",
+        help_heading = "Merge, sync & patches",
         long,
         value_enum,
         default_value_t = PatchFormatArg::Bsdiff,
@@ -438,9 +469,9 @@ struct Cli {
     )]
     patch_format: PatchFormatArg,
 
-    /// Compression for --patch-format hdiff-rust (files and directories)
+    /// Compression for hdiff-rust patches
     #[arg(
-        help_heading = "Patches",
+        help_heading = "Merge, sync & patches",
         long,
         value_enum,
         default_value_t = PatchCompressArg::None,
@@ -448,59 +479,69 @@ struct Cli {
     )]
     patch_compress: PatchCompressArg,
 
-    /// Path to hdiffz, if not on PATH (used with --patch-format hdiff)
-    #[arg(help_heading = "Patches", long, value_name = "FILE")]
+    /// Path to hdiffz (default: PATH)
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "FILE")]
     hdiffz: Option<PathBuf>,
 
-    /// Path to hpatchz, if not on PATH (used with --patch-format hdiff)
-    #[arg(help_heading = "Patches", long, value_name = "FILE")]
+    /// Path to hpatchz (default: PATH)
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "FILE")]
     hpatchz: Option<PathBuf>,
 
-    /// Apply a folder patch or HDiffPatch to LEFT and write to --merge-output
-    #[arg(help_heading = "Patches", long, value_name = "FILE")]
+    /// Apply a patch to LEFT and write --merge-output
+    #[arg(help_heading = "Merge, sync & patches", long, value_name = "FILE")]
     apply_patch: Option<PathBuf>,
 
-    /// Save the comparison paths and options as a session file
-    #[arg(help_heading = "Sessions & remote", long, value_name = "FILE")]
+    /// Save comparison paths and options to a file
+    #[arg(
+        help_heading = "Sessions, remote & downloads",
+        long,
+        value_name = "FILE"
+    )]
     save_session: Option<PathBuf>,
 
-    /// Load comparison paths and options from a session file
-    #[arg(help_heading = "Sessions & remote", long, value_name = "FILE")]
+    /// Load comparison paths and options from a file
+    #[arg(
+        help_heading = "Sessions, remote & downloads",
+        long,
+        value_name = "FILE"
+    )]
     load_session: Option<PathBuf>,
 
-    /// Username for WebDAV/SFTP/SMB inputs
-    #[arg(help_heading = "Sessions & remote", long, value_name = "USER")]
+    /// Username for WebDAV/SFTP/SMB
+    #[arg(
+        help_heading = "Sessions, remote & downloads",
+        long,
+        value_name = "USER"
+    )]
     remote_user: Option<String>,
 
-    /// Password for WebDAV/SFTP/SMB inputs
-    #[arg(help_heading = "Sessions & remote", long, value_name = "PASSWORD")]
+    /// Password for WebDAV/SFTP/SMB
+    #[arg(
+        help_heading = "Sessions, remote & downloads",
+        long,
+        value_name = "PASSWORD"
+    )]
     remote_password: Option<String>,
 
-    /// Verify SFTP host keys against this OpenSSH known_hosts file
-    #[arg(help_heading = "Sessions & remote", long, value_name = "FILE")]
+    /// OpenSSH known_hosts file for SFTP
+    #[arg(
+        help_heading = "Sessions, remote & downloads",
+        long,
+        value_name = "FILE"
+    )]
     sftp_known_hosts: Option<PathBuf>,
 
-    /// Lazy minimal-memory mode: load only the parser state each input needs,
-    /// stream equal/binary/text files and avoid eager worker pools (-lazy also accepted)
-    #[arg(help_heading = "Performance", long)]
-    lazy: bool,
-
-    /// Worker threads for directory/archive comparison (0 = all cores, 1 = sequential)
+    /// Path to aria2c (embedded Windows build, then PATH)
     #[arg(
-        help_heading = "Performance",
+        help_heading = "Sessions, remote & downloads",
         long,
-        default_value_t = 4,
-        value_name = "N"
+        value_name = "FILE"
     )]
-    jobs: usize,
-
-    /// Path to aria2c; defaults to the embedded Windows build, then PATH
-    #[arg(help_heading = "Performance", long, value_name = "FILE")]
     aria2: Option<PathBuf>,
 
-    /// Download timeout in seconds for linked files and Git clones
+    /// Download and Git clone timeout in seconds
     #[arg(
-        help_heading = "Performance",
+        help_heading = "Sessions, remote & downloads",
         long,
         default_value_t = 600,
         value_name = "SECONDS"
@@ -511,11 +552,11 @@ struct Cli {
     #[arg(help_heading = "Security", long)]
     security_scan: bool,
 
-    /// Disable the automatic Kaspersky scan used by linked-file comparison
+    /// Disable automatic scan for linked inputs
     #[arg(help_heading = "Security", long, conflicts_with = "security_scan")]
     no_security_scan: bool,
 
-    /// Path to Kaspersky avp.com; auto-detected when omitted
+    /// Path to Kaspersky avp.com
     #[arg(help_heading = "Security", long, value_name = "FILE")]
     kaspersky: Option<PathBuf>,
 
@@ -528,49 +569,49 @@ struct Cli {
     )]
     scan_timeout: u64,
 
-    /// Assume yes for prompts (decompilation and downloads over 100 MiB)
-    #[arg(help_heading = "Approvals & decompilation", short = 'y', long)]
+    /// Assume yes for prompts (decompilation, large downloads)
+    #[arg(help_heading = "Decompilation & approvals", short = 'y', long)]
     yes: bool,
 
-    /// Keep full detail but skip all code decompilation (same as --no-dex-decompile --no-native-disasm)
-    #[arg(help_heading = "Approvals & decompilation", long)]
+    /// Skip all code decompilation
+    #[arg(help_heading = "Decompilation & approvals", long)]
     no_decompile: bool,
 
-    /// Skip embedded DEX-to-Java decompilation while keeping native disassembly
-    #[arg(help_heading = "Approvals & decompilation", long)]
+    /// Skip embedded DEX-to-Java decompilation
+    #[arg(help_heading = "Decompilation & approvals", long)]
     no_dex_decompile: bool,
 
-    /// Skip native executable/shared-library disassembly while keeping DEX comparison
-    #[arg(help_heading = "Approvals & decompilation", long)]
+    /// Skip native executable/library disassembly
+    #[arg(help_heading = "Decompilation & approvals", long)]
     no_native_disasm: bool,
 
-    /// Show generated R$*/synthetic DEX classes in full instead of folding them
+    /// Show generated R$*/synthetic DEX classes in full
     #[arg(
-        help_heading = "Approvals & decompilation",
+        help_heading = "Decompilation & approvals",
         long,
         conflicts_with = "ignore_dex_generated"
     )]
     include_dex_generated: bool,
 
-    /// Ignore generated R$*/synthetic DEX classes completely (not counted as changes)
+    /// Ignore generated R$*/synthetic DEX classes
     #[arg(
-        help_heading = "Approvals & decompilation",
+        help_heading = "Decompilation & approvals",
         long,
         conflicts_with = "include_dex_generated"
     )]
     ignore_dex_generated: bool,
 
-    /// Optional external objdump path; default uses embedded pure-Rust decoders
-    #[arg(help_heading = "Approvals & decompilation", long, value_name = "FILE")]
+    /// External objdump path (embedded decoders are default)
+    #[arg(help_heading = "Decompilation & approvals", long, value_name = "FILE")]
     objdump: Option<PathBuf>,
 
-    /// Delegate comparison to an external program (LEFT and RIGHT are appended)
-    #[arg(help_heading = "External tools", long, value_name = "PROGRAM")]
+    /// Delegate comparison to an external program
+    #[arg(help_heading = "External tools & help", long, value_name = "PROGRAM")]
     external_tool: Option<String>,
 
-    /// Extra argument passed to --external-tool; may be repeated
+    /// Extra argument for --external-tool (repeatable)
     #[arg(
-        help_heading = "External tools",
+        help_heading = "External tools & help",
         long = "external-arg",
         value_name = "ARG",
         allow_hyphen_values = true
@@ -579,7 +620,7 @@ struct Cli {
 
     /// List supported formats, or show details for FORMAT
     #[arg(
-        help_heading = "Help & information",
+        help_heading = "External tools & help",
         long,
         value_name = "FORMAT",
         num_args = 0..=1

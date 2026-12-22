@@ -2544,23 +2544,32 @@ fn help_is_grouped_and_includes_examples() {
         text.contains("Usage: diff-everything [OPTIONS] [LEFT] [RIGHT]"),
         "{text}"
     );
-    for heading in [
+    let headings = [
         "Comparison:",
-        "Output & display:",
-        "Progress:",
+        "Output & filtering:",
         "Limits:",
-        "Images:",
-        "PDF & OCR:",
-        "Merge & sync:",
-        "Patches:",
-        "Sessions & remote:",
-        "Performance:",
+        "Performance & progress:",
+        "Media & OCR:",
+        "Merge, sync & patches:",
+        "Sessions, remote & downloads:",
         "Security:",
-        "Approvals & decompilation:",
-        "External tools:",
-    ] {
-        assert!(text.contains(heading), "missing {heading}\n{text}");
+        "Decompilation & approvals:",
+        "External tools & help:",
+    ];
+    let mut previous = 0usize;
+    for heading in headings {
+        let position = text
+            .find(heading)
+            .unwrap_or_else(|| panic!("missing {heading}\n{text}"));
+        assert!(
+            position >= previous,
+            "{heading} is out of order in help\n{text}"
+        );
+        previous = position;
     }
+    assert!(text.contains("Option groups:"), "{text}");
+    assert!(text.contains("--aria2 <FILE>"), "{text}");
+    assert!(!text.contains("PDF & OCR:"), "{text}");
     assert!(text.contains("Examples:"), "{text}");
     assert!(text.contains("--style <STYLE>"), "{text}");
     assert!(text.contains("--git-history"), "{text}");
