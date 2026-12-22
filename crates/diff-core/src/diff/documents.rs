@@ -37,6 +37,12 @@ pub fn extract_pdf_text(bytes: &[u8]) -> std::result::Result<String, String> {
 fn page_aware_pdf_text(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
     let document = lopdf::Document::load_mem(bytes).map_err(|error| error.to_string())?;
     let pages: Vec<(u32, lopdf::ObjectId)> = document.get_pages().into_iter().collect();
+    if pages.len() > PDF_MAX_PAGES {
+        return Err(format!(
+            "PDF: page count {} exceeds the {PDF_MAX_PAGES} page limit",
+            pages.len()
+        ));
+    }
     if pages.is_empty() {
         return Ok(None);
     }
@@ -1392,6 +1398,8 @@ pub fn compare_pdf_documents(
 
 const PDF_MAX_FORM_DEPTH: usize = 8;
 const PDF_MAX_PAGE_OPERATIONS: usize = 2_000_000;
+const PDF_MAX_PAGES: usize = 10_000;
+const PDF_MAX_OPERAND_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 struct PdfMatrix {
@@ -1949,12 +1957,16 @@ fn decode_pdf_text_operands(
     text: &mut String,
     decoder: &PdfFontDecoder<'_>,
     operands: &[lopdf::Object],
+    depth: usize,
 ) {
+    if depth > PDF_MAX_OPERAND_DEPTH {
+        return;
+    }
     for operand in operands {
         match operand {
             lopdf::Object::String(bytes, _) => decoder.decode_into(bytes, text),
             lopdf::Object::Array(values) => {
-                decode_pdf_text_operands(text, decoder, values);
+                decode_pdf_text_operands(text, decoder, values, depth + 1);
                 text.push(' ');
             }
             lopdf::Object::Integer(value) if *value < -100 => text.push(' '),
@@ -2224,7 +2236,7 @@ impl<'a> PdfPageWalker<'a> {
                         .and_then(|name| fonts.get(name))
                         .unwrap_or(&default_decoder);
                     let mut shown = String::new();
-                    decode_pdf_text_operands(&mut shown, decoder, &operation.operands);
+                    decode_pdf_text_operands(&mut shown, decoder, &operation.operands, 0);
                     if !shown.is_empty() {
                         let position = pdf_block_position(&state);
                         self.text.push_str(&shown);
@@ -2244,7 +2256,7 @@ impl<'a> PdfPageWalker<'a> {
                         .and_then(|name| fonts.get(name))
                         .unwrap_or(&default_decoder);
                     let mut shown = String::new();
-                    decode_pdf_text_operands(&mut shown, decoder, &operation.operands);
+                    decode_pdf_text_operands(&mut shown, decoder, &operation.operands, 0);
                     if !shown.is_empty() {
                         let position = pdf_block_position(&state);
                         self.text.push_str(&shown);
@@ -2269,6 +2281,7 @@ impl<'a> PdfPageWalker<'a> {
                             &mut shown,
                             decoder,
                             std::slice::from_ref(operand),
+                            0,
                         );
                         if !shown.is_empty() {
                             let position = pdf_block_position(&state);
@@ -2377,12 +2390,19 @@ impl<'a> PdfPageWalker<'a> {
 
 fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     let document = lopdf::Document::load_mem(bytes).map_err(|error| error.to_string())?;
+    let page_map = document.get_pages();
+    if page_map.len() > PDF_MAX_PAGES {
+        return Err(format!(
+            "PDF: page count {} exceeds the {PDF_MAX_PAGES} page limit",
+            page_map.len()
+        ));
+    }
     let mut pages = Vec::new();
     let mut blocks = Vec::new();
     let mut metadata = pdf_info_metadata(&document);
     let mut page_numbers = Vec::new();
 
-    for (page_number, page_id) in document.get_pages() {
+    for (page_number, page_id) in page_map {
         page_numbers.push(page_number);
 
         // One decoded content-stream pass derives both the page text layer and

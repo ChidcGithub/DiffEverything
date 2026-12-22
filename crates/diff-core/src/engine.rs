@@ -1,4 +1,4 @@
-use crate::detect::{detect_bytes, detect_file};
+use crate::detect::{detect_bytes, detect_file, detect_header_bytes, extension_kind};
 use crate::diff::{
     arsc, binary, documents, documents_extra, executable, font, image as image_diff, mapping,
     sqlite, structured, table, text, tokens, tree_diff, workbook,
@@ -6,6 +6,7 @@ use crate::diff::{
 use crate::error::{DiffError, Result};
 use crate::model::*;
 use crate::progress::{EntryProgress, ProgressHandle};
+use crate::text_stream;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
@@ -14,7 +15,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -177,6 +178,9 @@ struct ZipEntryMeta {
     index: usize,
     size: u64,
     compressed_size: u64,
+    data_start: u64,
+    compression: zip::CompressionMethod,
+    encrypted: bool,
     is_lzma: bool,
     is_comment: bool,
 }
@@ -188,11 +192,42 @@ struct EntryStamp {
     kind: FileKind,
 }
 
+enum ZipReader<'a> {
+    Memory(std::io::Cursor<&'a [u8]>),
+    File(fs::File),
+}
+
+impl Read for ZipReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Memory(reader) => reader.read(buffer),
+            Self::File(file) => file.read(buffer),
+        }
+    }
+}
+
+impl Seek for ZipReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Memory(reader) => reader.seek(position),
+            Self::File(file) => file.seek(position),
+        }
+    }
+}
+
+enum ZipRawSource<'a> {
+    Memory(&'a [u8]),
+    File(Mutex<fs::File>),
+}
+
 /// Streaming ZIP reader used by the archive comparison. The central directory
 /// is scanned once, but entry payloads are decompressed on demand and dropped
 /// immediately after use instead of keeping both sides' contents resident.
+/// Large top-level ZIP/APK/JAR files use a file-backed reader so the archive
+/// itself is never materialized in memory.
 struct ZipStream<'a> {
-    archive: Mutex<ZipArchive<std::io::Cursor<&'a [u8]>>>,
+    source: ZipRawSource<'a>,
+    archive: Mutex<ZipArchive<ZipReader<'a>>>,
     entries: BTreeMap<String, ZipEntryMeta>,
     comment: Vec<u8>,
     charged: Mutex<BTreeSet<String>>,
@@ -222,6 +257,23 @@ trait StreamEntries {
         Ok(data)
     }
     fn stamp(&self, name: &str, ctx: &mut Ctx) -> Result<Option<EntryStamp>>;
+    /// Some(true): entries are provably identical without decompressing.
+    /// Some(false): compressed representation differs, so defer to a full
+    /// comparison. None: no shortcut (or already stopped).
+    fn equal_without_materializing(
+        &self,
+        _key: &str,
+        _other: &Self,
+        _other_key: &str,
+    ) -> Option<bool>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 impl StreamEntries for ZipStream<'_> {
@@ -253,9 +305,85 @@ impl StreamEntries for ZipStream<'_> {
     fn stamp(&self, name: &str, ctx: &mut Ctx) -> Result<Option<EntryStamp>> {
         ZipStream::stamp(self, name, ctx)
     }
+
+    fn equal_without_materializing(
+        &self,
+        key: &str,
+        other: &Self,
+        other_key: &str,
+    ) -> Option<bool> {
+        if self.stopped() || other.stopped() {
+            return None;
+        }
+        let left = self.entries.get(key)?;
+        let right = other.entries.get(other_key)?;
+        if left.is_comment
+            || right.is_comment
+            || left.encrypted
+            || right.encrypted
+            || left.size != right.size
+        {
+            return None;
+        }
+        if left.compression != right.compression || left.compressed_size != right.compressed_size {
+            return Some(false);
+        }
+        match (&self.source, &other.source) {
+            (ZipRawSource::Memory(left_bytes), ZipRawSource::Memory(right_bytes)) => {
+                let left_slice = self.raw_slice(left_bytes, left)?;
+                let right_slice = other.raw_slice(right_bytes, right)?;
+                Some(left_slice == right_slice)
+            }
+            (ZipRawSource::File(_), ZipRawSource::File(_)) => {
+                self.raw_file_equal(left, other, right)
+            }
+            _ => None,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
 }
 
 impl ZipStream<'_> {
+    fn raw_slice<'b>(&self, bytes: &'b [u8], meta: &ZipEntryMeta) -> Option<&'b [u8]> {
+        let start = usize::try_from(meta.data_start).ok()?;
+        let length = usize::try_from(meta.compressed_size).ok()?;
+        let end = start.checked_add(length)?;
+        bytes.get(start..end)
+    }
+
+    fn raw_file_equal(
+        &self,
+        left: &ZipEntryMeta,
+        other: &Self,
+        right: &ZipEntryMeta,
+    ) -> Option<bool> {
+        let (ZipRawSource::File(left_file), ZipRawSource::File(right_file)) =
+            (&self.source, &other.source)
+        else {
+            return None;
+        };
+        let mut left_file = lock_unpoisoned(left_file);
+        let mut right_file = lock_unpoisoned(right_file);
+        left_file.seek(SeekFrom::Start(left.data_start)).ok()?;
+        right_file.seek(SeekFrom::Start(right.data_start)).ok()?;
+        let mut left_buffer = [0u8; 32 * 1024];
+        let mut right_buffer = [0u8; 32 * 1024];
+        let mut remaining = left.compressed_size;
+        while remaining > 0 {
+            let chunk = remaining.min(left_buffer.len() as u64) as usize;
+            left_file.read_exact(&mut left_buffer[..chunk]).ok()?;
+            right_file.read_exact(&mut right_buffer[..chunk]).ok()?;
+            if left_buffer[..chunk] != right_buffer[..chunk] {
+                return Some(false);
+            }
+            remaining -= chunk as u64;
+        }
+        Some(true)
+    }
+
     fn read(&self, name: &str, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
         self.read_with_progress(name, ctx, None)
     }
@@ -392,13 +520,78 @@ struct SliceEntryMeta {
     size: u64,
 }
 
+const SLICE_FILE_CACHE_BYTES: usize = 512 * 1024;
+
+struct SliceFileCache {
+    file: fs::File,
+    buffer: Vec<u8>,
+    start: u64,
+    len: usize,
+}
+
+impl SliceFileCache {
+    fn new(file: fs::File) -> Self {
+        Self {
+            file,
+            buffer: vec![0u8; SLICE_FILE_CACHE_BYTES],
+            start: 0,
+            len: 0,
+        }
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(out.len() as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "range overflow")
+        })?;
+        if self.len > 0 && offset >= self.start && end <= self.start + self.len as u64 {
+            let relative = (offset - self.start) as usize;
+            out.copy_from_slice(&self.buffer[relative..relative + out.len()]);
+            return Ok(());
+        }
+        if out.len() >= self.buffer.len() {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(out)?;
+            self.len = 0;
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut total = 0usize;
+        while total < self.buffer.len() {
+            let read = self.file.read(&mut self.buffer[total..])?;
+            if read == 0 {
+                break;
+            }
+            total += read;
+        }
+        self.start = offset;
+        self.len = total;
+        if total < out.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read from archive",
+            ));
+        }
+        out.copy_from_slice(&self.buffer[..out.len()]);
+        Ok(())
+    }
+}
+
+enum SliceSource<'a> {
+    Memory(&'a [u8]),
+    File(Mutex<SliceFileCache>),
+}
+
 /// Streaming reader for uncompressed TAR and other seekable archives. The
 /// catalog scan records each payload's byte range; payload bytes are sliced on
 /// demand instead of being copied into a map for both sides. Compressed TAR
 /// streams keep the materialising reader because seeking inside a compressed
-/// stream is not generally possible.
+/// stream is not generally possible. Large top-level TAR files use a
+/// file-backed source so the archive itself is never materialized in memory.
 struct SliceStream<'a> {
-    bytes: &'a [u8],
+    source: SliceSource<'a>,
     entries: BTreeMap<String, SliceEntryMeta>,
     charged: Mutex<BTreeSet<String>>,
     stamps: Mutex<BTreeMap<String, EntryStamp>>,
@@ -408,6 +601,33 @@ struct SliceStream<'a> {
 }
 
 impl SliceStream<'_> {
+    fn read_range(&self, name: &str, offset: usize, size: usize) -> Result<Vec<u8>> {
+        match &self.source {
+            SliceSource::Memory(bytes) => {
+                let end = offset.checked_add(size).ok_or_else(|| {
+                    DiffError::Invalid(format!("archive entry {name}: payload offset overflow"))
+                })?;
+                let Some(data) = bytes.get(offset..end) else {
+                    return Err(DiffError::Invalid(format!(
+                        "archive entry {name}: payload exceeds archive size"
+                    )));
+                };
+                Ok(data.to_vec())
+            }
+            SliceSource::File(file) => {
+                let offset = u64::try_from(offset).map_err(|_| {
+                    DiffError::Invalid(format!("archive entry {name}: payload offset overflow"))
+                })?;
+                let mut data = vec![0u8; size];
+                let mut file = lock_unpoisoned(file);
+                file.read_at(offset, &mut data).map_err(|error| {
+                    DiffError::Invalid(format!("archive entry {name}: read: {error}"))
+                })?;
+                Ok(data)
+            }
+        }
+    }
+
     fn read(&self, name: &str, ctx: &mut Ctx) -> Result<Option<Vec<u8>>> {
         if self.stopped.load(Ordering::Relaxed) {
             return Ok(None);
@@ -417,17 +637,7 @@ impl SliceStream<'_> {
         };
         let data = match &meta.data {
             SliceData::Owned(data) => data.clone(),
-            SliceData::Range(offset, size) => {
-                let end = offset.checked_add(*size).ok_or_else(|| {
-                    DiffError::Invalid(format!("archive entry {name}: payload offset overflow"))
-                })?;
-                let Some(data) = self.bytes.get(*offset..end) else {
-                    return Err(DiffError::Invalid(format!(
-                        "archive entry {name}: payload exceeds archive size"
-                    )));
-                };
-                data.to_vec()
-            }
+            SliceData::Range(offset, size) => self.read_range(name, *offset, *size)?,
         };
         if data.len() as u64 > self.max_file_bytes {
             ctx.warn(format!(
@@ -485,8 +695,89 @@ impl StreamEntries for SliceStream<'_> {
     fn stamp(&self, name: &str, ctx: &mut Ctx) -> Result<Option<EntryStamp>> {
         SliceStream::stamp(self, name, ctx)
     }
+
+    fn equal_without_materializing(
+        &self,
+        key: &str,
+        other: &Self,
+        other_key: &str,
+    ) -> Option<bool> {
+        if self.stopped() || other.stopped() {
+            return None;
+        }
+        let left = self.entries.get(key)?;
+        let right = other.entries.get(other_key)?;
+        if left.size != right.size {
+            return None;
+        }
+        match (&left.data, &right.data) {
+            (SliceData::Owned(left), SliceData::Owned(right)) => Some(left == right),
+            (
+                SliceData::Range(left_offset, left_size),
+                SliceData::Range(right_offset, right_size),
+            ) => {
+                if left_size != right_size {
+                    return None;
+                }
+                match (&self.source, &other.source) {
+                    (SliceSource::Memory(left_bytes), SliceSource::Memory(right_bytes)) => {
+                        let left_end = left_offset.checked_add(*left_size)?;
+                        let right_end = right_offset.checked_add(*right_size)?;
+                        Some(
+                            left_bytes.get(*left_offset..left_end)?
+                                == right_bytes.get(*right_offset..right_end)?,
+                        )
+                    }
+                    (SliceSource::File(left_file), SliceSource::File(right_file)) => {
+                        compare_file_ranges(
+                            left_file,
+                            *left_offset,
+                            right_file,
+                            *right_offset,
+                            *left_size,
+                        )
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
 }
 
+fn compare_file_ranges(
+    left_file: &Mutex<SliceFileCache>,
+    left_offset: usize,
+    right_file: &Mutex<SliceFileCache>,
+    right_offset: usize,
+    size: usize,
+) -> Option<bool> {
+    let mut left = lock_unpoisoned(left_file);
+    let mut right = lock_unpoisoned(right_file);
+    let mut left_offset = u64::try_from(left_offset).ok()?;
+    let mut right_offset = u64::try_from(right_offset).ok()?;
+    let mut left_buffer = [0u8; 32 * 1024];
+    let mut right_buffer = [0u8; 32 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let chunk = remaining.min(left_buffer.len());
+        left.read_at(left_offset, &mut left_buffer[..chunk]).ok()?;
+        right
+            .read_at(right_offset, &mut right_buffer[..chunk])
+            .ok()?;
+        if left_buffer[..chunk] != right_buffer[..chunk] {
+            return Some(false);
+        }
+        remaining -= chunk;
+        left_offset += chunk as u64;
+        right_offset += chunk as u64;
+    }
+    Some(true)
+}
 /// Shared budget for the total unpacked bytes a comparison may produce.
 ///
 /// Every archive reader and decompressor charges the bytes it materializes.
@@ -942,79 +1233,143 @@ impl DiffEngine {
             ));
         }
 
-        self.compare_files(left, right, label, depth, ctx)
+        self.compare_files(left, right, &left_meta, &right_meta, label, depth, ctx)
     }
 
-    fn compare_files(
+    /// Fast path for small directory entries: one open/read per side without
+    /// redundant metadata or header-opening syscalls. Files larger than 64 KiB
+    /// or the configured per-file limit fall back to `compare_paths` so the
+    /// shared in-flight gate and streaming limits still apply.
+    fn compare_small_regular_files(
         &self,
         left: &Path,
         right: &Path,
         label: &str,
         depth: usize,
         ctx: &mut Ctx,
-    ) -> Result<DiffNode> {
-        let left_kind = detect_file(left);
-        let right_kind = detect_file(right);
-        let kind = effective_kind(left_kind, right_kind);
-
-        if left_kind != right_kind && !(left_kind.is_textual() && right_kind.is_textual()) {
-            ctx.warn(format!(
-                "{}: type mismatch ({} vs {}), comparing as {}",
-                display_label(label),
-                left_kind.label(),
-                right_kind.label(),
-                kind.label()
-            ));
-        }
-
-        let left_meta = fs::metadata(left)?;
-        let right_meta = fs::metadata(right)?;
+    ) -> Result<Option<DiffNode>> {
+        const SMALL_FILE_BYTES: u64 = 64 * 1024;
+        let read_small = |path: &Path| -> Result<Option<Vec<u8>>> {
+            let max = self.options.max_file_bytes.min(SMALL_FILE_BYTES);
+            let mut file = fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            let mut limited = (&mut file).take(max.saturating_add(1));
+            limited.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > max {
+                return Ok(None);
+            }
+            Ok(Some(bytes))
+        };
+        let Some(left_bytes) = read_small(left)? else {
+            return Ok(None);
+        };
+        let Some(right_bytes) = read_small(right)? else {
+            return Ok(None);
+        };
         let hint = left
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let right_name = right
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let left_kind = detect_header_bytes(&hint, &left_bytes);
+        let right_kind = detect_header_bytes(&right_name, &right_bytes);
+        let kind = effective_kind(left_kind, right_kind);
+        warn_type_mismatch(label, left_kind, right_kind, ctx);
+        if let Some(node) =
+            self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+        {
+            record_file_result(&node, ctx);
+            return Ok(Some(node));
+        }
+        if left_bytes == right_bytes && self.options.pdf_visual.is_none() {
+            let node = equal_node(label, kind, "files are byte-identical");
+            record_file_result(&node, ctx);
+            return Ok(Some(node));
+        }
+        let mut node = self.compare_bytes_internal(
+            label,
+            &hint,
+            &left_bytes,
+            &right_bytes,
+            left_kind,
+            right_kind,
+            depth,
+            ctx,
+        )?;
+        if kind == FileKind::Pdf {
+            self.attach_pdf_visual(&mut node, left, right, label, ctx);
+        }
+        record_file_result(&node, ctx);
+        Ok(Some(node))
+    }
 
+    fn compare_special_file_node(
+        &self,
+        left: &Path,
+        right: &Path,
+        label: &str,
+        left_kind: FileKind,
+        right_kind: FileKind,
+        ctx: &mut Ctx,
+    ) -> Option<DiffNode> {
         if left_kind == FileKind::Pdf
             && right_kind == FileKind::Pdf
             && let Some(node) = self.compare_pdf_ocr(left, right, label, ctx)
         {
-            ctx.summary.files_compared += 1;
-            if node.status == DiffStatus::Equal {
-                ctx.summary.files_equal += 1;
-            } else {
-                ctx.summary.files_changed += 1;
-            }
-            return Ok(node);
+            return Some(node);
         }
-
         if left_kind == FileKind::Video
             && right_kind == FileKind::Video
             && let Some(node) = self.compare_video_files(left, right, label, ctx)
         {
-            ctx.summary.files_compared += 1;
-            if node.status == DiffStatus::Equal {
-                ctx.summary.files_equal += 1;
-            } else {
-                ctx.summary.files_changed += 1;
-            }
-            return Ok(node);
+            return Some(node);
         }
-
         if left_kind == FileKind::Audio
             && right_kind == FileKind::Audio
             && let Some(node) = self.compare_audio_files(left, right, label, ctx)
         {
-            ctx.summary.files_compared += 1;
-            if node.status == DiffStatus::Equal {
-                ctx.summary.files_equal += 1;
-            } else {
-                ctx.summary.files_changed += 1;
-            }
-            return Ok(node);
+            return Some(node);
         }
+        None
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn compare_files(
+        &self,
+        left: &Path,
+        right: &Path,
+        left_meta: &fs::Metadata,
+        right_meta: &fs::Metadata,
+        label: &str,
+        depth: usize,
+        ctx: &mut Ctx,
+    ) -> Result<DiffNode> {
+        let hint = left
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let right_name = right
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let limit = self.options.max_file_bytes;
+
+        // Files above the limit still get the path-based special comparators
+        // before their summary-only streaming check.
         if left_meta.len() > limit || right_meta.len() > limit {
+            let left_kind = detect_file(left);
+            let right_kind = detect_file(right);
+            let kind = effective_kind(left_kind, right_kind);
+            warn_type_mismatch(label, left_kind, right_kind, ctx);
+            if let Some(node) =
+                self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+            {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
             return self.stream_summary_node(
                 label,
                 left,
@@ -1026,13 +1381,76 @@ impl DiffEngine {
             );
         }
 
+        let input_bytes = left_meta.len().saturating_add(right_meta.len());
+        let large_zip = input_bytes >= 8 * 1024 * 1024
+            && extension_kind(&hint) == Some(FileKind::Zip)
+            && extension_kind(&right_name) == Some(FileKind::Zip);
+        let large_tar = input_bytes >= 8 * 1024 * 1024
+            && hint.to_ascii_lowercase().ends_with(".tar")
+            && right_name.to_ascii_lowercase().ends_with(".tar");
+        // Preserve the byte-identical shortcut (and its single-file summary)
+        // for equal archives before entering the file-backed stream readers.
+        // The extra sequential check only runs when both files have the same
+        // length; different-length archives skip it entirely.
+        if (large_zip || large_tar)
+            && left_meta.len() == right_meta.len()
+            && files_byte_identical(left, right)?
+        {
+            let left_kind = extension_kind(&hint).unwrap_or(FileKind::Unknown);
+            let right_kind = extension_kind(&right_name).unwrap_or(FileKind::Unknown);
+            let kind = effective_kind(left_kind, right_kind);
+            let node = equal_node(label, kind, "files are byte-identical");
+            record_file_result(&node, ctx);
+            return Ok(node);
+        }
+        // Large ZIP/APK/JAR inputs are compared directly from file-backed
+        // archives: central-directory metadata and changed entries are read on
+        // demand instead of materializing both archives in memory.
+        if large_zip
+            && let Some(node) = self.try_compare_zip_files(left, right, label, depth, ctx)?
+        {
+            record_file_result(&node, ctx);
+            return Ok(node);
+        }
+
+        // Large plain TAR archives are compared through file-backed entry
+        // ranges, avoiding loading both archives into memory at once.
+        if large_tar
+            && let Some(node) = self.try_compare_tar_files(left, right, label, depth, ctx)?
+        {
+            record_file_result(&node, ctx);
+            return Ok(node);
+        }
+
+        // Large plain UTF-8 text files are compared through a bounded window:
+        // only the changed middle plus context is materialized, instead of
+        // keeping both complete files in memory.
+        if input_bytes >= 8 * 1024 * 1024
+            && extension_kind(&hint) == Some(FileKind::Text)
+            && extension_kind(&right_name) == Some(FileKind::Text)
+            && self.options.mode == DiffMode::Text
+            && !self.options.ignore_comments
+            && !self.options.ignore_whitespace
+            && !self.options.ignore_case
+            && let Some(window) = text_stream::try_text_window(
+                left,
+                right,
+                left_meta.len(),
+                right_meta.len(),
+                self.options.context,
+            )?
+        {
+            let node = self.compare_text_window(label, window, ctx);
+            record_file_result(&node, ctx);
+            return Ok(node);
+        }
+
         // The file may grow between the metadata check above and this read, so
         // the read itself is bounded (TOCTOU) and re-checked against the limit.
         // Bounded scheduler: acquire the in-flight footprint (left + right
         // file size) before the contents are materialized and release it when
         // the node is built, so the parallel work set stays inside
         // `max_inflight_bytes` no matter how many workers there are.
-        let input_bytes = left_meta.len().saturating_add(right_meta.len());
         let file_progress = depth == 0
             && input_bytes >= 2 * 1024 * 1024
             && self.progress.as_ref().is_some_and(ProgressHandle::enabled);
@@ -1050,7 +1468,7 @@ impl DiffEngine {
                 input_bytes,
             )?
         } else {
-            read_file_bounded(left, limit)?
+            read_file_bounded_hint(left, limit, Some(left_meta.len()))?
         };
         let right_bytes = if file_progress {
             read_file_bounded_with_progress(
@@ -1061,10 +1479,24 @@ impl DiffEngine {
                 input_bytes,
             )?
         } else {
-            read_file_bounded(right, limit)?
+            read_file_bounded_hint(right, limit, Some(right_meta.len()))?
         };
+
+        // Detect from the bytes already in memory instead of opening both
+        // files a second time just to sniff a 4 KiB header.
+        let left_kind = detect_header_bytes(&hint, &left_bytes);
+        let right_kind = detect_header_bytes(&right_name, &right_bytes);
+        let kind = effective_kind(left_kind, right_kind);
+        warn_type_mismatch(label, left_kind, right_kind, ctx);
+
         if left_bytes.len() as u64 > limit || right_bytes.len() as u64 > limit {
             drop(permit);
+            if let Some(node) =
+                self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+            {
+                record_file_result(&node, ctx);
+                return Ok(node);
+            }
             return self.stream_summary_node(
                 label,
                 left,
@@ -1076,14 +1508,21 @@ impl DiffEngine {
             );
         }
 
-        ctx.summary.files_compared += 1;
+        if let Some(node) =
+            self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
+        {
+            record_file_result(&node, ctx);
+            return Ok(node);
+        }
+
         if file_progress && let Some(progress) = &self.progress {
             progress.set_message(&format!("Analyzing {}", display_label(&hint)));
         }
 
         if left_bytes == right_bytes && self.options.pdf_visual.is_none() {
-            ctx.summary.files_equal += 1;
-            return Ok(equal_node(label, kind, "files are byte-identical"));
+            let node = equal_node(label, kind, "files are byte-identical");
+            record_file_result(&node, ctx);
+            return Ok(node);
         }
 
         // Containers keep their input buffer alive while expanding nested
@@ -1109,11 +1548,7 @@ impl DiffEngine {
         if kind == FileKind::Pdf {
             self.attach_pdf_visual(&mut node, left, right, label, ctx);
         }
-        if node.status == DiffStatus::Equal {
-            ctx.summary.files_equal += 1;
-        } else {
-            ctx.summary.files_changed += 1;
-        }
+        record_file_result(&node, ctx);
         Ok(node)
     }
 
@@ -1697,6 +2132,15 @@ impl DiffEngine {
         kind: FileKind,
         ctx: &mut Ctx,
     ) -> DiffNode {
+        // Valid UTF-8 is by far the common case and does not need an owned
+        // decode copy of both files just to diff them.
+        if let (Ok(left_text), Ok(right_text)) =
+            (std::str::from_utf8(left), std::str::from_utf8(right))
+        {
+            return self.compare_text_strings(
+                label, left_text, right_text, "UTF-8", "UTF-8", format, kind, ctx,
+            );
+        }
         let left_decoded = text::decode_text(left);
         let right_decoded = text::decode_text(right);
         self.compare_text_strings(
@@ -1744,7 +2188,48 @@ impl DiffEngine {
         diff.format = format.to_string();
         diff.encoding_left = encoding_left.to_string();
         diff.encoding_right = encoding_right.to_string();
+        self.finish_text_diff(label, diff, ctx)
+    }
 
+    fn compare_text_window(
+        &self,
+        label: &str,
+        window: text_stream::TextWindow,
+        ctx: &mut Ctx,
+    ) -> DiffNode {
+        let mut diff = text::compare_text_options(
+            &window.left_middle,
+            &window.right_middle,
+            self.options.context,
+            self.options.max_hunks,
+            false,
+            false,
+        );
+        diff.format = "text".to_string();
+        diff.encoding_left = "UTF-8".to_string();
+        diff.encoding_right = "UTF-8".to_string();
+        diff.left_lines = window.left_lines;
+        diff.right_lines = window.right_lines;
+        diff.left_final_newline = window.left_final_newline;
+        diff.right_final_newline = window.right_final_newline;
+        diff.byte_difference_ratio = window.byte_difference_ratio;
+        let offset = window.middle_start_line;
+        for hunk in &mut diff.hunks {
+            hunk.old_start += offset;
+            hunk.new_start += offset;
+            for line in &mut hunk.lines {
+                if let Some(line_number) = line.old_lineno.as_mut() {
+                    *line_number += offset;
+                }
+                if let Some(line_number) = line.new_lineno.as_mut() {
+                    *line_number += offset;
+                }
+            }
+        }
+        self.finish_text_diff(label, diff, ctx)
+    }
+
+    fn finish_text_diff(&self, label: &str, diff: TextDiff, ctx: &mut Ctx) -> DiffNode {
         ctx.summary.lines_added += diff.added_lines;
         ctx.summary.lines_removed += diff.removed_lines;
 
@@ -1772,6 +2257,9 @@ impl DiffEngine {
         right_kind: FileKind,
         ctx: &mut Ctx,
     ) -> DiffNode {
+        // Parsing both sides is independent and allocation-heavy for large JSON
+        // trees; run them in parallel using the active comparison pool.
+
         let format = if left_kind == right_kind {
             structured_format(left_kind, hint)
         } else {
@@ -1781,10 +2269,11 @@ impl DiffEngine {
                 structured::format_label(right_kind)
             )
         };
-        match (
-            structured::parse_structured(left_kind, left),
-            structured::parse_structured(right_kind, right),
-        ) {
+        let (left_result, right_result) = rayon::join(
+            || structured::parse_structured(left_kind, left),
+            || structured::parse_structured(right_kind, right),
+        );
+        match (left_result, right_result) {
             (Ok(left_value), Ok(right_value)) => {
                 let openapi = structured::looks_like_openapi(&left_value)
                     && structured::looks_like_openapi(&right_value);
@@ -2720,10 +3209,7 @@ impl DiffEngine {
                 }
             }
         }
-        match (
-            image::load_from_memory(left),
-            image::load_from_memory(right),
-        ) {
+        match (decode_image_bounded(left), decode_image_bounded(right)) {
             (Ok(left_image), Ok(right_image)) => {
                 let diff = image_diff::compare_images(
                     &left_image,
@@ -2742,9 +3228,13 @@ impl DiffEngine {
                     detail_truncated,
                 )
             }
-            _ => {
+            (left_result, right_result) => {
+                let reason = left_result
+                    .err()
+                    .or_else(|| right_result.err())
+                    .unwrap_or_else(|| "unsupported image".to_string());
                 ctx.warn(format!(
-                    "{}: could not decode image; falling back to binary",
+                    "{}: could not decode image ({reason}); falling back to binary",
                     display_label(label)
                 ));
                 self.compare_binary_bytes(label, left, right, ctx)
@@ -2759,7 +3249,8 @@ impl DiffEngine {
         right: &[u8],
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
-        match (arsc::parse(left), arsc::parse(right)) {
+        let (left_result, right_result) = rayon::join(|| arsc::parse(left), || arsc::parse(right));
+        match (left_result, right_result) {
             (Ok(left), Ok(right)) => {
                 let diff = structured::compare_values(
                     "arsc",
@@ -3082,8 +3573,18 @@ impl DiffEngine {
                 });
                 match (left_files.get(key), right_path) {
                     (Some(left_path), Some(right_path)) => {
-                        let mut node =
-                            self.compare_paths(left_path, right_path, key, depth + 1, local)?;
+                        let mut node = match self.compare_small_regular_files(
+                            left_path,
+                            right_path,
+                            key,
+                            depth + 1,
+                            local,
+                        )? {
+                            Some(node) => node,
+                            None => {
+                                self.compare_paths(left_path, right_path, key, depth + 1, local)?
+                            }
+                        };
                         let was_equal = node.status == DiffStatus::Equal;
                         if let Some(renamed) = renames.get(key) {
                             node.label = renamed.clone();
@@ -3169,7 +3670,70 @@ impl DiffEngine {
         label: &str,
         ctx: &mut Ctx,
     ) -> Result<ZipStream<'a>> {
-        let mut archive = ZipArchive::new(std::io::Cursor::new(bytes))?;
+        self.build_zip_stream(
+            ZipReader::Memory(std::io::Cursor::new(bytes)),
+            ZipRawSource::Memory(bytes),
+            label,
+            ctx,
+        )
+    }
+
+    fn open_zip_file_stream(
+        &self,
+        file: fs::File,
+        label: &str,
+        ctx: &mut Ctx,
+    ) -> Result<ZipStream<'static>> {
+        let raw = file
+            .try_clone()
+            .map_err(|error| DiffError::Invalid(format!("zip file clone: {error}")))?;
+        self.build_zip_stream(
+            ZipReader::File(file),
+            ZipRawSource::File(Mutex::new(raw)),
+            label,
+            ctx,
+        )
+    }
+
+    fn try_compare_zip_files(
+        &self,
+        left: &Path,
+        right: &Path,
+        label: &str,
+        depth: usize,
+        ctx: &mut Ctx,
+    ) -> Result<Option<DiffNode>> {
+        let left_file = fs::File::open(left)?;
+        let right_file = fs::File::open(right)?;
+        let mut local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+        let Ok(left_stream) = self.open_zip_file_stream(left_file, label, &mut local) else {
+            return Ok(None);
+        };
+        let Ok(right_stream) = self.open_zip_file_stream(right_file, label, &mut local) else {
+            return Ok(None);
+        };
+        let Ok(node) = self.compare_stream_entries(
+            label,
+            &left_stream,
+            &right_stream,
+            "zip",
+            depth,
+            &mut local,
+        ) else {
+            return Ok(None);
+        };
+        ctx.merge(local);
+        Ok(Some(node))
+    }
+
+    fn build_zip_stream<'a>(
+        &self,
+        reader: ZipReader<'a>,
+        source: ZipRawSource<'a>,
+        label: &str,
+        ctx: &mut Ctx,
+    ) -> Result<ZipStream<'a>> {
+        let mut archive = ZipArchive::new(reader)?;
         let total = archive.len();
         let limit = self.options.max_zip_entries;
         let mut entries = BTreeMap::new();
@@ -3177,15 +3741,19 @@ impl DiffEngine {
             ctx.omit();
         }
         for index in 0..total.min(limit) {
-            let (name, size, compressed_size, is_lzma, is_dir) = {
+            let (name, size, compressed_size, data_start, compression, encrypted, is_lzma, is_dir) = {
                 let raw = archive
                     .by_index_raw(index)
                     .map_err(|error| DiffError::Invalid(format!("zip entry #{index}: {error}")))?;
+                let compression = raw.compression();
                 (
                     normalize_archive_path(raw.name()),
                     raw.size(),
                     raw.compressed_size(),
-                    matches!(raw.compression(), zip::CompressionMethod::Lzma),
+                    raw.data_start(),
+                    compression,
+                    raw.encrypted(),
+                    matches!(compression, zip::CompressionMethod::Lzma),
                     raw.is_dir(),
                 )
             };
@@ -3204,6 +3772,9 @@ impl DiffEngine {
                 index,
                 size,
                 compressed_size,
+                data_start,
+                compression,
+                encrypted,
                 is_lzma,
                 is_comment: false,
             };
@@ -3237,12 +3808,16 @@ impl DiffEngine {
                     index: 0,
                     size: comment.len() as u64,
                     compressed_size: comment.len() as u64,
+                    data_start: 0,
+                    compression: zip::CompressionMethod::Stored,
+                    encrypted: false,
                     is_lzma: false,
                     is_comment: true,
                 },
             );
         }
         Ok(ZipStream {
+            source,
             archive: Mutex::new(archive),
             entries,
             comment,
@@ -3380,53 +3955,83 @@ impl DiffEngine {
                         pending.push(key.clone());
                         continue;
                     }
-                    let entry_progress =
-                        self.entry_progress(key, left_size.saturating_add(right_size));
-                    let left_data = left.read_with_progress(
-                        key,
-                        ctx,
-                        entry_progress.as_ref().map(EntryProgress::handle),
-                    )?;
-                    let right_data = right.read_with_progress(
-                        right_key,
-                        ctx,
-                        entry_progress.as_ref().map(EntryProgress::handle),
-                    )?;
-                    match (left_data, right_data) {
-                        (Some(left_data), Some(right_data)) => {
-                            if left_data == right_data {
-                                let node = self.compare_archive_pair(
-                                    key,
-                                    &left_data,
-                                    &right_data,
-                                    renames.get(key).map(String::as_str),
-                                    depth,
-                                    ctx,
-                                )?;
+                    let total_size = left_size.saturating_add(right_size);
+                    let entry_progress = self.entry_progress(key, total_size);
+                    let kind_hint = extension_kind(key);
+                    let fast_equal = !renames.contains_key(key)
+                        && !is_arsc_name(key)
+                        && kind_hint.is_some_and(|kind| {
+                            !(kind == FileKind::Executable
+                                && self
+                                    .options
+                                    .decompile
+                                    .as_ref()
+                                    .is_some_and(|options| options.allow_native))
+                        });
+                    let representation = if fast_equal {
+                        left.equal_without_materializing(key, right, right_key)
+                    } else {
+                        None
+                    };
+                    match representation {
+                        Some(equal) if equal => {
+                            if let Some(progress) = &entry_progress {
+                                progress.handle().add_entry_bytes(total_size);
+                            }
+                            if let Some(kind) = kind_hint {
+                                let node = self.equal_archive_pair(key, kind, ctx);
                                 nodes.insert(key.clone(), node);
-                            } else {
-                                pending.push(key.clone());
                             }
                         }
-                        (Some(left_data), None) => {
-                            let node = self.one_sided_archive_node(
+                        Some(_) => pending.push(key.clone()),
+                        None => {
+                            let left_data = left.read_with_progress(
                                 key,
-                                PresenceSide::LeftOnly,
-                                &left_data,
                                 ctx,
-                            );
-                            nodes.insert(key.clone(), node);
-                        }
-                        (None, Some(right_data)) => {
-                            let node = self.one_sided_archive_node(
-                                key,
-                                PresenceSide::RightOnly,
-                                &right_data,
+                                entry_progress.as_ref().map(EntryProgress::handle),
+                            )?;
+                            let right_data = right.read_with_progress(
+                                right_key,
                                 ctx,
-                            );
-                            nodes.insert(key.clone(), node);
+                                entry_progress.as_ref().map(EntryProgress::handle),
+                            )?;
+                            match (left_data, right_data) {
+                                (Some(left_data), Some(right_data)) => {
+                                    if left_data == right_data {
+                                        let node = self.compare_archive_pair(
+                                            key,
+                                            &left_data,
+                                            &right_data,
+                                            renames.get(key).map(String::as_str),
+                                            depth,
+                                            ctx,
+                                        )?;
+                                        nodes.insert(key.clone(), node);
+                                    } else {
+                                        pending.push(key.clone());
+                                    }
+                                }
+                                (Some(left_data), None) => {
+                                    let node = self.one_sided_archive_node(
+                                        key,
+                                        PresenceSide::LeftOnly,
+                                        &left_data,
+                                        ctx,
+                                    );
+                                    nodes.insert(key.clone(), node);
+                                }
+                                (None, Some(right_data)) => {
+                                    let node = self.one_sided_archive_node(
+                                        key,
+                                        PresenceSide::RightOnly,
+                                        &right_data,
+                                        ctx,
+                                    );
+                                    nodes.insert(key.clone(), node);
+                                }
+                                (None, None) => {}
+                            }
                         }
-                        (None, None) => {}
                     }
                 }
                 (Some(_), None) => {
@@ -3787,23 +4392,23 @@ impl DiffEngine {
     ) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut cabinet = cab::Cabinet::new(std::io::Cursor::new(bytes))
             .map_err(|error| DiffError::Invalid(format!("cab: {error}")))?;
-        let mut names: Vec<String> = cabinet
-            .folder_entries()
-            .flat_map(|folder| {
-                folder
-                    .file_entries()
-                    .map(|file| file.name().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if names.len() > self.options.max_zip_entries {
+        let limit = self.options.max_zip_entries;
+        let mut names = Vec::new();
+        let mut truncated = false;
+        'folders: for folder in cabinet.folder_entries() {
+            for file in folder.file_entries() {
+                if names.len() >= limit {
+                    truncated = true;
+                    break 'folders;
+                }
+                names.push(file.name().to_string());
+            }
+        }
+        if truncated {
             ctx.warn(format!(
-                "{}: cab entry limit reached ({} > {})",
-                display_label(label),
-                names.len(),
-                self.options.max_zip_entries
+                "{}: cab entry limit ({limit}) reached; some entries were skipped",
+                display_label(label)
             ));
-            names.truncate(self.options.max_zip_entries);
             ctx.omit();
         }
         let mut entries = BTreeMap::new();
@@ -4297,7 +4902,7 @@ impl DiffEngine {
             entries.insert(entry.name, SliceEntryMeta { data, size });
         }
         Ok(SliceStream {
-            bytes,
+            source: SliceSource::Memory(bytes),
             entries,
             charged: Mutex::new(BTreeSet::new()),
             stamps: Mutex::new(BTreeMap::new()),
@@ -4569,7 +5174,7 @@ impl DiffEngine {
             );
         }
         Ok(SliceStream {
-            bytes,
+            source: SliceSource::Memory(bytes),
             entries,
             charged: Mutex::new(BTreeSet::new()),
             stamps: Mutex::new(BTreeMap::new()),
@@ -4628,10 +5233,46 @@ impl DiffEngine {
         label: &str,
         ctx: &mut Ctx,
     ) -> Result<SliceStream<'a>> {
-        let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
+        self.build_tar_stream(
+            std::io::Cursor::new(bytes),
+            SliceSource::Memory(bytes),
+            bytes.len() as u64,
+            label,
+            ctx,
+        )
+    }
+
+    fn open_tar_file_stream(
+        &self,
+        file: fs::File,
+        label: &str,
+        ctx: &mut Ctx,
+    ) -> Result<SliceStream<'static>> {
+        let length = file.metadata()?.len();
+        let raw = file
+            .try_clone()
+            .map_err(|error| DiffError::Invalid(format!("tar file clone: {error}")))?;
+        self.build_tar_stream(
+            file,
+            SliceSource::File(Mutex::new(SliceFileCache::new(raw))),
+            length,
+            label,
+            ctx,
+        )
+    }
+
+    fn build_tar_stream<'a, R: Read + Seek>(
+        &self,
+        reader: R,
+        source: SliceSource<'a>,
+        archive_length: u64,
+        label: &str,
+        ctx: &mut Ctx,
+    ) -> Result<SliceStream<'a>> {
+        let mut archive = tar::Archive::new(reader);
         let mut entries = BTreeMap::new();
         let mut count = 0usize;
-        for entry in archive.entries()? {
+        for entry in archive.entries_with_seek()? {
             let mut entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -4726,14 +5367,16 @@ impl DiffEngine {
                 );
                 continue;
             }
-            let offset = entry.raw_file_position() as usize;
+            let offset = usize::try_from(entry.raw_file_position()).map_err(|_| {
+                DiffError::Invalid("tar: entry payload offset does not fit in memory".into())
+            })?;
             let size = usize::try_from(size).map_err(|_| {
                 DiffError::Invalid("tar: entry payload size does not fit in memory".into())
             })?;
             let end = offset
                 .checked_add(size)
                 .ok_or_else(|| DiffError::Invalid("tar: entry payload offset overflow".into()))?;
-            if end > bytes.len() {
+            if u64::try_from(end).map_or(true, |end| end > archive_length) {
                 return Err(DiffError::Invalid(
                     "tar: entry payload exceeds archive size".into(),
                 ));
@@ -4747,7 +5390,7 @@ impl DiffEngine {
             );
         }
         Ok(SliceStream {
-            bytes,
+            source,
             entries,
             charged: Mutex::new(BTreeSet::new()),
             stamps: Mutex::new(BTreeMap::new()),
@@ -4755,6 +5398,54 @@ impl DiffEngine {
             max_file_bytes: self.options.max_file_bytes,
             label: label.to_string(),
         })
+    }
+
+    fn try_compare_tar_files(
+        &self,
+        left: &Path,
+        right: &Path,
+        label: &str,
+        depth: usize,
+        ctx: &mut Ctx,
+    ) -> Result<Option<DiffNode>> {
+        let mut left_file = fs::File::open(left)?;
+        let mut right_file = fs::File::open(right)?;
+        let mut left_header = [0u8; 512];
+        let mut right_header = [0u8; 512];
+        if left_file.read_exact(&mut left_header).is_err()
+            || right_file.read_exact(&mut right_header).is_err()
+        {
+            return Ok(None);
+        }
+        left_file.seek(SeekFrom::Start(0))?;
+        right_file.seek(SeekFrom::Start(0))?;
+        if &left_header[257..262] != b"ustar" || &right_header[257..262] != b"ustar" {
+            return Ok(None);
+        }
+        let mut local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
+        let Ok(left_stream) = self.open_tar_file_stream(left_file, label, &mut local) else {
+            return Ok(None);
+        };
+        let Ok(right_stream) = self.open_tar_file_stream(right_file, label, &mut local) else {
+            return Ok(None);
+        };
+        let Ok(node) = self.compare_stream_entries(
+            label,
+            &left_stream,
+            &right_stream,
+            "tar",
+            depth,
+            &mut local,
+        ) else {
+            return Ok(None);
+        };
+        ctx.merge(local);
+        Ok(Some(node))
+    }
+    fn equal_archive_pair(&self, key: &str, kind: FileKind, ctx: &mut Ctx) -> DiffNode {
+        let node = equal_node(key, kind, "contents are byte-identical");
+        record_file_result(&node, ctx);
+        node
     }
 
     fn compare_archive_pair(
@@ -4783,6 +5474,26 @@ impl DiffEngine {
                 ctx.summary.files_changed += 1;
             }
             return Ok(node);
+        }
+        if left_data == right_data {
+            let kind = detect_bytes(key, left_data);
+            let needs_decompile = self
+                .options
+                .decompile
+                .as_ref()
+                .is_some_and(|options| options.allow_native)
+                && kind == FileKind::Executable;
+            if !needs_decompile {
+                let mut node = self.equal_archive_pair(key, kind, ctx);
+                if let Some(renamed) = renamed_from {
+                    node.label = renamed.to_string();
+                    node.renamed_from = Some(key.to_string());
+                    node.status = DiffStatus::Different;
+                    ctx.summary.files_equal = ctx.summary.files_equal.saturating_sub(1);
+                    ctx.summary.files_changed += 1;
+                }
+                return Ok(node);
+            }
         }
         let left_kind = detect_bytes(key, left_data);
         let right_kind = detect_bytes(key, right_data);
@@ -6240,10 +6951,23 @@ fn read_bounded<R: std::io::Read>(
 
 /// Bounded file read: even if the file grows after its metadata was checked,
 /// at most `limit + 1` bytes are materialized (TOCTOU).
-fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn read_file_bounded_hint(path: &Path, limit: u64, known_size: Option<u64>) -> Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    read_bounded(&mut file, limit, &mut bytes)?;
+    let cap = limit.saturating_add(1);
+    let hint = known_size
+        .or_else(|| file.metadata().ok().map(|metadata| metadata.len()))
+        .map(|length| length.min(cap))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
+    let mut limited = (&mut file).take(cap);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = limited.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
     Ok(bytes)
 }
 
@@ -6255,8 +6979,12 @@ fn read_file_bounded_with_progress(
     total: u64,
 ) -> Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
     let cap = limit.saturating_add(1);
+    let hint = file
+        .metadata()
+        .map(|metadata| metadata.len().min(cap))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let remaining = cap.saturating_sub(bytes.len() as u64);
@@ -6518,6 +7246,53 @@ fn display_label(label: &str) -> &str {
     if label.is_empty() { "<root>" } else { label }
 }
 
+/// Decode an image while refusing attacker-declared dimensions that would make
+/// the pixel compare loop or region grid allocate excessive memory. Oversized
+/// images fall back to the byte comparison instead of exhausting the process.
+fn decode_image_bounded(bytes: &[u8]) -> std::result::Result<image::DynamicImage, String> {
+    const MAX_IMAGE_SIDE: u32 = 65_535;
+    const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|error| error.to_string())?;
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_SIDE
+        || height > MAX_IMAGE_SIDE
+        || u64::from(width).saturating_mul(u64::from(height)) > MAX_IMAGE_PIXELS
+    {
+        return Err(format!(
+            "image dimensions {width}x{height} exceed the {MAX_IMAGE_PIXELS} pixel safety limit"
+        ));
+    }
+    image::load_from_memory(bytes).map_err(|error| error.to_string())
+}
+
+fn warn_type_mismatch(label: &str, left_kind: FileKind, right_kind: FileKind, ctx: &mut Ctx) {
+    if left_kind != right_kind && !(left_kind.is_textual() && right_kind.is_textual()) {
+        let kind = effective_kind(left_kind, right_kind);
+        ctx.warn(format!(
+            "{}: type mismatch ({} vs {}), comparing as {}",
+            display_label(label),
+            left_kind.label(),
+            right_kind.label(),
+            kind.label()
+        ));
+    }
+}
+
+fn record_file_result(node: &DiffNode, ctx: &mut Ctx) {
+    ctx.summary.files_compared += 1;
+    if node.status == DiffStatus::Equal {
+        ctx.summary.files_equal += 1;
+    } else {
+        ctx.summary.files_changed += 1;
+    }
+}
+
 fn audio_tags(file: &lofty::file::TaggedFile) -> BTreeMap<String, String> {
     use lofty::file::TaggedFileExt;
     let mut tags = BTreeMap::new();
@@ -6708,6 +7483,23 @@ fn compare_streams(left: &Path, right: &Path) -> Result<StreamCompare> {
         differing_bytes,
         first_difference,
     })
+}
+
+fn files_byte_identical(left: &Path, right: &Path) -> Result<bool> {
+    let mut left_reader = fs::File::open(left)?;
+    let mut right_reader = fs::File::open(right)?;
+    let mut left_buffer = [0u8; 64 * 1024];
+    let mut right_buffer = [0u8; 64 * 1024];
+    loop {
+        let left_read = read_chunk(&mut left_reader, &mut left_buffer)?;
+        let right_read = read_chunk(&mut right_reader, &mut right_buffer)?;
+        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
 }
 
 fn read_chunk<R: Read>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<usize> {

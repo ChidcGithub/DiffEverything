@@ -11,6 +11,8 @@ use zip::ZipArchive;
 
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_RTF_GROUP_DEPTH: usize = 4096;
+const MAX_MIME_PARTS: usize = 10_000;
 
 pub fn parse_odt(bytes: &[u8]) -> Result<Value, String> {
     parse_odf(bytes, "odt")
@@ -147,7 +149,8 @@ pub fn parse_rtf(bytes: &[u8]) -> Result<Value, String> {
 /// Parse an RFC 5322 / MIME message into headers, text bodies, attachments and
 /// a recursive part tree.
 pub fn parse_eml(bytes: &[u8]) -> Result<Value, String> {
-    let root = parse_mime_entity(bytes, 0)?;
+    let mut parts_left = MAX_MIME_PARTS;
+    let root = parse_mime_entity(bytes, 0, &mut parts_left)?;
     let mut texts = Vec::new();
     let mut html = Vec::new();
     let mut attachments = Vec::new();
@@ -167,8 +170,15 @@ pub fn parse_eml(bytes: &[u8]) -> Result<Value, String> {
 }
 
 pub(crate) fn unzip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    const MAX_ZIP_ENTRIES: usize = 100_000;
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|error| format!("zip: {error}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "archive contains {} entries; limit is {MAX_ZIP_ENTRIES}",
+            archive.len()
+        ));
+    }
     let mut files = BTreeMap::new();
     let mut total = 0usize;
     for index in 0..archive.len() {
@@ -866,6 +876,11 @@ fn rtf_text(bytes: &[u8]) -> Result<(String, BTreeSet<String>), String> {
     while index < bytes.len() {
         match bytes[index] {
             b'{' => {
+                if stack.len() >= MAX_RTF_GROUP_DEPTH {
+                    return Err(format!(
+                        "RTF: group nesting exceeds {MAX_RTF_GROUP_DEPTH} levels"
+                    ));
+                }
                 flush_rtf_output(
                     &mut output,
                     &mut pending,
@@ -1147,10 +1162,14 @@ fn is_rtf_destination(word: &str) -> bool {
     )
 }
 
-fn parse_mime_entity(data: &[u8], depth: usize) -> Result<Value, String> {
+fn parse_mime_entity(data: &[u8], depth: usize, parts_left: &mut usize) -> Result<Value, String> {
     if depth > 32 {
         return Err("eml: MIME nesting too deep".to_string());
     }
+    if *parts_left == 0 {
+        return Err(format!("eml: part count exceeds {MAX_MIME_PARTS}"));
+    }
+    *parts_left -= 1;
     let (header_block, body) = split_headers(data);
     let headers = parse_headers(header_block);
     let (content_type, params) = headers
@@ -1195,7 +1214,7 @@ fn parse_mime_entity(data: &[u8], depth: usize) -> Result<Value, String> {
             if piece.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            children.push(parse_mime_entity(piece, depth + 1)?);
+            children.push(parse_mime_entity(piece, depth + 1, parts_left)?);
         }
         part.insert("parts".to_string(), Value::Array(children));
         return Ok(Value::Object(part));

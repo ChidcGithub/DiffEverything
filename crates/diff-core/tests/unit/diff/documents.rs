@@ -104,6 +104,25 @@ fn table(path: &str, text: &str) -> ParsedTableRows {
 }
 
 #[test]
+fn bounds_pdf_operand_array_recursion() {
+    let mut nested = lopdf::Object::String(b"deep".to_vec(), lopdf::StringFormat::Literal);
+    for _ in 0..PDF_MAX_OPERAND_DEPTH + 10 {
+        nested = lopdf::Object::Array(vec![nested]);
+    }
+    let mut text = String::new();
+    decode_pdf_text_operands(&mut text, &PdfFontDecoder::Windows1252, &[nested], 0);
+    assert!(text.trim().is_empty(), "{text:?}");
+
+    let shallow = lopdf::Object::Array(vec![lopdf::Object::String(
+        b"ok".to_vec(),
+        lopdf::StringFormat::Literal,
+    )]);
+    let mut text = String::new();
+    decode_pdf_text_operands(&mut text, &PdfFontDecoder::Windows1252, &[shallow], 0);
+    assert!(text.contains("ok"), "{text:?}");
+}
+
+#[test]
 fn docx_tables_align_by_content_instead_of_index() {
     let left = vec![table("body/tbl[1]", "old"), table("body/tbl[2]", "stable")];
     let right = vec![

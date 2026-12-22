@@ -189,6 +189,154 @@ fn empty_files_are_equal() {
 }
 
 #[test]
+fn large_utf8_text_streams_with_original_line_numbers() {
+    let dir = tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..60_000 {
+        let line =
+            format!("record-{index:05} payload=0123456789abcdef0123456789abcdef0123456789abcdef\n");
+        left.push_str(&line);
+        if index == 30_000 {
+            right.push_str("record-30000 CHANGED\n");
+        } else {
+            right.push_str(&line);
+        }
+    }
+    assert!(left.len() + right.len() > 8 * 1024 * 1024);
+    fs::write(&left_path, &left).unwrap();
+    fs::write(&right_path, &right).unwrap();
+
+    let report = DiffEngine::new(DiffOptions::default())
+        .compare(&left_path, &right_path)
+        .unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    match report.root.body {
+        DiffBody::Text(diff) => {
+            assert_eq!(diff.added_lines, 1);
+            assert_eq!(diff.removed_lines, 1);
+            assert_eq!(diff.left_lines, 60_000);
+            assert_eq!(diff.right_lines, 60_000);
+            assert_eq!(diff.encoding_left, "UTF-8");
+            assert_eq!(diff.hunks.len(), 1);
+            assert_eq!(diff.hunks[0].old_start, 29_998);
+            assert!(
+                diff.hunks[0].lines.iter().any(|line| {
+                    line.old_lineno == Some(30_001) && line.text.contains("payload=")
+                })
+            );
+            assert!(diff.hunks[0].lines.iter().any(|line| {
+                line.new_lineno == Some(30_001) && line.text == "record-30000 CHANGED"
+            }));
+        }
+        other => panic!("expected text diff, got {other:?}"),
+    }
+}
+
+#[test]
+fn zip_raw_shortcut_compares_equal_content_with_different_compression() {
+    let dir = tempdir().unwrap();
+    let left = dir.path().join("left.zip");
+    let right = dir.path().join("right.zip");
+    let content = b"same payload across compression choices\n".repeat(64);
+    let stored = zip_bytes(&[("a.txt", content.as_slice())]);
+    let deflated = zip_bytes_with_method(
+        &[("a.txt", content.as_slice())],
+        zip::CompressionMethod::Deflated,
+    );
+    assert_ne!(stored, deflated);
+    fs::write(&left, stored).unwrap();
+    fs::write(&right, deflated).unwrap();
+
+    let report = DiffEngine::new(DiffOptions::default())
+        .compare(&left, &right)
+        .unwrap();
+    assert_eq!(report.status, DiffStatus::Equal);
+    assert_eq!(report.summary.files_compared, 2);
+    assert_eq!(report.summary.files_equal, 2);
+}
+
+#[test]
+fn large_plain_tar_files_compare_through_file_backed_ranges() {
+    let dir = tempdir().unwrap();
+    let left = dir.path().join("left.tar");
+    let right = dir.path().join("right.tar");
+    let payload = vec![0x58u8; 5_000];
+    let mut left_entries = Vec::new();
+    for index in 0..900 {
+        left_entries.push((format!("dir/{index:04}.bin"), {
+            let mut data = payload.clone();
+            data[0] = index as u8;
+            data
+        }));
+    }
+    let mut right_entries = left_entries.clone();
+    right_entries[450].1[100] = 0x59;
+    let left_bytes = tar_bytes(&left_entries);
+    let right_bytes = tar_bytes(&right_entries);
+    assert!(left_bytes.len() + right_bytes.len() > 8 * 1024 * 1024);
+    fs::write(&left, left_bytes).unwrap();
+    fs::write(&right, right_bytes).unwrap();
+
+    let report = DiffEngine::new(options! {
+        max_zip_entries: 2_000
+    })
+    .compare(&left, &right)
+    .unwrap();
+    let DiffBody::Archive(archive) = &report.root.body else {
+        panic!("expected archive diff, got {:?}", report.root.body);
+    };
+    assert_eq!(archive.format, "tar");
+    assert_eq!(archive.total_entries, 900);
+    assert_eq!(
+        archive
+            .entries
+            .iter()
+            .filter(|entry| entry.status.is_different())
+            .count(),
+        1
+    );
+    assert_eq!(archive.entries[450].label, "dir/0450.bin");
+}
+
+#[test]
+fn tar_entry_metadata_changes_do_not_hide_equal_content() {
+    let dir = tempdir().unwrap();
+    let left = dir.path().join("left.tar");
+    let right = dir.path().join("right.tar");
+    let entries = vec![("a.txt".to_string(), b"same tar content\n".to_vec())];
+    fs::write(&left, tar_bytes_with_mtime(&entries, 1_000)).unwrap();
+    fs::write(&right, tar_bytes_with_mtime(&entries, 2_000)).unwrap();
+
+    let report = DiffEngine::new(DiffOptions::default())
+        .compare(&left, &right)
+        .unwrap();
+    assert_eq!(report.status, DiffStatus::Equal);
+    let DiffBody::Archive(archive) = &report.root.body else {
+        panic!("expected archive diff, got {:?}", report.root.body);
+    };
+    assert_eq!(archive.entries.len(), 1);
+    assert_eq!(archive.entries[0].status, DiffStatus::Equal);
+}
+
+fn tar_bytes_with_mtime(entries: &[(String, Vec<u8>)], mtime: u64) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(mtime);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, data.as_slice())
+            .unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+#[test]
 fn decodes_utf16_text() {
     let dir = tempdir().unwrap();
     let left = dir.path().join("left.txt");
@@ -1116,10 +1264,13 @@ fn gzip_bytes(data: &[u8]) -> Vec<u8> {
 }
 
 fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    zip_bytes_with_method(entries, zip::CompressionMethod::Stored)
+}
+
+fn zip_bytes_with_method(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
     let cursor = std::io::Cursor::new(Vec::new());
     let mut writer = zip::ZipWriter::new(cursor);
-    let options =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let options = zip::write::SimpleFileOptions::default().compression_method(method);
     for (name, data) in entries {
         writer.start_file(*name, options).unwrap();
         writer.write_all(data).unwrap();

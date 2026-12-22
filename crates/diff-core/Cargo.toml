@@ -63,6 +63,7 @@ liblzma.workspace = true
 lofty = "0.24.0"
 lz4_flex.workspace = true
 lzma-rs.workspace = true
+memchr.workspace = true
 lopdf = "0.47.0"
 pdf-extract = { version = "0.12.1", optional = true }
 plist.workspace = true

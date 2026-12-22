@@ -24,6 +24,7 @@ iso9660 = "0.1"
 liblzma = "0.4"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "frame"] }
 lzma-rs = "0.3"
+memchr = "2"
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "gif",

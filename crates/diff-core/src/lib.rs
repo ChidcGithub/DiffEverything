@@ -22,6 +22,7 @@ pub mod render;
 pub mod security;
 pub mod session;
 pub mod sync;
+mod text_stream;
 
 pub use engine::{DiffEngine, DiffOptions};
 pub use error::{DiffError, Result};

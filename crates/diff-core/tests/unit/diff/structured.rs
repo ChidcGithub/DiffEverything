@@ -97,6 +97,27 @@ fn identical_json_has_no_changes() {
 }
 
 #[test]
+fn rejects_deeply_nested_pickle_conversion() {
+    let depth = MAX_STRUCTURED_DEPTH + 44;
+    let mut bytes = vec![0x80, 0x02];
+    bytes.extend(std::iter::repeat_n(0x5d, depth));
+    bytes.extend(std::iter::repeat_n(0x61, depth - 1));
+    bytes.push(0x2e);
+    let error = parse_pickle(&bytes).unwrap_err();
+    assert!(error.contains("Pickle: nesting exceeds"), "{error}");
+}
+
+#[test]
+fn rejects_excessive_yaml_documents() {
+    let mut yaml = String::new();
+    for _ in 0..=MAX_YAML_DOCUMENTS {
+        yaml.push_str("--- 1\n");
+    }
+    let error = parse_yaml(yaml.as_bytes()).unwrap_err();
+    assert!(error.contains("document count"), "{error}");
+}
+
+#[test]
 fn rejects_deeply_nested_xml_and_html() {
     let xml = format!(
         "{}value{}",

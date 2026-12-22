@@ -48,6 +48,19 @@ fn read_header(file: &mut std::fs::File, buffer: &mut [u8]) -> usize {
     total
 }
 
+/// Extension/name hint without reading file contents.
+pub(crate) fn extension_kind(name: &str) -> Option<FileKind> {
+    kind_from_name(&name.to_ascii_lowercase())
+}
+
+/// Detect a file kind from its name and the leading bytes already read by the
+/// engine. Uses the same 4 KiB header window as [`detect_file`] so detection is
+/// identical without opening the file a second time.
+pub(crate) fn detect_header_bytes(name: &str, bytes: &[u8]) -> FileKind {
+    let header = &bytes[..bytes.len().min(DETECT_HEADER_BYTES)];
+    detect_bytes(name, header)
+}
+
 /// Detect a file kind from a name and its leading bytes.
 pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     let lower = name.to_ascii_lowercase();

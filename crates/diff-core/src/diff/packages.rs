@@ -89,7 +89,15 @@ fn parse_squashfs_offset(bytes: &[u8], format: &str, offset: u64) -> Result<Valu
     let mut entries: Vec<(String, Value)> = Vec::new();
     let mut snap_meta = Value::Null;
     for node in FilesystemReaderTrait::files(&reader) {
+        if entries.len() >= MAX_PACKAGE_ENTRIES {
+            return Err(format!(
+                "{format}: filesystem entry count exceeds the {MAX_PACKAGE_ENTRIES} entry limit"
+            ));
+        }
         let path = node.fullpath.to_string_lossy().replace('\\', "/");
+        if path.len() > MAX_FLATPAK_STRING_BYTES * 8 {
+            return Err(format!("{format}: filesystem path is too long"));
+        }
         let header = node.header;
         let mut entry = Map::new();
         entry.insert(

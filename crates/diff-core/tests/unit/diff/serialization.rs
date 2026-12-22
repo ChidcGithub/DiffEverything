@@ -40,6 +40,25 @@ fn top_level_sequences_are_not_arrays() {
 }
 
 #[test]
+fn rejects_declared_lengths_beyond_remaining_input() {
+    let mut cbor = vec![0x9b];
+    cbor.extend_from_slice(&u64::MAX.to_be_bytes());
+    let error = parse_cbor(&cbor).unwrap_err();
+    assert!(
+        error.contains("array length exceeds remaining input"),
+        "{error}"
+    );
+
+    let mut msgpack = vec![0xdd];
+    msgpack.extend_from_slice(&u32::MAX.to_be_bytes());
+    let error = parse_messagepack(&msgpack).unwrap_err();
+    assert!(
+        error.contains("array length exceeds remaining input"),
+        "{error}"
+    );
+}
+
+#[test]
 fn rejects_deeply_nested_serialization_payloads() {
     let mut cbor = vec![0x81; 2_000];
     cbor.push(0x00);

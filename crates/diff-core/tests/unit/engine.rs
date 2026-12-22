@@ -50,6 +50,51 @@ fn cab_entries_respect_the_file_size_limit() {
 }
 
 #[test]
+fn cab_entry_limit_is_enforced_while_collecting_names() {
+    let bytes = fs::read(fixture("cab/old.cab")).unwrap();
+    let mut ctx = Ctx::default();
+    let options = DiffOptions {
+        max_zip_entries: 1,
+        ..DiffOptions::default()
+    };
+    let entries = DiffEngine::new(options)
+        .read_cab_entries(&bytes, "old.cab", &mut ctx)
+        .unwrap();
+    assert!(entries.len() <= 1);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("cab entry limit")),
+        "{:?}",
+        ctx.warnings
+    );
+}
+
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+    bytes
+}
+
+#[test]
+fn image_dimension_guard_rejects_oversized_headers() {
+    let error = decode_image_bounded(&png_header(70_000, 100)).unwrap_err();
+    assert!(error.contains("pixel safety limit"), "{error}");
+
+    let error = decode_image_bounded(&png_header(20_000, 20_000)).unwrap_err();
+    assert!(error.contains("pixel safety limit"), "{error}");
+}
+
+#[test]
 fn zip_lzma_compressed_payload_respects_the_limit() {
     // The `zip` writer cannot produce LZMA entries, so the archive is laid
     // out by hand: a method-14 entry declaring 10 uncompressed bytes but 100

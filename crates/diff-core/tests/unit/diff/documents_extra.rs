@@ -57,6 +57,25 @@ fn decodes_rtf_codepage_specials_tables_and_destinations() {
 }
 
 #[test]
+fn rejects_excessive_rtf_group_nesting() {
+    let input = b"{".repeat(MAX_RTF_GROUP_DEPTH + 1);
+    let error = parse_rtf(&input).unwrap_err();
+    assert!(error.contains("nesting exceeds"), "{error}");
+}
+
+#[test]
+fn rejects_excessive_mime_parts() {
+    let mut message =
+        String::from("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n");
+    for _ in 0..MAX_MIME_PARTS {
+        message.push_str("--b\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+    }
+    message.push_str("--b--\r\n");
+    let error = parse_eml(message.as_bytes()).unwrap_err();
+    assert!(error.contains("part count"), "{error}");
+}
+
+#[test]
 fn parses_basic_eml() {
     let message = "From: a@example.com\r\nTo: b@example.com\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello\r\n";
     let value = parse_eml(message.as_bytes()).unwrap();

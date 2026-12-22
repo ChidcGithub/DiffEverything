@@ -66,6 +66,10 @@ impl CborReader<'_> {
             .map_err(|_| "CBOR: truncated fixed-width field".to_string())
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn argument(&mut self, info: u8) -> Result<Option<u64>, String> {
         Ok(match info {
             0..=23 => Some(u64::from(info)),
@@ -180,6 +184,9 @@ impl CborReader<'_> {
         let mut values = Vec::new();
         match self.argument(info)? {
             Some(len) => {
+                if len > self.remaining() as u64 {
+                    return Err("CBOR: array length exceeds remaining input".to_string());
+                }
                 for _ in 0..len {
                     values.push(self.value(depth)?);
                 }
@@ -205,6 +212,9 @@ impl CborReader<'_> {
             };
         match self.argument(info)? {
             Some(len) => {
+                if len > (self.remaining() / 2) as u64 {
+                    return Err("CBOR: map length exceeds remaining input".to_string());
+                }
                 for _ in 0..len {
                     read_entry(self, &mut entries)?;
                 }
@@ -299,6 +309,10 @@ impl MsgPackReader<'_> {
         self.take(N)?
             .try_into()
             .map_err(|_| "MessagePack: truncated fixed-width field".to_string())
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn byte(&mut self) -> Result<u8, String> {
@@ -426,6 +440,9 @@ impl MsgPackReader<'_> {
     }
 
     fn array(&mut self, len: usize, depth: usize) -> Result<Value, String> {
+        if len > self.remaining() {
+            return Err("MessagePack: array length exceeds remaining input".to_string());
+        }
         let mut values = Vec::with_capacity(len.min(1024));
         for _ in 0..len {
             values.push(self.value(depth)?);
@@ -434,6 +451,9 @@ impl MsgPackReader<'_> {
     }
 
     fn map(&mut self, len: usize, depth: usize) -> Result<Value, String> {
+        if len > self.remaining() / 2 {
+            return Err("MessagePack: map length exceeds remaining input".to_string());
+        }
         let mut entries = Vec::with_capacity(len.min(1024));
         for _ in 0..len {
             let key = self.value(depth)?;

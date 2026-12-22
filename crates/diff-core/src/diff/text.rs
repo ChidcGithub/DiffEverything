@@ -1,5 +1,6 @@
 use crate::model::{InlineSpan, LineEnding, TextDiff, TextHunk, TextLine, TextTag};
 use similar::{Algorithm, ChangeTag, TextDiff as SimilarDiff};
+use std::collections::HashMap;
 
 /// Split text into lines the same way `similar`'s line tokenizer does:
 /// `\r\n`, `\n`, and bare `\r` all terminate a line, and terminators stay
@@ -63,12 +64,42 @@ fn byte_difference_ratio(left: &str, right: &str) -> f64 {
         return 1.0;
     }
     let common = left.len().min(right.len());
-    let mut changed = left.len().abs_diff(right.len()) as f64;
-    for index in 0..common {
-        if left[index] != right[index] {
-            changed += 1.0;
+    let mut changed = left.len().abs_diff(right.len()) as u64;
+    let mut index = 0usize;
+    while index + 8 <= common {
+        let a = u64::from_ne_bytes([
+            left[index],
+            left[index + 1],
+            left[index + 2],
+            left[index + 3],
+            left[index + 4],
+            left[index + 5],
+            left[index + 6],
+            left[index + 7],
+        ]);
+        let b = u64::from_ne_bytes([
+            right[index],
+            right[index + 1],
+            right[index + 2],
+            right[index + 3],
+            right[index + 4],
+            right[index + 5],
+            right[index + 6],
+            right[index + 7],
+        ]);
+        if a != b {
+            let xor = a ^ b;
+            changed += xor.to_ne_bytes().iter().filter(|byte| **byte != 0).count() as u64;
         }
+        index += 8;
     }
+    while index < common {
+        if left[index] != right[index] {
+            changed += 1;
+        }
+        index += 1;
+    }
+    let changed = changed as f64;
     ((changed / left_len + changed / right_len) / 2.0).clamp(0.0, 1.0)
 }
 
@@ -123,6 +154,673 @@ fn normalize_for_compare(text: &str, ignore_whitespace: bool, ignore_case: bool)
     out
 }
 
+fn common_prefix_bytes(left: &[u8], right: &[u8]) -> usize {
+    let max = left.len().min(right.len());
+    let mut index = 0usize;
+    while index + 64 <= max {
+        if left[index..index + 64] != right[index..index + 64] {
+            break;
+        }
+        index += 64;
+    }
+    while index < max && left[index] == right[index] {
+        index += 1;
+    }
+    index
+}
+
+fn common_suffix_bytes(left: &[u8], right: &[u8]) -> usize {
+    let max = left.len().min(right.len());
+    let mut matched = 0usize;
+    while matched + 64 <= max {
+        let left_end = left.len() - matched;
+        let right_end = right.len() - matched;
+        if left[left_end - 64..left_end] != right[right_end - 64..right_end] {
+            break;
+        }
+        matched += 64;
+    }
+    while matched < max && left[left.len() - 1 - matched] == right[right.len() - 1 - matched] {
+        matched += 1;
+    }
+    matched
+}
+
+fn count_lines(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[index..]) else {
+            break;
+        };
+        let terminator = index + offset;
+        index = if bytes[terminator] == b'\r'
+            && terminator + 1 < bytes.len()
+            && bytes[terminator + 1] == b'\n'
+        {
+            terminator + 2
+        } else {
+            terminator + 1
+        };
+        count += 1;
+    }
+    if index < bytes.len() {
+        count += 1;
+    }
+    count
+}
+
+fn is_line_boundary(bytes: &[u8], position: usize) -> bool {
+    if position == 0 || position >= bytes.len() {
+        return true;
+    }
+    match bytes[position - 1] {
+        b'\n' => true,
+        b'\r' => bytes[position] != b'\n',
+        _ => false,
+    }
+}
+
+fn is_line_start(bytes: &[u8], position: usize) -> bool {
+    position == 0 || (position < bytes.len() && is_line_boundary(bytes, position))
+}
+
+fn line_start_before_index(bytes: &[u8], index: usize) -> usize {
+    let search = &bytes[..index.min(bytes.len())];
+    memchr::memrchr2(b'\r', b'\n', search)
+        .map(|position| position + 1)
+        .unwrap_or(0)
+}
+
+fn previous_line_start(bytes: &[u8], end: usize) -> usize {
+    if end == 0 {
+        return 0;
+    }
+    let mut content_end = end;
+    if bytes[content_end - 1] == b'\n' {
+        content_end -= 1;
+        if content_end > 0 && bytes[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+    } else if bytes[content_end - 1] == b'\r' {
+        content_end -= 1;
+    }
+    line_start_before_index(bytes, content_end)
+}
+
+fn advance_lines(bytes: &[u8], mut position: usize, lines: usize) -> usize {
+    for _ in 0..lines {
+        if position >= bytes.len() {
+            return bytes.len();
+        }
+        let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[position..]) else {
+            return bytes.len();
+        };
+        let terminator = position + offset;
+        position = if bytes[terminator] == b'\r'
+            && terminator + 1 < bytes.len()
+            && bytes[terminator + 1] == b'\n'
+        {
+            terminator + 2
+        } else {
+            terminator + 1
+        };
+    }
+    position
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineChange {
+    tag: ChangeTag,
+    old_index: Option<usize>,
+    new_index: Option<usize>,
+}
+
+impl LineChange {
+    fn tag(&self) -> ChangeTag {
+        self.tag
+    }
+
+    fn old_index(&self) -> Option<usize> {
+        self.old_index
+    }
+
+    fn new_index(&self) -> Option<usize> {
+        self.new_index
+    }
+}
+
+fn emit_lines(
+    changes: &mut Vec<LineChange>,
+    tag: ChangeTag,
+    old_start: usize,
+    new_start: usize,
+    len: usize,
+) {
+    match tag {
+        ChangeTag::Equal => {
+            for offset in 0..len {
+                changes.push(LineChange {
+                    tag,
+                    old_index: Some(old_start + offset),
+                    new_index: Some(new_start + offset),
+                });
+            }
+        }
+        ChangeTag::Delete => {
+            for offset in 0..len {
+                changes.push(LineChange {
+                    tag,
+                    old_index: Some(old_start + offset),
+                    new_index: None,
+                });
+            }
+        }
+        ChangeTag::Insert => {
+            for offset in 0..len {
+                changes.push(LineChange {
+                    tag,
+                    old_index: None,
+                    new_index: Some(new_start + offset),
+                });
+            }
+        }
+    }
+}
+
+enum DiffTask {
+    Range(usize, usize, usize, usize),
+    Equal(usize, usize, usize),
+}
+
+fn append_line_diff_ops(
+    changes: &mut Vec<LineChange>,
+    ops: Vec<similar::DiffOp>,
+    old_base: usize,
+    new_base: usize,
+) {
+    for op in ops {
+        match op {
+            similar::DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } => emit_lines(
+                changes,
+                ChangeTag::Equal,
+                old_base + old_index,
+                new_base + new_index,
+                len,
+            ),
+            similar::DiffOp::Delete {
+                old_index, old_len, ..
+            } => emit_lines(changes, ChangeTag::Delete, old_base + old_index, 0, old_len),
+            similar::DiffOp::Insert {
+                new_index, new_len, ..
+            } => emit_lines(changes, ChangeTag::Insert, 0, new_base + new_index, new_len),
+            similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                emit_lines(changes, ChangeTag::Delete, old_base + old_index, 0, old_len);
+                emit_lines(changes, ChangeTag::Insert, 0, new_base + new_index, new_len);
+            }
+        }
+    }
+}
+
+/// Patience diff over already split lines with a bounded fallback. Unlike the
+/// `similar` implementation, anchors are matched with an LIS over lines unique
+/// on both sides, avoiding a Myers pass over every unique line. That keeps
+/// large files with tens of thousands of insertions/deletions near-linear.
+fn fast_line_diff(left: &[&str], right: &[&str]) -> Vec<LineChange> {
+    let mut changes = Vec::with_capacity(left.len().saturating_add(right.len()));
+    let mut stack = vec![DiffTask::Range(0, left.len(), 0, right.len())];
+    while let Some(task) = stack.pop() {
+        match task {
+            DiffTask::Equal(old_start, new_start, len) => {
+                emit_lines(&mut changes, ChangeTag::Equal, old_start, new_start, len);
+            }
+            DiffTask::Range(mut old_lo, old_hi, mut new_lo, new_hi) => {
+                while old_lo < old_hi && new_lo < new_hi && left[old_lo] == right[new_lo] {
+                    changes.push(LineChange {
+                        tag: ChangeTag::Equal,
+                        old_index: Some(old_lo),
+                        new_index: Some(new_lo),
+                    });
+                    old_lo += 1;
+                    new_lo += 1;
+                }
+                let mut old_end = old_hi;
+                let mut new_end = new_hi;
+                while old_end > old_lo
+                    && new_end > new_lo
+                    && left[old_end - 1] == right[new_end - 1]
+                {
+                    old_end -= 1;
+                    new_end -= 1;
+                }
+                let suffix_len = old_hi - old_end;
+                if suffix_len > 0 {
+                    stack.push(DiffTask::Equal(old_end, new_end, suffix_len));
+                }
+                if old_end == old_lo && new_end == new_lo {
+                    continue;
+                }
+                if old_end == old_lo {
+                    emit_lines(&mut changes, ChangeTag::Insert, 0, new_lo, new_end - new_lo);
+                    continue;
+                }
+                if new_end == new_lo {
+                    emit_lines(&mut changes, ChangeTag::Delete, old_lo, 0, old_end - old_lo);
+                    continue;
+                }
+                let old_len = old_end - old_lo;
+                let new_len = new_end - new_lo;
+                if old_len.saturating_add(new_len) <= 8192 {
+                    let ops = similar::capture_diff_slices(
+                        Algorithm::Myers,
+                        &left[old_lo..old_end],
+                        &right[new_lo..new_end],
+                    );
+                    append_line_diff_ops(&mut changes, ops, old_lo, new_lo);
+                    continue;
+                }
+
+                let mut left_unique: HashMap<&str, Option<usize>> = HashMap::with_capacity(old_len);
+                for (offset, line) in left[old_lo..old_end].iter().enumerate() {
+                    left_unique
+                        .entry(*line)
+                        .and_modify(|index| *index = None)
+                        .or_insert(Some(old_lo + offset));
+                }
+                let mut right_unique: HashMap<&str, Option<usize>> =
+                    HashMap::with_capacity(new_len);
+                for (offset, line) in right[new_lo..new_end].iter().enumerate() {
+                    right_unique
+                        .entry(*line)
+                        .and_modify(|index| *index = None)
+                        .or_insert(Some(new_lo + offset));
+                }
+                let mut pairs: Vec<(usize, usize)> = Vec::new();
+                for (offset, line) in right[new_lo..new_end].iter().enumerate() {
+                    let right_index = new_lo + offset;
+                    if !matches!(
+                        right_unique.get(line),
+                        Some(Some(index)) if *index == right_index
+                    ) {
+                        continue;
+                    }
+                    if let Some(Some(left_index)) = left_unique.get(line) {
+                        pairs.push((*left_index, right_index));
+                    }
+                }
+                if pairs.is_empty() {
+                    // No unique anchors on both sides: fall back to a bounded
+                    // proportional diff instead of risking quadratic Myers.
+                    emit_lines(&mut changes, ChangeTag::Delete, old_lo, 0, old_len);
+                    emit_lines(&mut changes, ChangeTag::Insert, 0, new_lo, new_len);
+                    continue;
+                }
+                let mut tails: Vec<usize> = Vec::new();
+                let mut previous = vec![usize::MAX; pairs.len()];
+                for (index, &(left_index, _)) in pairs.iter().enumerate() {
+                    let position = tails
+                        .binary_search_by(|&tail| pairs[tail].0.cmp(&left_index))
+                        .unwrap_or_else(|position| position);
+                    if position > 0 {
+                        previous[index] = tails[position - 1];
+                    }
+                    if position == tails.len() {
+                        tails.push(index);
+                    } else {
+                        tails[position] = index;
+                    }
+                }
+                let mut anchors = Vec::new();
+                let mut cursor = tails.last().copied();
+                while let Some(index) = cursor {
+                    anchors.push(pairs[index]);
+                    cursor = (previous[index] != usize::MAX).then_some(previous[index]);
+                }
+                anchors.reverse();
+
+                let mut tasks = Vec::new();
+                let mut equal_run: Option<(usize, usize, usize)> = None;
+                let mut old_cursor = old_lo;
+                let mut new_cursor = new_lo;
+                for &(anchor_old, anchor_new) in &anchors {
+                    if anchor_old > old_cursor || anchor_new > new_cursor {
+                        if let Some((old_start, new_start, len)) = equal_run.take() {
+                            tasks.push(DiffTask::Equal(old_start, new_start, len));
+                        }
+                        tasks.push(DiffTask::Range(
+                            old_cursor, anchor_old, new_cursor, anchor_new,
+                        ));
+                    }
+                    match &mut equal_run {
+                        Some((old_start, new_start, len))
+                            if *old_start + *len == anchor_old
+                                && *new_start + *len == anchor_new =>
+                        {
+                            *len += 1;
+                        }
+                        _ => {
+                            if let Some((old_start, new_start, len)) = equal_run.take() {
+                                tasks.push(DiffTask::Equal(old_start, new_start, len));
+                            }
+                            equal_run = Some((anchor_old, anchor_new, 1));
+                        }
+                    }
+                    old_cursor = anchor_old + 1;
+                    new_cursor = anchor_new + 1;
+                }
+                if let Some((old_start, new_start, len)) = equal_run.take() {
+                    tasks.push(DiffTask::Equal(old_start, new_start, len));
+                }
+                if old_cursor < old_end || new_cursor < new_end {
+                    tasks.push(DiffTask::Range(old_cursor, old_end, new_cursor, new_end));
+                }
+                for task in tasks.into_iter().rev() {
+                    stack.push(task);
+                }
+            }
+        }
+    }
+    changes
+}
+fn byte_difference_ratio_from_prefix(left: &str, right: &str, prefix: usize) -> f64 {
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    if left_bytes.is_empty() && right_bytes.is_empty() {
+        return 0.0;
+    }
+    if left_bytes.is_empty() || right_bytes.is_empty() {
+        return 1.0;
+    }
+    let common = left_bytes.len().min(right_bytes.len());
+    let prefix = prefix.min(common);
+    let mut changed = left_bytes.len().abs_diff(right_bytes.len()) as u64;
+    let left_rest = &left_bytes[prefix..common];
+    let right_rest = &right_bytes[prefix..common];
+    let mut index = 0usize;
+    while index + 8 <= left_rest.len() {
+        let a = u64::from_ne_bytes([
+            left_rest[index],
+            left_rest[index + 1],
+            left_rest[index + 2],
+            left_rest[index + 3],
+            left_rest[index + 4],
+            left_rest[index + 5],
+            left_rest[index + 6],
+            left_rest[index + 7],
+        ]);
+        let b = u64::from_ne_bytes([
+            right_rest[index],
+            right_rest[index + 1],
+            right_rest[index + 2],
+            right_rest[index + 3],
+            right_rest[index + 4],
+            right_rest[index + 5],
+            right_rest[index + 6],
+            right_rest[index + 7],
+        ]);
+        if a != b {
+            changed += (a ^ b)
+                .to_ne_bytes()
+                .iter()
+                .filter(|byte| **byte != 0)
+                .count() as u64;
+        }
+        index += 8;
+    }
+    while index < left_rest.len() {
+        if left_rest[index] != right_rest[index] {
+            changed += 1;
+        }
+        index += 1;
+    }
+    let left_len = left_bytes.len() as f64;
+    let right_len = right_bytes.len() as f64;
+    let changed = changed as f64;
+    ((changed / left_len + changed / right_len) / 2.0).clamp(0.0, 1.0)
+}
+
+/// Fast path for the common text comparison. It locates the common byte
+/// prefix/suffix with chunked comparisons, aligns them to exact line
+/// boundaries for LF/CRLF/CR input, materialises only the changed middle lines
+/// (plus context), and never builds full-file line indexes or decoded string
+/// copies.
+fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: usize) -> TextDiff {
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let total_left_lines = count_lines(lb);
+    let total_right_lines = count_lines(rb);
+
+    let prefix = common_prefix_bytes(lb, rb);
+    let prefix_end = if prefix == 0 {
+        0
+    } else if is_line_boundary(lb, prefix) && is_line_boundary(rb, prefix) {
+        prefix
+    } else {
+        line_start_before_index(lb, prefix.saturating_sub(1))
+    };
+    let prefix_lines = count_lines(&lb[..prefix_end]);
+
+    // Limit suffix matching to bytes after the common prefix so the two equal
+    // regions can never overlap.
+    let suffix = common_suffix_bytes(&lb[prefix..], &rb[prefix..]);
+    let left_suffix_byte_start = lb.len() - suffix;
+    let right_suffix_byte_start = rb.len() - suffix;
+    let mut suffix_offset = 0usize;
+    if suffix > 0 {
+        loop {
+            let left_position = left_suffix_byte_start + suffix_offset;
+            let right_position = right_suffix_byte_start + suffix_offset;
+            if is_line_start(lb, left_position) && is_line_start(rb, right_position) {
+                break;
+            }
+            if suffix_offset >= suffix {
+                break;
+            }
+            let remaining =
+                &lb[left_suffix_byte_start + suffix_offset..left_suffix_byte_start + suffix];
+            let Some(position) = memchr::memchr2(b'\r', b'\n', remaining) else {
+                suffix_offset = suffix;
+                break;
+            };
+            let absolute = suffix_offset + position;
+            let terminator = left_suffix_byte_start + absolute;
+            let step = if lb[terminator] == b'\r'
+                && absolute + 1 < suffix
+                && lb[terminator + 1] == b'\n'
+            {
+                2
+            } else {
+                1
+            };
+            suffix_offset = absolute + step;
+        }
+    }
+    let left_suffix_line_start = left_suffix_byte_start + suffix_offset;
+    let right_suffix_line_start = right_suffix_byte_start + suffix_offset;
+    let suffix_lines = count_lines(&lb[left_suffix_line_start..]);
+
+    let middle_start_line = prefix_lines.saturating_sub(context);
+    let middle_start = if prefix_lines <= context {
+        0
+    } else {
+        let mut start = prefix_end;
+        for _ in 0..context {
+            start = previous_line_start(lb, start);
+        }
+        start
+    };
+    let middle_end_for = |bytes: &[u8], suffix_start: usize| -> usize {
+        if suffix_lines <= context {
+            return bytes.len();
+        }
+        advance_lines(bytes, suffix_start, context)
+    };
+    let left_middle_end = middle_end_for(lb, left_suffix_line_start);
+    let right_middle_end = middle_end_for(rb, right_suffix_line_start);
+    let left_middle = &left[middle_start..left_middle_end];
+    let right_middle = &right[middle_start..right_middle_end];
+    let left_middle_lines = split_lines_inclusive(left_middle);
+    let right_middle_lines = split_lines_inclusive(right_middle);
+
+    let changes: Vec<LineChange> =
+        if left_middle.len().saturating_add(right_middle.len()) > 256 * 1024 {
+            fast_line_diff(&left_middle_lines, &right_middle_lines)
+        } else {
+            SimilarDiff::from_lines(left_middle, right_middle)
+                .iter_all_changes()
+                .map(|change| LineChange {
+                    tag: change.tag(),
+                    old_index: change.old_index(),
+                    new_index: change.new_index(),
+                })
+                .collect()
+        };
+    let added_lines = changes
+        .iter()
+        .filter(|change| change.tag() == ChangeTag::Insert)
+        .count();
+    let removed_lines = changes
+        .iter()
+        .filter(|change| change.tag() == ChangeTag::Delete)
+        .count();
+
+    let mut hunks: Vec<TextHunk> = Vec::new();
+    let mut truncated = false;
+    let mut index = 0usize;
+    while index < changes.len() {
+        while index < changes.len() && changes[index].tag() == ChangeTag::Equal {
+            index += 1;
+        }
+        if index >= changes.len() {
+            break;
+        }
+        if hunks.len() >= max_hunks {
+            truncated = true;
+            break;
+        }
+        let first_change = index;
+        let mut last_change = index;
+        let mut probe = index + 1;
+        while probe < changes.len() {
+            if changes[probe].tag() != ChangeTag::Equal {
+                last_change = probe;
+                probe += 1;
+                continue;
+            }
+            let run_start = probe;
+            while probe < changes.len() && changes[probe].tag() == ChangeTag::Equal {
+                probe += 1;
+            }
+            if probe >= changes.len() {
+                break;
+            }
+            if probe - run_start <= context.saturating_mul(2) {
+                last_change = probe;
+                probe += 1;
+            } else {
+                break;
+            }
+        }
+
+        let slice_start = first_change.saturating_sub(context);
+        let slice_end = last_change
+            .saturating_add(context)
+            .min(changes.len().saturating_sub(1));
+        let slice = &changes[slice_start..=slice_end];
+        let old_before = changes[..slice_start]
+            .iter()
+            .filter(|change| change.old_index().is_some())
+            .count();
+        let new_before = changes[..slice_start]
+            .iter()
+            .filter(|change| change.new_index().is_some())
+            .count();
+        let old_start = slice
+            .iter()
+            .find_map(|change| change.old_index())
+            .map(|index| index + middle_start_line + 1)
+            .unwrap_or(middle_start_line + old_before);
+        let new_start = slice
+            .iter()
+            .find_map(|change| change.new_index())
+            .map(|index| index + middle_start_line + 1)
+            .unwrap_or(middle_start_line + new_before);
+        let old_len = slice
+            .iter()
+            .filter(|change| change.old_index().is_some())
+            .count();
+        let new_len = slice
+            .iter()
+            .filter(|change| change.new_index().is_some())
+            .count();
+
+        let lines = slice
+            .iter()
+            .map(|change| {
+                let tag = match change.tag() {
+                    ChangeTag::Equal => TextTag::Equal,
+                    ChangeTag::Delete => TextTag::Delete,
+                    ChangeTag::Insert => TextTag::Insert,
+                };
+                let (text, ending) = original_line(
+                    change.tag(),
+                    change.old_index(),
+                    change.new_index(),
+                    &left_middle_lines,
+                    &right_middle_lines,
+                );
+                TextLine {
+                    tag,
+                    old_lineno: change
+                        .old_index()
+                        .map(|index| index + middle_start_line + 1),
+                    new_lineno: change
+                        .new_index()
+                        .map(|index| index + middle_start_line + 1),
+                    text,
+                    ending,
+                    spans: Vec::new(),
+                }
+            })
+            .collect();
+
+        hunks.push(TextHunk {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+            lines,
+        });
+        index = last_change + 1;
+    }
+
+    annotate_word_changes(&mut hunks);
+
+    TextDiff {
+        format: String::new(),
+        encoding_left: String::new(),
+        encoding_right: String::new(),
+        left_lines: total_left_lines,
+        right_lines: total_right_lines,
+        left_final_newline: left.is_empty() || left.ends_with(['\n', '\r']),
+        right_final_newline: right.is_empty() || right.ends_with(['\n', '\r']),
+        byte_difference_ratio: byte_difference_ratio_from_prefix(left, right, prefix),
+        added_lines,
+        removed_lines,
+        hunks,
+        truncated,
+    }
+}
+
 fn compare_text_impl(
     diff_left: &str,
     diff_right: &str,
@@ -131,6 +829,9 @@ fn compare_text_impl(
     context: usize,
     max_hunks: usize,
 ) -> TextDiff {
+    if std::ptr::eq(diff_left, original_left) && std::ptr::eq(diff_right, original_right) {
+        return compare_text_impl_fast(original_left, original_right, context, max_hunks);
+    }
     let original_left_lines = split_lines_inclusive(original_left);
     let original_right_lines = split_lines_inclusive(original_right);
 

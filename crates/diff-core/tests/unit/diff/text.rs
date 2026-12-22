@@ -338,6 +338,41 @@ fn decodes_gbk_text_without_bom() {
 }
 
 #[test]
+fn large_modified_text_uses_bounded_patience_diff() {
+    for ending in ["\n", "\r\n"] {
+        let mut left = String::new();
+        let mut right = String::new();
+        for index in 0..6_000 {
+            let changed = index % 10 == 5;
+            left.push_str(&format!(
+                "record-{index:05} payload=aaaaaaaaaaaaaaaaaaaaaaaaaaaa old{ending}"
+            ));
+            right.push_str(&format!(
+                "record-{index:05} payload=aaaaaaaaaaaaaaaaaaaaaaaaaaaa {}{ending}",
+                if changed { "new" } else { "old" }
+            ));
+        }
+        let diff = compare_text(&left, &right, 3, 1_000);
+        assert_eq!(diff.added_lines, 600, "ending {ending:?}");
+        assert_eq!(diff.removed_lines, 600, "ending {ending:?}");
+        assert_eq!(diff.left_lines, 6_000);
+        assert_eq!(diff.right_lines, 6_000);
+        assert_eq!(diff.hunks.len(), 600);
+        assert!(!diff.truncated);
+        assert_eq!(diff.hunks[0].old_start, 3);
+        assert_eq!(diff.hunks[0].new_start, 3);
+        let first_changed = diff.hunks[0]
+            .lines
+            .iter()
+            .find(|line| line.tag == TextTag::Delete)
+            .expect("first deleted line");
+        assert_eq!(first_changed.old_lineno, Some(6));
+        assert!(first_changed.text.starts_with("record-00005"));
+        assert!(first_changed.text.ends_with(" old"));
+    }
+}
+
+#[test]
 fn word_spans_reconstruct_changed_lines() {
     let diff = compare_text("let value = 1;\n", "let value = 22;\n", 3, 100);
     let hunk = &diff.hunks[0];

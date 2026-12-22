@@ -1,9 +1,102 @@
-# Performance baseline and 1.2.23 results
+# Performance baseline and results
 
-This document records the M0 baseline and the M1–M4 engineering results. It is
-meant to be reproducible: the corpus generator, runner and allocation harness
-live outside the repository (`.private/bench/`) so the published tree stays
-small, and the commands below rebuild the same inputs.
+This document records the original M0 baseline, the M1–M4 engineering results
+and the 2.0.0 performance/input-trust pass. It is meant to be reproducible:
+the corpus generator, runner and allocation harness live outside the
+repository (`.private/bench/`) so the published tree stays small, and the
+commands below rebuild the same inputs.
+
+## 2.0.0 performance and input-trust pass (December 2026)
+
+Measured on the same machine and corpus as the 1.2.x baseline. The baseline is
+the saved all-features binary built from tag `v2.0.0-indev1222`
+(`.private/bench/baseline-2.0.1222.exe`); the candidate is the all-features
+working tree built with `cargo build --release --locked -p diff-cli
+--all-features`. CLI flags are unchanged (`--quiet --jobs 4 --max-entries
+20000`). Times and peak RSS are the best observed across repeated best-of-five
+harness runs; startup-dominated Office cases vary by several milliseconds and
+a few MB of peak RSS between runs.
+
+| Case | Baseline ms | Candidate ms | Time vs baseline | Baseline peak MB | Candidate peak MB | Peak vs baseline | Read MB (old/new) | Expanded MB (old/new) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `text-prefix` | 79.6 | 45.3 | 57% | 37.0 | 3.9 | 10% | 9.1 / 23.0 | 0 / 0 |
+| `text-prefix-large` | 315.0 | 152.9 | 49% | 291.9 | 8.7 | 3% | 93.1 / 232.9 | 0 / 0 |
+| `text-insert` | 51.9 | 42.4 | 82% | 21.6 | 8.8 | 41% | 4.6 / 4.6 | 0 / 0 |
+| `json-large` | 228.0 | 184.4 | 81% | 109.4 | 106.8 | 98% | 6.3 / 6.3 | 0 / 0 |
+| `directory-10k` | 4070.3 | 989.6 | 24% | 20.7 | 20.4 | 99% | 0.8 / 0.4 | 0 / 0 |
+| `zip-10k` | 271.7 | 89.4 | 33% | 37.9 | 32.2 | 85% | 3.6 / 3.6 | 164 / 0.13 |
+| `tar-10k` | 237.0 | 234.8 | 99% | 154.9 | 24.2 | 16% | 97.7 / 107.8 | 80.09 / 0.06 |
+| `pdf-1000` | 61.2 | 59.6 | 97% | 16.3 | 19.2 | 118% | 0.5 / 0.5 | 0 / 0 |
+| `docx-1000` | 34.9 | 33.8 | 97% | 3.7 | 3.7 | 100% | 0 / 0 | 0 / 0.13 |
+| `docx-multipart` | 36.1 | 39.9 | 111% | 4.0 | 3.9 | 98% | 0.2 / 0.2 | 0 / 1.12 |
+| `odt-multipart` | 37.8 | 38.1 | 101% | 8.6 | 4.0 | 47% | 0.1 / 0.1 | 0 / 1.41 |
+| `pptx-500` | 33.8 | 34.3 | 101% | 4.0 | 3.9 | 98% | 0.3 / 0.3 | 0 / 0.01 |
+| `xlsx-100` | 139.5 | 138.2 | 99% | 15.6 | 15.3 | 98% | 0.3 / 0.3 | 0 / 3.16 |
+
+Selected real-world inputs (same flags except where noted, sequential runs):
+
+| Input | Baseline ms | Candidate ms | Time vs baseline | Baseline peak MB | Candidate peak MB | Peak vs baseline |
+|---|---:|---:|---:|---:|---:|---:|
+| JAR 31k entries, default 2k entries cap (`26.2.jar`/`26.3.jar`) | 13293 | 1251 | 9% | 266.7 | 109.0 | 41% |
+| JAR full 30k entries cap (`--max-entries 30000`) | 18433 | 4877 | 26% | 314.6 | 174.6 | 55% |
+| Weixin APK (`--max-file-bytes 400000000 --max-expanded-bytes 2000000000 --max-entries 30000`) | 11023 | 9007 | 82% | 938.9 | 179.6 | 19% |
+
+What moved the numbers:
+
+- **Text line diff**: large modified middles now use a proper Patience anchor
+  pass (LIS over lines unique on both sides) instead of a Myers pass over
+  every unique line. The `MANIFEST.MF`/`MOJANGCS.SF` comparison in the JAR
+  dropped from about 13 s to under 1 s. Large plain text files above 8 MiB
+  compare through a bounded UTF-8 window: chunked validation, exact line
+  counts, common prefix/suffix alignment and byte-ratio scan, materializing
+  only the changed middle plus context (capped at 4 MiB per side).
+- **Archives**: large top-level ZIP/APK/JAR files use file-backed random
+  access instead of loading both archives; raw-equal compressed entries are
+  skipped only when method, compressed size and uncompressed size match and
+  the entry is unencrypted. Large plain TAR files use a seek-readable catalog
+  and a 512 KiB read cache over on-demand entry ranges instead of holding both
+  archives in memory. Equal ZIP/TAR entries no longer charge `expanded_bytes`.
+- **Files and directories**: `compare_files` reads each file once (bounded
+  loop, exact capacity hint) and detects from the bytes already read; small
+  directory entries use a single open/read per side without extra metadata or
+  header-open syscalls; structured/ARSC left/right parses run via
+  `rayon::join`; structured array diffs skip equal subranges.
+- **Input trust fixes found in the audit**: PDF page count (10,000) and
+  operand array nesting (32) caps; RTF group nesting (4,096) and MIME part
+  count (10,000) caps; pickle conversion depth (256) and YAML document count
+  (10,000) caps; CAB entry cap enforced while collecting names; image headers
+  over 64,000,000 pixels or 65,535 per side fall back to binary comparison;
+  existing squashfs/unzip/CBOR/MessagePack/WOFF/ORC/serialization guards kept
+  and covered by tests.
+
+Honest trade-offs and remaining gaps:
+
+- The bounded text window trades extra sequential reads (93.1 MB -> 232.9 MB
+  for the 49 MB pair) for the 97% peak-memory reduction.
+- Plain TAR is at parity on time (within noise) rather than faster; the
+  file-backed cache reads slightly more bytes (97.7 MB -> 107.8 MB) to avoid
+  retaining the archives. ZIP/TAR memory wins are large; the 10k ZIP case was
+  already low-memory in the baseline (37.9 MB -> 32.2 MB).
+- `json-large` still materializes two `serde_json::Value` trees; memory is
+  nearly unchanged (109.4 MB -> 106.8 MB). Streaming JSON structural diff is
+  the main remaining memory opportunity. PDF/Office time is at parity and
+  dominated by process startup/parsing noise.
+- The text window falls back to the full-read path for invalid UTF-8,
+  normalization options, or changed middles above 4 MiB per side, so those
+  cases still scale with file size.
+
+Reproduce the 2.0.0 pass with the saved baseline binary and the all-features
+candidate:
+
+```powershell
+cargo build --release --locked -p diff-cli --all-features
+powershell -File .private/bench/run_bench.ps1 `
+  -Exe .private/bench/baseline-2.0.1222.exe -Label baseline-2.0.1222
+powershell -File .private/bench/run_bench.ps1 `
+  -Exe target/release/diff-everything.exe -Label candidate-2.0.1222
+```
+
+The saved CSVs from this pass are under `.private/bench/results/`.
 
 ## Environment
 

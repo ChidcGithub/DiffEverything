@@ -65,6 +65,7 @@ fn parse_json(bytes: &[u8]) -> std::result::Result<Value, String> {
 /// recursively. Cap the nesting while building so an untrusted input cannot
 /// exhaust the stack in either phase.
 const MAX_STRUCTURED_DEPTH: usize = 256;
+const MAX_YAML_DOCUMENTS: usize = 10_000;
 
 fn parse_html(bytes: &[u8]) -> std::result::Result<Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
@@ -344,6 +345,11 @@ pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Val
 fn parse_yaml(bytes: &[u8]) -> std::result::Result<Value, String> {
     let mut documents = Vec::new();
     for document in serde_yaml::Deserializer::from_slice(bytes) {
+        if documents.len() >= MAX_YAML_DOCUMENTS {
+            return Err(format!(
+                "YAML: document count exceeds the {MAX_YAML_DOCUMENTS} document limit"
+            ));
+        }
         let mut value =
             serde_yaml::Value::deserialize(document).map_err(|error| error.to_string())?;
         value.apply_merge().map_err(|error| error.to_string())?;
@@ -452,7 +458,7 @@ fn parse_plist(bytes: &[u8]) -> std::result::Result<Value, String> {
 fn parse_pickle(bytes: &[u8]) -> std::result::Result<Value, String> {
     match serde_pickle::from_slice::<serde_pickle::Value>(bytes, serde_pickle::DeOptions::new()) {
         Ok(value) => {
-            let mut value = pickle_to_json(&value);
+            let mut value = pickle_to_json(&value, 0)?;
             append_pickle_global_strings(&mut value, bytes);
             Ok(value)
         }
@@ -481,9 +487,14 @@ fn pickle_error_value(bytes: &[u8], error: &str) -> Value {
     Value::Object(object)
 }
 
-fn pickle_to_json(value: &serde_pickle::Value) -> Value {
+fn pickle_to_json(value: &serde_pickle::Value, depth: usize) -> std::result::Result<Value, String> {
     use serde_pickle::Value as Pickle;
-    match value {
+    if depth > MAX_STRUCTURED_DEPTH {
+        return Err(format!(
+            "Pickle: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
+        ));
+    }
+    Ok(match value {
         Pickle::None => Value::Null,
         Pickle::Bool(value) => Value::Bool(*value),
         Pickle::I64(value) => Value::Number((*value).into()),
@@ -508,13 +519,24 @@ fn pickle_to_json(value: &serde_pickle::Value) -> Value {
             Value::Object(object)
         }
         Pickle::String(value) => Value::String(value.clone()),
-        Pickle::List(values) | Pickle::Tuple(values) => {
-            Value::Array(values.iter().map(pickle_to_json).collect())
-        }
-        Pickle::Set(values) => Value::Array(values.iter().map(pickle_hashable_to_json).collect()),
-        Pickle::FrozenSet(values) => {
-            Value::Array(values.iter().map(pickle_hashable_to_json).collect())
-        }
+        Pickle::List(values) | Pickle::Tuple(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| pickle_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Pickle::Set(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| pickle_hashable_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Pickle::FrozenSet(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| pickle_hashable_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        ),
         Pickle::Dict(values) => {
             if values
                 .keys()
@@ -523,7 +545,7 @@ fn pickle_to_json(value: &serde_pickle::Value) -> Value {
                 let mut object = Map::new();
                 for (key, value) in values {
                     if let serde_pickle::HashableValue::String(key) = key {
-                        object.insert(key.clone(), pickle_to_json(value));
+                        object.insert(key.clone(), pickle_to_json(value, depth + 1)?);
                     }
                 }
                 Value::Object(object)
@@ -532,13 +554,16 @@ fn pickle_to_json(value: &serde_pickle::Value) -> Value {
                     values
                         .iter()
                         .map(|(key, value)| {
-                            Value::Array(vec![pickle_hashable_to_json(key), pickle_to_json(value)])
+                            Ok(Value::Array(vec![
+                                pickle_hashable_to_json(key, depth + 1)?,
+                                pickle_to_json(value, depth + 1)?,
+                            ]))
                         })
-                        .collect(),
+                        .collect::<std::result::Result<_, String>>()?,
                 )
             }
         }
-    }
+    })
 }
 
 fn append_pickle_global_strings(value: &mut Value, bytes: &[u8]) {
@@ -583,9 +608,17 @@ fn pickle_readable_strings(bytes: &[u8]) -> Vec<Value> {
     strings
 }
 
-fn pickle_hashable_to_json(value: &serde_pickle::HashableValue) -> Value {
+fn pickle_hashable_to_json(
+    value: &serde_pickle::HashableValue,
+    depth: usize,
+) -> std::result::Result<Value, String> {
     use serde_pickle::HashableValue as Pickle;
-    match value {
+    if depth > MAX_STRUCTURED_DEPTH {
+        return Err(format!(
+            "Pickle: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
+        ));
+    }
+    Ok(match value {
         Pickle::None => Value::Null,
         Pickle::Bool(value) => Value::Bool(*value),
         Pickle::I64(value) => Value::Number((*value).into()),
@@ -610,11 +643,19 @@ fn pickle_hashable_to_json(value: &serde_pickle::HashableValue) -> Value {
             Value::Object(object)
         }
         Pickle::String(value) => Value::String(value.clone()),
-        Pickle::Tuple(values) => Value::Array(values.iter().map(pickle_hashable_to_json).collect()),
-        Pickle::FrozenSet(values) => {
-            Value::Array(values.iter().map(pickle_hashable_to_json).collect())
-        }
-    }
+        Pickle::Tuple(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| pickle_hashable_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+        Pickle::FrozenSet(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| pickle_hashable_to_json(value, depth + 1))
+                .collect::<std::result::Result<_, _>>()?,
+        ),
+    })
 }
 
 fn parse_toml(bytes: &[u8]) -> std::result::Result<Value, String> {
@@ -1266,6 +1307,9 @@ fn diff_array_window(
     for (left_index, right_index) in align_values(left, right) {
         match (left_index, right_index) {
             (Some(left_index), Some(right_index)) => {
+                if left[left_index] == right[right_index] {
+                    continue;
+                }
                 diff_value(
                     &format!("{path}[{}]", right_offset + right_index),
                     &left[left_index],
@@ -1494,13 +1538,18 @@ fn diff_array_myers(
                 new_index,
                 len,
             } => {
-                for offset in 0..len {
-                    diff_value(
-                        &format!("{path}[{}]", right_offset + new_index + offset),
-                        &left[old_index + offset],
-                        &right[new_index + offset],
-                        sink,
-                    );
+                if left[old_index..old_index + len] != right[new_index..new_index + len] {
+                    for offset in 0..len {
+                        if left[old_index + offset] == right[new_index + offset] {
+                            continue;
+                        }
+                        diff_value(
+                            &format!("{path}[{}]", right_offset + new_index + offset),
+                            &left[old_index + offset],
+                            &right[new_index + offset],
+                            sink,
+                        );
+                    }
                 }
             }
             DiffOp::Delete {
@@ -1537,6 +1586,9 @@ fn diff_array_myers(
             } => {
                 let paired = old_len.min(new_len);
                 for offset in 0..paired {
+                    if left[old_index + offset] == right[new_index + offset] {
+                        continue;
+                    }
                     diff_value(
                         &format!("{path}[{}]", right_offset + new_index + offset),
                         &left[old_index + offset],

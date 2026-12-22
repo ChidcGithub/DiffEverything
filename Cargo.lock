@@ -1368,6 +1368,7 @@ dependencies = [
  "lopdf 0.47.0",
  "lz4_flex",
  "lzma-rs",
+ "memchr",
  "object 0.41.0",
  "parquet",
  "pdf-extract",
