@@ -1339,3 +1339,74 @@ fn zip_bytes_with_method(entries: &[(&str, &[u8])], method: zip::CompressionMeth
     }
     writer.finish().unwrap().into_inner()
 }
+
+#[test]
+fn parallel_zip_budget_results_are_deterministic_across_jobs() {
+    let dir = tempdir().unwrap();
+    let left_path = dir.path().join("left.zip");
+    let right_path = dir.path().join("right.zip");
+    let left_values: Vec<Vec<u8>> = (0..12)
+        .map(|index| format!("{index:02}:{}", "x".repeat(117)).into_bytes())
+        .collect();
+    let right_values: Vec<Vec<u8>> = (0..12)
+        .map(|index| format!("{index:02}:{}y", "x".repeat(116)).into_bytes())
+        .collect();
+    assert!(left_values.iter().all(|value| value.len() == 120));
+    assert!(right_values.iter().all(|value| value.len() == 120));
+    let left_names: Vec<String> = (0..12).map(|index| format!("f{index:02}.txt")).collect();
+    let left_refs: Vec<(&str, &[u8])> = left_names
+        .iter()
+        .zip(&left_values)
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .collect();
+    let right_refs: Vec<(&str, &[u8])> = left_names
+        .iter()
+        .zip(&right_values)
+        .map(|(name, value)| (name.as_str(), value.as_slice()))
+        .collect();
+    fs::write(
+        &left_path,
+        zip_bytes_with_method(&left_refs, zip::CompressionMethod::Deflated),
+    )
+    .unwrap();
+    fs::write(
+        &right_path,
+        zip_bytes_with_method(&right_refs, zip::CompressionMethod::Deflated),
+    )
+    .unwrap();
+
+    for budget in [1_200u64, 2_400, 5_000] {
+        let sequential = DiffEngine::new(options! {
+            jobs: 1,
+            max_zip_entries: 100,
+            max_expanded_bytes: budget
+        })
+        .compare(&left_path, &right_path)
+        .unwrap();
+        let parallel = DiffEngine::new(options! {
+            jobs: 4,
+            max_zip_entries: 100,
+            max_expanded_bytes: budget
+        })
+        .compare(&left_path, &right_path)
+        .unwrap();
+        assert_eq!(
+            sequential.completeness, parallel.completeness,
+            "budget {budget}"
+        );
+        assert_eq!(
+            sequential.expanded_bytes, parallel.expanded_bytes,
+            "budget {budget}"
+        );
+        assert_eq!(
+            serde_json::to_value(&parallel.root).unwrap(),
+            serde_json::to_value(&sequential.root).unwrap(),
+            "budget {budget}"
+        );
+        assert_eq!(
+            serde_json::to_value(&parallel.summary).unwrap(),
+            serde_json::to_value(&sequential.summary).unwrap(),
+            "budget {budget}"
+        );
+    }
+}

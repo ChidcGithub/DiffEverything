@@ -117,6 +117,17 @@ impl<'a> Package<'a> {
                 return Err(format!("{name}: archive entry exceeds its declared size"));
             }
         }
+        if limit == declared {
+            // The probe byte could not be reserved because the entry exactly
+            // fit the remaining budget. Read one byte into a fixed buffer so
+            // a lying declared size is still detected without allocating past
+            // the reservation.
+            let mut extra = [0u8; 1];
+            let read = entry.read(&mut extra).map_err(|error| error.to_string())?;
+            if read != 0 {
+                return Err(format!("{name}: archive entry exceeds its declared size"));
+            }
+        }
         if let Some(reservation) = reservation.as_mut()
             && !reservation.record(size)
         {
@@ -205,6 +216,13 @@ impl<'a> Package<'a> {
             hasher.update(&scratch[..read]);
             size += read as u64;
             if size > declared {
+                return Err(format!("{name}: archive entry exceeds its declared size"));
+            }
+        }
+        if limit == declared {
+            let mut extra = [0u8; 1];
+            let read = entry.read(&mut extra).map_err(|error| error.to_string())?;
+            if read != 0 {
                 return Err(format!("{name}: archive entry exceeds its declared size"));
             }
         }

@@ -1320,3 +1320,239 @@ fn archive_readers_handle_unlimited_file_size_setting() {
         .unwrap();
     assert_eq!(entries.get("a.txt").map(Vec::as_slice), Some(&b"hello"[..]));
 }
+
+#[test]
+fn inflight_gate_handles_limits_near_u64_max() {
+    let gate = Arc::new(InflightGate::new(u64::MAX));
+    let held = gate.acquire(u64::MAX - 1);
+    assert_eq!(held.footprint, u64::MAX - 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter_gate = gate.clone();
+    let waiter = std::thread::spawn(move || {
+        let permit = waiter_gate.acquire(u64::MAX);
+        let _ = tx.send(permit.footprint);
+    });
+    // The waiter needs the whole budget, so it must block until `held` drops.
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    drop(held);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        u64::MAX
+    );
+    waiter.join().unwrap();
+}
+
+#[test]
+fn resource_budget_concurrent_reservations_never_exceed_the_cap() {
+    let budget = Arc::new(ResourceBudget::new(1_000));
+    let max_seen = Arc::new(AtomicU64::new(0));
+    let mut threads = Vec::new();
+    for worker in 0..8u64 {
+        let budget = budget.clone();
+        let max_seen = max_seen.clone();
+        threads.push(std::thread::spawn(move || {
+            for iteration in 0..200u64 {
+                let want = ((worker * 37 + iteration * 13) % 200) + 1;
+                if let Some(mut reservation) = budget.reserve(want) {
+                    let observed = budget.expanded_bytes();
+                    max_seen.fetch_max(observed, Ordering::Relaxed);
+                    assert!(observed <= 1_000);
+                    let actual = want / 2;
+                    assert!(reservation.record(actual));
+                    drop(reservation);
+                    assert!(budget.expanded_bytes() <= 1_000);
+                }
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(max_seen.load(Ordering::Relaxed) > 0);
+    assert!(budget.expanded_bytes() <= 1_000);
+}
+
+fn zip_bytes_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    buffer.into_inner()
+}
+
+#[test]
+fn zip_duplicate_paths_warn_and_mark_the_archive_incomplete() {
+    let left = zip_bytes_with_entries(&[("dup.txt", b"first"), ("./dup.txt", b"second")]);
+    let right = zip_bytes_with_entries(&[("dup.txt", b"first"), ("./dup.txt", b"third")]);
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.zip");
+    let right_path = dir.path().join("right.zip");
+    fs::write(&left_path, left).unwrap();
+    fs::write(&right_path, right).unwrap();
+
+    let report = DiffEngine::new(DiffOptions {
+        jobs: 1,
+        ..DiffOptions::default()
+    })
+    .compare(&left_path, &right_path)
+    .unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    assert_eq!(report.completeness, ComparisonCompleteness::Truncated);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("duplicate archive entry name dup.txt")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn archive_duplicate_helper_preserves_last_entry_and_marks_incomplete() {
+    let mut entries = BTreeMap::new();
+    let mut ctx = Ctx::default();
+    insert_archive_entry(
+        &mut entries,
+        "dir/a.txt".to_string(),
+        1,
+        "test.7z",
+        &mut ctx,
+    );
+    insert_archive_entry(
+        &mut entries,
+        "dir/a.txt".to_string(),
+        2,
+        "test.7z",
+        &mut ctx,
+    );
+    assert_eq!(entries.get("dir/a.txt"), Some(&2));
+    assert_eq!(ctx.omitted, 1);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("duplicate archive entry name dir/a.txt")),
+        "{:?}",
+        ctx.warnings
+    );
+}
+
+#[test]
+fn zip_and_tar_entries_reserve_expanded_budget_before_reading() {
+    let engine = DiffEngine::new(DiffOptions::default());
+    let zip = raw_zip("a.txt", 0, 5, 5, b"hello");
+    let mut ctx = Ctx {
+        budget: Arc::new(ResourceBudget::new(4)),
+        ..Ctx::default()
+    };
+    let stream = engine
+        .open_zip_stream(&zip, "budget.zip", &mut ctx)
+        .unwrap();
+    assert!(stream.read("a.txt", &mut ctx).unwrap().is_none());
+    assert_eq!(ctx.budget.expanded_bytes(), 0);
+    assert!(ctx.omitted > 0);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("expanded-bytes budget exhausted")),
+        "{:?}",
+        ctx.warnings
+    );
+
+    let mut exact_ctx = Ctx {
+        budget: Arc::new(ResourceBudget::new(5)),
+        ..Ctx::default()
+    };
+    let stream = engine
+        .open_zip_stream(&zip, "exact.zip", &mut exact_ctx)
+        .unwrap();
+    assert_eq!(
+        stream.read("a.txt", &mut exact_ctx).unwrap().unwrap(),
+        b"hello"
+    );
+    assert_eq!(exact_ctx.budget.expanded_bytes(), 5);
+    // Re-reading an already charged entry must not charge it twice.
+    assert_eq!(
+        stream.read("a.txt", &mut exact_ctx).unwrap().unwrap(),
+        b"hello"
+    );
+    assert_eq!(exact_ctx.budget.expanded_bytes(), 5);
+
+    let tar = test_tar(&[("a.txt", b"hello")]);
+    let mut tar_ctx = Ctx {
+        budget: Arc::new(ResourceBudget::new(4)),
+        ..Ctx::default()
+    };
+    let entries = engine
+        .read_tar_entries(&tar, "budget.tar", &mut tar_ctx)
+        .unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(tar_ctx.budget.expanded_bytes(), 0);
+    assert!(tar_ctx.omitted > 0);
+}
+
+#[test]
+fn streaming_decompression_charges_budget_before_growing_output() {
+    let engine = DiffEngine::new(DiffOptions::default());
+    let data = vec![b'x'; 300 * 1024];
+    let gzip = compress_gzip(&data);
+    let mut ctx = Ctx {
+        budget: Arc::new(ResourceBudget::new(100 * 1024)),
+        ..Ctx::default()
+    };
+    let result = engine.decompress_gzip(&gzip, "large.gz", &mut ctx);
+    assert!(matches!(result, Decompressed::Limit));
+    assert!(ctx.budget.expanded_bytes() <= 100 * 1024);
+    assert!(ctx.omitted > 0);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("expanded-bytes budget exhausted")),
+        "{:?}",
+        ctx.warnings
+    );
+}
+
+#[test]
+fn seven_zip_duplicate_entries_mark_the_archive_incomplete() {
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = sevenz_rust::SevenZWriter::new(cursor).unwrap();
+    writer.set_encrypt_header(false);
+    for (name, data) in [
+        ("dup.txt", b"first".as_slice()),
+        ("./dup.txt", b"second".as_slice()),
+    ] {
+        let mut entry = sevenz_rust::SevenZArchiveEntry::new();
+        entry.name = name.to_string();
+        entry.has_stream = true;
+        writer
+            .push_archive_entry(entry, Some(std::io::Cursor::new(data.to_vec())))
+            .unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let engine = DiffEngine::new(DiffOptions::default());
+    let mut ctx = Ctx::default();
+    let entries = engine.read_7z_entries(&bytes, "dup.7z", &mut ctx).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries.get("dup.txt").map(Vec::as_slice),
+        Some(&b"second"[..])
+    );
+    assert_eq!(ctx.omitted, 1);
+    assert!(
+        ctx.warnings
+            .iter()
+            .any(|warning| warning.contains("duplicate archive entry name dup.txt")),
+        "{:?}",
+        ctx.warnings
+    );
+}

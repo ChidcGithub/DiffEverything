@@ -882,6 +882,20 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+enum XmlSegment {
+    Text(String),
+    Child(usize),
+}
+
+struct XmlFrame {
+    node: Value,
+    pending: String,
+    /// Only allocated when an element actually contains both children and
+    /// direct text; element-only trees avoid the allocation entirely.
+    segments: Option<Vec<XmlSegment>>,
+    has_child: bool,
+}
+
 fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     let mut reader = Reader::from_str(text);
@@ -889,7 +903,7 @@ fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
     config.trim_text(false);
     config.check_end_names = true;
 
-    let mut stack: Vec<(Value, String)> = Vec::new();
+    let mut stack: Vec<XmlFrame> = Vec::new();
     let mut root: Option<Value> = None;
 
     loop {
@@ -900,34 +914,37 @@ fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
                         "XML: nesting exceeds {MAX_STRUCTURED_DEPTH} levels"
                     ));
                 }
-                flush_pending_text(&mut stack);
-                stack.push((element_value(&start)?, String::new()));
+                stack.push(XmlFrame {
+                    node: element_value(&start)?,
+                    pending: String::new(),
+                    segments: None,
+                    has_child: false,
+                });
             }
             Ok(Event::Empty(start)) => {
-                flush_pending_text(&mut stack);
                 let node = element_value(&start)?;
                 attach(node, &mut stack, &mut root)?;
             }
             Ok(Event::Text(event)) => {
                 let text = event.xml_content(XmlVersion::Implicit1_0);
-                if let Some((_, pending)) = stack.last_mut() {
-                    pending.push_str(&text);
+                if let Some(frame) = stack.last_mut() {
+                    frame.pending.push_str(&text);
                 }
             }
             Ok(Event::CData(event)) => {
-                if let Some((_, pending)) = stack.last_mut() {
-                    pending.push_str(event.as_ref());
+                if let Some(frame) = stack.last_mut() {
+                    frame.pending.push_str(event.as_ref());
                 }
             }
             Ok(Event::GeneralRef(event)) => {
                 let resolved = resolve_xml_reference(&event)?;
-                if let Some((_, pending)) = stack.last_mut() {
-                    pending.push_str(&resolved);
+                if let Some(frame) = stack.last_mut() {
+                    frame.pending.push_str(&resolved);
                 }
             }
             Ok(Event::End(_)) => {
-                if let Some((mut node, pending)) = stack.pop() {
-                    append_text(&mut node, &pending);
+                if let Some(frame) = stack.pop() {
+                    let node = finalize_xml_frame(frame);
                     attach(node, &mut stack, &mut root)?;
                 }
             }
@@ -943,15 +960,55 @@ fn parse_xml(bytes: &[u8]) -> std::result::Result<Value, String> {
     root.ok_or_else(|| "no XML root element".to_string())
 }
 
-fn flush_pending_text(stack: &mut [(Value, String)]) {
-    let Some((node, pending)) = stack.last_mut() else {
-        return;
-    };
-    if pending.is_empty() {
-        return;
+fn finalize_xml_frame(mut frame: XmlFrame) -> Value {
+    let mut node = frame.node;
+    if !frame.has_child {
+        // Fast path for leaf elements: move the single text buffer directly
+        // into the node without allocating text segments.
+        if let Some(object) = node.as_object_mut() {
+            object.insert(
+                "text".to_string(),
+                Value::String(std::mem::take(&mut frame.pending)),
+            );
+        }
+        return node;
     }
-    append_text(node, pending);
-    pending.clear();
+    if !frame.pending.is_empty() {
+        let child_count = node
+            .get("children")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let segments = frame
+            .segments
+            .get_or_insert_with(|| (0..child_count).map(XmlSegment::Child).collect::<Vec<_>>());
+        segments.push(XmlSegment::Text(std::mem::take(&mut frame.pending)));
+    }
+    let Some(segments) = frame.segments else {
+        // Pure element content: `text` is already empty and there is no
+        // mixed-content ordering to materialize.
+        return node;
+    };
+    let mut text = String::new();
+    for segment in &segments {
+        if let XmlSegment::Text(value) = segment {
+            text.push_str(value);
+        }
+    }
+    if let Some(object) = node.as_object_mut() {
+        object.insert("text".to_string(), Value::String(text));
+        // Mixed content must preserve the order of text runs and child
+        // elements. Children remain in `children`; `content` references them
+        // by index so child data is not duplicated in the tree.
+        let content = segments
+            .into_iter()
+            .map(|segment| match segment {
+                XmlSegment::Text(value) => Value::String(value),
+                XmlSegment::Child(index) => Value::from(index as u64),
+            })
+            .collect();
+        object.insert("content".to_string(), Value::Array(content));
+    }
+    node
 }
 
 fn resolve_xml_reference(
@@ -983,7 +1040,12 @@ fn element_value(start: &quick_xml::events::BytesStart<'_>) -> std::result::Resu
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|error| error.to_string())?
             .into_owned();
-        attributes.insert(key, Value::String(value));
+        if attributes
+            .insert(key.clone(), Value::String(value))
+            .is_some()
+        {
+            return Err(format!("duplicate XML attribute '{key}'"));
+        }
     }
 
     let mut map = Map::new();
@@ -996,33 +1058,30 @@ fn element_value(start: &quick_xml::events::BytesStart<'_>) -> std::result::Resu
     Ok(Value::Object(map))
 }
 
-fn append_text(node: &mut Value, text: &str) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if let Some(object) = node.as_object_mut()
-        && let Some(Value::String(existing)) = object.get_mut("text")
-    {
-        if !existing.is_empty() {
-            existing.push(' ');
-        }
-        existing.push_str(trimmed);
-    }
-}
-
 fn attach(
     node: Value,
-    stack: &mut [(Value, String)],
+    stack: &mut [XmlFrame],
     root: &mut Option<Value>,
 ) -> std::result::Result<(), String> {
-    if let Some((parent, _)) = stack.last_mut() {
+    if let Some(parent) = stack.last_mut() {
         if let Some(children) = parent
+            .node
             .as_object_mut()
             .and_then(|object| object.get_mut("children"))
             .and_then(Value::as_array_mut)
         {
+            let index = children.len();
             children.push(node);
+            if !parent.pending.is_empty() {
+                let segments = parent
+                    .segments
+                    .get_or_insert_with(|| (0..index).map(XmlSegment::Child).collect::<Vec<_>>());
+                segments.push(XmlSegment::Text(std::mem::take(&mut parent.pending)));
+                segments.push(XmlSegment::Child(index));
+            } else if let Some(segments) = parent.segments.as_mut() {
+                segments.push(XmlSegment::Child(index));
+            }
+            parent.has_child = true;
         }
     } else if root.is_none() {
         *root = Some(node);
@@ -1396,6 +1455,8 @@ fn openapi_breaking(change: &StructuredChange) -> bool {
                 || (in_request_body && has_path_segment(&change.path, "content"))
                 || (in_parameters && removed_required_parameter(change.left.as_ref()))
                 || (in_enum && in_schema)
+                || (change.path.ends_with(".nullable")
+                    && change.left.as_ref().and_then(Value::as_bool) == Some(true))
             {
                 return true;
             }
@@ -1406,7 +1467,7 @@ fn openapi_breaking(change: &StructuredChange) -> bool {
             })
         }
         StructuredChangeKind::Added => {
-            if required_member {
+            if required_member || (in_enum && in_schema) {
                 return true;
             }
             if (in_schema || in_components) && openapi_added_tightens(change) {
@@ -1512,12 +1573,16 @@ fn openapi_added_tightens(change: &StructuredChange) -> bool {
     };
     let last = change.path.rsplit('.').next().unwrap_or("");
     match last {
-        "minimum" | "exclusiveMinimum" | "minLength" | "minItems" | "minProperties" | "maximum"
-        | "exclusiveMaximum" | "maxLength" | "maxItems" | "maxProperties" => {
-            right.as_f64().is_some()
-        }
+        "minimum" | "exclusiveMinimum" | "minLength" | "minItems" | "minProperties"
+        | "minContains" | "maximum" | "exclusiveMaximum" | "maxLength" | "maxItems"
+        | "maxProperties" | "maxContains" => right.is_number(),
         "pattern" => right.as_str().is_some(),
-        "additionalProperties" => right.as_bool() == Some(false),
+        "multipleOf" => right.is_number(),
+        "format" => right.as_str().is_some(),
+        "type" => right.is_string() || right.is_array(),
+        "enum" => right.is_array(),
+        "const" | "oneOf" | "anyOf" | "allOf" | "not" => true,
+        "additionalProperties" => right.as_bool() == Some(false) || right.is_object(),
         "uniqueItems" => right.as_bool() == Some(true),
         "nullable" => right.as_bool() == Some(false),
         _ => false,
@@ -1533,15 +1598,41 @@ fn openapi_changed_tightens(change: &StructuredChange) -> bool {
     };
     let last = change.path.rsplit('.').next().unwrap_or("");
     match last {
-        "minimum" | "exclusiveMinimum" | "minLength" | "minItems" | "minProperties" => left
+        "minimum" | "minLength" | "minItems" | "minProperties" | "minContains" => left
             .as_f64()
             .zip(right.as_f64())
             .is_some_and(|(left, right)| right > left),
-        "maximum" | "exclusiveMaximum" | "maxLength" | "maxItems" | "maxProperties" => left
+        "maximum" | "maxLength" | "maxItems" | "maxProperties" | "maxContains" => left
             .as_f64()
             .zip(right.as_f64())
             .is_some_and(|(left, right)| right < left),
-        "additionalProperties" => left.as_bool() == Some(true) && right.as_bool() == Some(false),
+        "exclusiveMinimum" | "exclusiveMaximum" => match (left, right) {
+            (Value::Bool(left), Value::Bool(right)) => !*left && *right,
+            (Value::Number(_), Value::Number(_)) => {
+                let narrowing = last == "exclusiveMinimum";
+                left.as_f64()
+                    .zip(right.as_f64())
+                    .is_some_and(|(left, right)| {
+                        if narrowing {
+                            right > left
+                        } else {
+                            right < left
+                        }
+                    })
+            }
+            // A type/representation change for a constraint is uncertain;
+            // report it conservatively as potentially breaking.
+            _ => left != right,
+        },
+        // A changed regex/pattern, multipleOf, format or const cannot be
+        // proven to be a strict relaxation, so treat the change as potentially
+        // breaking instead of silently classifying it as safe.
+        "pattern" | "multipleOf" | "format" | "const" => left != right,
+        "additionalProperties" => match (left.as_bool(), right.as_bool()) {
+            (Some(true), Some(false)) => true,
+            (Some(_), Some(_)) => false,
+            _ => left != right,
+        },
         "uniqueItems" => left.as_bool() == Some(false) && right.as_bool() == Some(true),
         "nullable" => left.as_bool() == Some(true) && right.as_bool() == Some(false),
         _ => false,
@@ -2011,6 +2102,26 @@ fn diff_array_myers(
     right_offset: usize,
     sink: &mut ChangeSink<'_>,
 ) {
+    diff_array_myers_with_deadline(
+        path,
+        left,
+        right,
+        left_offset,
+        right_offset,
+        sink,
+        Some(Instant::now() + Duration::from_millis(100)),
+    );
+}
+
+fn diff_array_myers_with_deadline(
+    path: &str,
+    left: &[Value],
+    right: &[Value],
+    left_offset: usize,
+    right_offset: usize,
+    sink: &mut ChangeSink<'_>,
+    deadline: Option<Instant>,
+) {
     // Large arrays are aligned on stable 128-bit content fingerprints instead
     // of serialising every value to a string. Actual values are still compared
     // before any change is reported.
@@ -2027,12 +2138,12 @@ fn diff_array_myers(
             new_len: right.len(),
         }]
     } else {
-        capture_diff_slices_deadline(
-            Algorithm::Myers,
-            &left_keys,
-            &right_keys,
-            Some(Instant::now() + Duration::from_millis(100)),
-        )
+        // If the deadline expires, `similar` falls back to deleting the
+        // remaining old range and inserting the remaining new range. Our
+        // Replace handling emits every unequal pair plus both tails, so the
+        // fallback is coarser but never omits a difference; `truncated` is
+        // reserved for changes actually dropped by the report cap.
+        capture_diff_slices_deadline(Algorithm::Myers, &left_keys, &right_keys, deadline)
     };
     for op in ops {
         if *sink.truncated {

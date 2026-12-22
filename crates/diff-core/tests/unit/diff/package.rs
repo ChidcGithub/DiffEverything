@@ -111,3 +111,25 @@ fn entry_stream_larger_than_declared_size_is_rejected_before_budget_settles() {
     assert!(error.contains("exceeds its declared size"), "{error}");
     assert_eq!(budget.expanded_bytes(), 0);
 }
+
+#[test]
+fn exact_fit_budget_still_rejects_stream_larger_than_declared_size() {
+    let mut bytes = zip_bytes(&[("media/a.bin", b"first payload")]);
+    let central = bytes
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .expect("central directory header");
+    bytes[central + 24..central + 28].copy_from_slice(&5u32.to_le_bytes());
+
+    let budget = std::sync::Arc::new(crate::engine::ResourceBudget::new(5));
+    let package = Package::with_limits(&bytes, Some(budget.clone()), 1024).unwrap();
+    let error = package.read("media/a.bin").unwrap_err();
+    assert!(error.contains("exceeds its declared size"), "{error}");
+    assert_eq!(budget.expanded_bytes(), 0);
+
+    let hash_budget = std::sync::Arc::new(crate::engine::ResourceBudget::new(5));
+    let hash_package = Package::with_limits(&bytes, Some(hash_budget.clone()), 1024).unwrap();
+    let error = hash_package.hash_entry("media/a.bin").unwrap_err();
+    assert!(error.contains("exceeds its declared size"), "{error}");
+    assert_eq!(hash_budget.expanded_bytes(), 0);
+}

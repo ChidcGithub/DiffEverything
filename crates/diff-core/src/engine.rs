@@ -137,13 +137,15 @@ impl InflightGate {
             };
         }
         let mut used = lock_unpoisoned(&self.used);
-        while *used + footprint > self.max_bytes {
+        // `footprint <= max_bytes`, so subtraction avoids overflowing when
+        // callers configure a limit close to `u64::MAX`.
+        while footprint > self.max_bytes.saturating_sub(*used) {
             used = self
                 .available
                 .wait(used)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *used += footprint;
+        *used = used.saturating_add(footprint);
         InflightPermit {
             gate: self,
             footprint,
@@ -538,6 +540,34 @@ impl ZipStream<'_> {
         let Some(meta) = self.entries.get(name).copied() else {
             return Ok(None);
         };
+        if !meta.is_comment && meta.size > self.max_file_bytes {
+            ctx.warn(format!(
+                "{}: archive entry {name} is larger than the detailed-diff limit",
+                display_label(&self.label)
+            ));
+            ctx.omit();
+            return Ok(None);
+        }
+        let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
+        let declared = if meta.is_comment {
+            self.comment.len() as u64
+        } else {
+            meta.size
+        };
+        // Reserve the declared expanded size before allocating or starting the
+        // decompressor. If the entry exceeds its declaration, the reservation
+        // is released on error and the caller falls back safely.
+        let budget = ctx.budget.clone();
+        let mut reservation = if already_charged {
+            None
+        } else {
+            let Some(reservation) = budget.reserve(declared) else {
+                ctx.budget_exhausted(&self.label);
+                self.stopped.store(true, Ordering::Relaxed);
+                return Ok(None);
+            };
+            Some(reservation)
+        };
         let data = if meta.is_comment {
             if self.comment.len() as u64 > self.max_file_bytes {
                 ctx.warn(format!(
@@ -575,7 +605,7 @@ impl ZipStream<'_> {
                 ctx.omit();
                 return Ok(None);
             }
-            let data = decode_zip_lzma(&compressed, meta.size, self.max_file_bytes)
+            let data = decode_zip_lzma(&compressed, meta.size, meta.size)
                 .map_err(|error| DiffError::Invalid(format!("zip lzma entry {name}: {error}")))?;
             if data.len() as u64 != meta.size {
                 return Err(DiffError::Invalid(format!(
@@ -608,7 +638,9 @@ impl ZipStream<'_> {
                 .by_index(meta.index)
                 .map_err(|error| DiffError::Invalid(format!("zip entry {name}: {error}")))?;
             let mut data = Vec::new();
-            let mut limited = (&mut entry).take(limit_plus_one(self.max_file_bytes));
+            // Read at most one byte past the declared size to detect a lying
+            // header without materializing an unbounded stream.
+            let mut limited = (&mut entry).take(meta.size.saturating_add(1));
             if let Some(progress) = progress {
                 let mut buffer = vec![0u8; 256 * 1024];
                 loop {
@@ -626,6 +658,13 @@ impl ZipStream<'_> {
                     .read_to_end(&mut data)
                     .map_err(|error| DiffError::Invalid(format!("zip entry {name}: {error}")))?;
             }
+            if data.len() as u64 > meta.size {
+                return Err(DiffError::Invalid(format!(
+                    "zip entry {name}: decoded data exceeds its declared size ({} > {})",
+                    data.len(),
+                    meta.size
+                )));
+            }
             if data.len() as u64 > self.max_file_bytes {
                 ctx.warn(format!(
                     "{}: archive entry {name} exceeds the detailed-diff limit",
@@ -637,9 +676,11 @@ impl ZipStream<'_> {
             data
         };
 
-        let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
         if !already_charged {
-            if !ctx.charge_expanded(&self.label, data.len()) {
+            if let Some(reservation) = reservation.as_mut()
+                && !reservation.record(data.len() as u64)
+            {
+                ctx.budget_exhausted(&self.label);
                 self.stopped.store(true, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -703,7 +744,13 @@ impl SliceFileCache {
         let end = offset.checked_add(out.len() as u64).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "range overflow")
         })?;
-        if self.len > 0 && offset >= self.start && end <= self.start + self.len as u64 {
+        if self.len > 0
+            && offset >= self.start
+            && self
+                .start
+                .checked_add(self.len as u64)
+                .is_some_and(|cache_end| end <= cache_end)
+        {
             let relative = (offset - self.start) as usize;
             out.copy_from_slice(&self.buffer[relative..relative + out.len()]);
             return Ok(());
@@ -792,6 +839,26 @@ impl SliceStream<'_> {
         let Some(meta) = self.entries.get(name) else {
             return Ok(None);
         };
+        if meta.size > self.max_file_bytes {
+            ctx.warn(format!(
+                "{}: archive entry {name} is larger than the detailed-diff limit",
+                display_label(&self.label)
+            ));
+            ctx.omit();
+            return Ok(None);
+        }
+        let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
+        let budget = ctx.budget.clone();
+        let mut reservation = if already_charged {
+            None
+        } else {
+            let Some(reservation) = budget.reserve(meta.size) else {
+                ctx.budget_exhausted(&self.label);
+                self.stopped.store(true, Ordering::Relaxed);
+                return Ok(None);
+            };
+            Some(reservation)
+        };
         let data = match &meta.data {
             SliceData::Owned(data) => data.clone(),
             SliceData::Range(offset, size) => self.read_range(name, *offset, *size)?,
@@ -804,9 +871,11 @@ impl SliceStream<'_> {
             ctx.omit();
             return Ok(None);
         }
-        let already_charged = { lock_unpoisoned(&self.charged).contains(name) };
         if !already_charged {
-            if !ctx.charge_expanded(&self.label, data.len()) {
+            if let Some(reservation) = reservation.as_mut()
+                && !reservation.record(data.len() as u64)
+            {
+                ctx.budget_exhausted(&self.label);
                 self.stopped.store(true, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -970,11 +1039,11 @@ impl ResourceBudget {
     }
 
     pub fn expanded_bytes(&self) -> u64 {
-        self.expanded_bytes.load(Ordering::Relaxed)
+        self.expanded_bytes.load(Ordering::Acquire)
     }
 
     pub fn is_exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::Relaxed)
+        self.exhausted.load(Ordering::Acquire)
     }
 
     /// Charges `bytes` of unpacked data; `false` means the budget is spent and
@@ -989,7 +1058,7 @@ impl ResourceBudget {
             return false;
         }
         self.expanded_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|total| *total <= self.max_expanded_bytes)
@@ -1007,7 +1076,7 @@ impl ResourceBudget {
             return None;
         }
         self.expanded_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|total| *total <= self.max_expanded_bytes)
@@ -1027,7 +1096,7 @@ impl ResourceBudget {
         }
         let _ = self
             .expanded_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_sub(bytes))
             });
     }
@@ -1035,7 +1104,7 @@ impl ResourceBudget {
     /// Latches exhaustion and returns `true` only for the caller that first
     /// observed it, so the warning is emitted once across all workers.
     pub fn announce_exhaustion(&self) -> bool {
-        !self.exhausted.swap(true, Ordering::Relaxed)
+        !self.exhausted.swap(true, Ordering::AcqRel)
     }
 }
 
@@ -4332,12 +4401,7 @@ impl DiffEngine {
                 is_lzma,
                 is_comment: false,
             };
-            if entries.insert(name.clone(), meta).is_some() {
-                ctx.warn(format!(
-                    "{}: duplicate archive entry name {name}; keeping the last one",
-                    display_label(label)
-                ));
-            }
+            insert_archive_entry(&mut entries, name, meta, label, ctx);
         }
         if total > limit {
             ctx.warn(format!(
@@ -4656,23 +4720,27 @@ impl DiffEngine {
             if specs.is_empty() {
                 continue;
             }
-            let remaining_budget = ctx
-                .budget
-                .max_expanded_bytes()
-                .saturating_sub(ctx.budget.expanded_bytes());
-            let parallel_load = self.options.jobs > 1
-                && estimated_bytes <= remaining_budget
+            // Reserve the entire batch atomically before parallel decoding.
+            // Workers charge a private budget capped at the reserved amount,
+            // and the parent settles the actual usage once, so thread
+            // scheduling cannot change which entries fit the shared budget.
+            let load_budget = ctx.budget.clone();
+            let batch_reservation = if self.options.jobs > 1
                 && specs.iter().all(|(key, right_key, _)| {
                     left.supports_parallel_read(key) && right.supports_parallel_read(right_key)
-                });
+                }) {
+                load_budget.reserve(estimated_bytes)
+            } else {
+                None
+            };
             let mut loaded: Vec<LoadedStreamEntry> = Vec::with_capacity(specs.len());
-            if parallel_load {
+            if let Some(mut batch_reservation) = batch_reservation {
                 let excludes = ctx.excludes.clone();
-                let budget = ctx.budget.clone();
+                let batch_budget = Arc::new(ResourceBudget::new(estimated_bytes));
                 let results: Vec<Result<LoadedStreamEntryWithCtx>> = specs
                     .par_iter()
                     .map(|(key, right_key, total_bytes)| {
-                        let mut local = Ctx::child(excludes.clone(), budget.clone());
+                        let mut local = Ctx::child(excludes.clone(), batch_budget.clone());
                         let entry_progress = self.entry_progress(key, *total_bytes);
                         let left_data = left.read_with_progress(
                             key,
@@ -4691,6 +4759,12 @@ impl DiffEngine {
                     let (key, right_key, left_data, right_data, local) = result?;
                     ctx.merge(local);
                     loaded.push((key, right_key, left_data, right_data));
+                }
+                let actual = batch_budget.expanded_bytes();
+                if !batch_reservation.record(actual) {
+                    ctx.budget_exhausted(&display);
+                    ctx.omit();
+                    loaded.clear();
                 }
             } else {
                 for (key, right_key, total_bytes) in specs {
@@ -4867,7 +4941,8 @@ impl DiffEngine {
                 }
                 seen_entries += 1;
                 let name = normalize_archive_path(entry.name());
-                if entry.size() > self.options.max_file_bytes {
+                let declared = entry.size();
+                if declared > self.options.max_file_bytes {
                     ctx.warn(format!(
                         "{}: archive entry {name} is larger than the detailed-diff limit",
                         display_label(label)
@@ -4875,22 +4950,28 @@ impl DiffEngine {
                     ctx.omit();
                     return Ok(true);
                 }
-                let mut data = Vec::new();
+                let budget = ctx.budget.clone();
+                let Some(mut reservation) = budget.reserve(declared) else {
+                    ctx.budget_exhausted(label);
+                    return Ok(false);
+                };
+                let mut data = Vec::with_capacity(reserve_for_declared(declared));
                 reader
-                    .take(limit_plus_one(self.options.max_file_bytes))
+                    .take(declared.saturating_add(1))
                     .read_to_end(&mut data)?;
-                if data.len() as u64 > self.options.max_file_bytes {
+                if data.len() as u64 > declared {
                     ctx.warn(format!(
-                        "{}: archive entry {name} exceeds the detailed-diff limit",
+                        "{}: 7z entry {name} exceeds its declared size",
                         display_label(label)
                     ));
                     ctx.omit();
                     return Ok(true);
                 }
-                if !ctx.charge_expanded(label, data.len()) {
+                if !reservation.record(data.len() as u64) {
+                    ctx.budget_exhausted(label);
                     return Ok(false);
                 }
-                entries.insert(name, data);
+                insert_archive_entry(&mut entries, name, data, label, ctx);
                 Ok(true)
             })
             .map_err(|error| DiffError::Invalid(format!("7z: {error}")))?;
@@ -4935,10 +5016,13 @@ impl DiffEngine {
             }
         }
         if !metadata.is_empty() {
-            entries.insert(
+            insert_archive_entry(
+                &mut entries,
                 ".rpm-metadata.json".to_string(),
                 serde_json::to_vec_pretty(&serde_json::Value::Object(metadata))
                     .map_err(|error| DiffError::Invalid(format!("rpm metadata: {error}")))?,
+                label,
+                ctx,
             );
         }
         while let Some(file) = reader
@@ -4961,7 +5045,8 @@ impl DiffEngine {
                 ctx.omit();
                 break;
             }
-            if file.metadata.size() as u64 > self.options.max_file_bytes {
+            let declared = file.metadata.size() as u64;
+            if declared > self.options.max_file_bytes {
                 ctx.warn(format!(
                     "{}: archive entry {name} is larger than the detailed-diff limit",
                     display_label(label)
@@ -4969,21 +5054,27 @@ impl DiffEngine {
                 ctx.omit();
                 continue;
             }
-            let mut data = Vec::new();
-            file.take(limit_plus_one(self.options.max_file_bytes))
+            let budget = ctx.budget.clone();
+            let Some(mut reservation) = budget.reserve(declared) else {
+                ctx.budget_exhausted(label);
+                break;
+            };
+            let mut data = Vec::with_capacity(reserve_for_declared(declared));
+            file.take(declared.saturating_add(1))
                 .read_to_end(&mut data)?;
-            if data.len() as u64 > self.options.max_file_bytes {
+            if data.len() as u64 > declared {
                 ctx.warn(format!(
-                    "{}: archive entry {name} exceeds the detailed-diff limit",
+                    "{}: rpm entry {name} exceeds its declared size",
                     display_label(label)
                 ));
                 ctx.omit();
                 continue;
             }
-            if !ctx.charge_expanded(label, data.len()) {
+            if !reservation.record(data.len() as u64) {
+                ctx.budget_exhausted(label);
                 break;
             }
-            entries.insert(name, data);
+            insert_archive_entry(&mut entries, name, data, label, ctx);
         }
         Ok(entries)
     }
@@ -5018,7 +5109,7 @@ impl DiffEngine {
                     truncated = true;
                     break 'folders;
                 }
-                names.push(file.name().to_string());
+                names.push((file.name().to_string(), file.uncompressed_size()));
             }
         }
         if truncated {
@@ -5029,15 +5120,10 @@ impl DiffEngine {
             ctx.omit();
         }
         let mut entries = BTreeMap::new();
-        for raw_name in names {
+        for (raw_name, declared) in names {
             let name = normalize_archive_path(&raw_name);
-            let mut reader = cabinet
-                .read_file(&raw_name)
-                .map_err(|error| DiffError::Invalid(format!("cab {name}: {error}")))?;
-            let mut data = Vec::new();
-            read_bounded(&mut reader, self.options.max_file_bytes, &mut data)
-                .map_err(|error| DiffError::Invalid(format!("cab {name}: {error}")))?;
-            if data.len() as u64 > self.options.max_file_bytes {
+            let declared = u64::from(declared);
+            if declared > self.options.max_file_bytes {
                 ctx.warn(format!(
                     "{}: archive entry {name} exceeds the detailed-diff limit",
                     display_label(label)
@@ -5045,10 +5131,30 @@ impl DiffEngine {
                 ctx.omit();
                 continue;
             }
-            if !ctx.charge_expanded(label, data.len()) {
+            let budget = ctx.budget.clone();
+            let Some(mut reservation) = budget.reserve(declared) else {
+                ctx.budget_exhausted(label);
+                break;
+            };
+            let mut reader = cabinet
+                .read_file(&raw_name)
+                .map_err(|error| DiffError::Invalid(format!("cab {name}: {error}")))?;
+            let mut data = Vec::with_capacity(reserve_for_declared(declared));
+            read_bounded(&mut reader, declared, &mut data)
+                .map_err(|error| DiffError::Invalid(format!("cab {name}: {error}")))?;
+            if data.len() as u64 > declared {
+                ctx.warn(format!(
+                    "{}: cab entry {name} exceeds its declared size",
+                    display_label(label)
+                ));
+                ctx.omit();
+                continue;
+            }
+            if !reservation.record(data.len() as u64) {
+                ctx.budget_exhausted(label);
                 break;
             }
-            entries.insert(name, data);
+            insert_archive_entry(&mut entries, name, data, label, ctx);
         }
         Ok(entries)
     }
@@ -5119,9 +5225,16 @@ impl DiffEngine {
         let toc_compressed_slice = bytes
             .get(header_size..toc_end)
             .ok_or_else(|| DiffError::Invalid("xar: truncated table of contents".to_string()))?;
+        let budget = ctx.budget.clone();
+        let Some(mut toc_reservation) = budget.reserve(toc_uncompressed_u64) else {
+            ctx.budget_exhausted(label);
+            return Err(DiffError::Invalid(
+                "xar: table of contents exceeds the expanded-bytes budget".to_string(),
+            ));
+        };
         let mut toc = Vec::with_capacity(reserve_for_declared(toc_uncompressed as u64));
         let mut toc_decoder = flate2::read::ZlibDecoder::new(toc_compressed_slice);
-        read_bounded(&mut toc_decoder, self.options.max_file_bytes, &mut toc)
+        read_bounded(&mut toc_decoder, toc_uncompressed_u64, &mut toc)
             .map_err(|error| DiffError::Invalid(format!("xar toc: {error}")))?;
         if toc.len() != toc_uncompressed {
             return Err(DiffError::Invalid(format!(
@@ -5134,15 +5247,15 @@ impl DiffEngine {
                 "xar: trailing data after compressed table of contents".to_string(),
             ));
         }
-        let xml = if ctx.charge_expanded(label, toc.len()) {
-            String::from_utf8(toc).map_err(|_| {
-                DiffError::Invalid("xar: table of contents is not UTF-8".to_string())
-            })?
-        } else {
+        if !toc_reservation.record(toc.len() as u64) {
+            ctx.budget_exhausted(label);
             return Err(DiffError::Invalid(
                 "xar: table of contents exceeds the expanded-bytes budget".to_string(),
             ));
-        };
+        }
+        drop(toc_reservation);
+        let xml = String::from_utf8(toc)
+            .map_err(|_| DiffError::Invalid("xar: table of contents is not UTF-8".to_string()))?;
         let heap = bytes
             .get(toc_end..)
             .ok_or_else(|| DiffError::Invalid("xar: truncated table of contents".to_string()))?;
@@ -5634,13 +5747,7 @@ impl DiffEngine {
                         truncated = true;
                         break;
                     }
-                    if entries.insert(spec.path.clone(), data).is_some() {
-                        ctx.warn(format!(
-                            "{}: xar duplicate archive entry name {}; keeping the last one",
-                            display_label(label),
-                            spec.path
-                        ));
-                    }
+                    insert_archive_entry(&mut entries, spec.path.clone(), data, label, ctx);
                 }
                 "file" => {
                     if entries.len() >= self.options.max_zip_entries {
@@ -5672,16 +5779,22 @@ impl DiffEngine {
                     if let Some(checksum) = &data_spec.archived_checksum {
                         xar_verify_checksum(checksum, raw, &spec.path, "archived")?;
                     }
-                    let mut data = Vec::with_capacity(reserve_for_declared(data_spec.size));
+                    let output_limit = data_spec.size;
+                    let budget = ctx.budget.clone();
+                    let Some(mut reservation) = budget.reserve(output_limit) else {
+                        ctx.budget_exhausted(label);
+                        truncated = true;
+                        break;
+                    };
+                    let mut data = Vec::with_capacity(reserve_for_declared(output_limit));
                     let encoding = data_spec.encoding.to_ascii_lowercase();
                     if encoding.contains("gzip") {
                         // XAR's "application/x-gzip" payloads are zlib
                         // streams (RFC 1950), matching libarchive/xar.
                         let mut decoder = flate2::read::ZlibDecoder::new(raw);
-                        read_bounded(&mut decoder, self.options.max_file_bytes, &mut data)
-                            .map_err(|error| {
-                                DiffError::Invalid(format!("xar {}: {error}", spec.path))
-                            })?;
+                        read_bounded(&mut decoder, output_limit, &mut data).map_err(|error| {
+                            DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                        })?;
                         if decoder.total_in() != raw.len() as u64 {
                             return Err(DiffError::Invalid(format!(
                                 "xar {}: trailing data after compressed payload",
@@ -5690,10 +5803,9 @@ impl DiffEngine {
                         }
                     } else if encoding.contains("bzip2") {
                         let mut decoder = bzip2::read::BzDecoder::new(raw);
-                        read_bounded(&mut decoder, self.options.max_file_bytes, &mut data)
-                            .map_err(|error| {
-                                DiffError::Invalid(format!("xar {}: {error}", spec.path))
-                            })?;
+                        read_bounded(&mut decoder, output_limit, &mut data).map_err(|error| {
+                            DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                        })?;
                         if decoder.total_in() != raw.len() as u64 {
                             return Err(DiffError::Invalid(format!(
                                 "xar {}: trailing data after compressed payload",
@@ -5702,10 +5814,9 @@ impl DiffEngine {
                         }
                     } else if encoding.contains("xz") {
                         let mut decoder = liblzma::read::XzDecoder::new(raw);
-                        read_bounded(&mut decoder, self.options.max_file_bytes, &mut data)
-                            .map_err(|error| {
-                                DiffError::Invalid(format!("xar {}: {error}", spec.path))
-                            })?;
+                        read_bounded(&mut decoder, output_limit, &mut data).map_err(|error| {
+                            DiffError::Invalid(format!("xar {}: {error}", spec.path))
+                        })?;
                         if decoder.total_in() != raw.len() as u64 {
                             return Err(DiffError::Invalid(format!(
                                 "xar {}: trailing data after compressed payload",
@@ -5716,7 +5827,7 @@ impl DiffEngine {
                         // lzma_rs writes through `Write`, so the bound is
                         // enforced by the destination instead.
                         let mut cursor = std::io::Cursor::new(raw);
-                        let mut output = LimitedBuffer::new(self.options.max_file_bytes);
+                        let mut output = LimitedBuffer::new(output_limit);
                         lzma_rs::lzma_decompress(&mut cursor, &mut output).map_err(|error| {
                             DiffError::Invalid(format!("xar {}: {error}", spec.path))
                         })?;
@@ -5728,6 +5839,12 @@ impl DiffEngine {
                         }
                         data = output.data;
                     } else {
+                        if raw.len() as u64 > output_limit {
+                            return Err(DiffError::Invalid(format!(
+                                "xar {}: decoded size exceeds declared size",
+                                spec.path
+                            )));
+                        }
                         data.extend_from_slice(raw);
                     }
                     if data.len() as u64 > self.options.max_file_bytes {
@@ -5750,17 +5867,12 @@ impl DiffEngine {
                     if let Some(checksum) = &data_spec.extracted_checksum {
                         xar_verify_checksum(checksum, &data, &spec.path, "extracted")?;
                     }
-                    if !ctx.charge_expanded(label, data.len()) {
+                    if !reservation.record(data.len() as u64) {
+                        ctx.budget_exhausted(label);
                         truncated = true;
                         break;
                     }
-                    if entries.insert(spec.path.clone(), data).is_some() {
-                        ctx.warn(format!(
-                            "{}: xar duplicate archive entry name {}; keeping the last one",
-                            display_label(label),
-                            spec.path
-                        ));
-                    }
+                    insert_archive_entry(&mut entries, spec.path.clone(), data, label, ctx);
                 }
                 "ignored" => {
                     if let Some(data_spec) = spec.data {
@@ -5847,7 +5959,7 @@ impl DiffEngine {
                 .position(|byte| *byte == 0)
                 .unwrap_or(namesize);
             let name = normalize_archive_path(&String::from_utf8_lossy(&name_bytes[..name_end]));
-            offset = (offset + namesize + 3) & !3;
+            offset = offset.saturating_add(namesize).saturating_add(3) & !3;
             if name == "TRAILER!!!" {
                 break;
             }
@@ -5855,7 +5967,7 @@ impl DiffEngine {
                 return Err(DiffError::Invalid("cpio: truncated entry data".into()));
             }
             let data_offset = offset;
-            offset = (offset + filesize + 3) & !3;
+            offset = offset.saturating_add(filesize).saturating_add(3) & !3;
             let file_type = mode & 0o170000;
             if file_type != 0o100000 && file_type != 0o120000 {
                 continue;
@@ -5935,7 +6047,13 @@ impl DiffEngine {
                     .unwrap_or((entry.data, entry.size)),
                 _ => (entry.data, entry.size),
             };
-            entries.insert(entry.name, SliceEntryMeta { data, size });
+            insert_archive_entry(
+                &mut entries,
+                entry.name,
+                SliceEntryMeta { data, size },
+                label,
+                ctx,
+            );
         }
         Ok(SliceStream {
             source: SliceSource::Memory(bytes),
@@ -6047,22 +6165,29 @@ impl DiffEngine {
                         ctx.omit();
                         continue;
                     }
-                    let mut data = Vec::new();
+                    let declared = file.size() as u64;
+                    let budget = ctx.budget.clone();
+                    let Some(mut reservation) = budget.reserve(declared) else {
+                        ctx.budget_exhausted(label);
+                        return Ok(());
+                    };
+                    let mut data = Vec::with_capacity(reserve_for_declared(declared));
                     file.read()
-                        .take(limit_plus_one(self.options.max_file_bytes))
+                        .take(declared.saturating_add(1))
                         .read_to_end(&mut data)?;
-                    if data.len() as u64 > self.options.max_file_bytes {
+                    if data.len() as u64 > declared {
                         ctx.warn(format!(
-                            "{}: archive entry {path} exceeds the detailed-diff limit",
+                            "{}: ISO entry {path} exceeds its declared size",
                             display_label(label)
                         ));
                         ctx.omit();
                         continue;
                     }
-                    if !ctx.charge_expanded(label, data.len()) {
+                    if !reservation.record(data.len() as u64) {
+                        ctx.budget_exhausted(label);
                         return Ok(());
                     }
-                    entries.insert(path, data);
+                    insert_archive_entry(entries, path, data, label, ctx);
                 }
             }
         }
@@ -6201,12 +6326,15 @@ impl DiffEngine {
                 ctx.omit();
                 continue;
             }
-            entries.insert(
+            insert_archive_entry(
+                &mut entries,
                 name,
                 SliceEntryMeta {
                     data: SliceData::Range(data_offset, data_len),
                     size: data_len as u64,
                 },
+                label,
+                ctx,
             );
         }
         Ok(SliceStream {
@@ -6307,6 +6435,7 @@ impl DiffEngine {
     ) -> Result<SliceStream<'a>> {
         let mut archive = tar::Archive::new(reader);
         let mut entries = BTreeMap::new();
+        let mut precharged = BTreeSet::new();
         let mut count = 0usize;
         for entry in archive.entries_with_seek()? {
             let mut entry = match entry {
@@ -6359,25 +6488,38 @@ impl DiffEngine {
                 // only this entry rather than returning a wrong slice. The
                 // logical size can be much larger than the stored tar entry
                 // size, so bound the expanded read as well.
-                let mut data = Vec::new();
-                let mut limited = (&mut entry).take(limit_plus_one(self.options.max_file_bytes));
+                let budget = ctx.budget.clone();
+                let Some(mut reservation) = budget.reserve(size) else {
+                    ctx.budget_exhausted(label);
+                    break;
+                };
+                let mut data = Vec::with_capacity(reserve_for_declared(size));
+                let mut limited = (&mut entry).take(size.saturating_add(1));
                 limited.read_to_end(&mut data).map_err(|error| {
                     DiffError::Invalid(format!("tar sparse entry {name}: {error}"))
                 })?;
-                if data.len() as u64 > self.options.max_file_bytes {
+                if data.len() as u64 > size {
                     ctx.warn(format!(
-                        "{}: archive entry {name} exceeds the detailed-diff limit",
+                        "{}: tar sparse entry {name} exceeds its declared size",
                         display_label(label)
                     ));
                     ctx.omit();
                     continue;
                 }
-                entries.insert(
+                if !reservation.record(data.len() as u64) {
+                    ctx.budget_exhausted(label);
+                    break;
+                }
+                precharged.insert(name.clone());
+                insert_archive_entry(
+                    &mut entries,
                     name,
                     SliceEntryMeta {
                         size: data.len() as u64,
                         data: SliceData::Owned(data),
                     },
+                    label,
+                    ctx,
                 );
                 continue;
             }
@@ -6394,12 +6536,15 @@ impl DiffEngine {
                     "hardlink"
                 };
                 let link = format!("{kind} -> {target}").into_bytes();
-                entries.insert(
+                insert_archive_entry(
+                    &mut entries,
                     name,
                     SliceEntryMeta {
                         data: SliceData::Owned(link.clone()),
                         size: link.len() as u64,
                     },
+                    label,
+                    ctx,
                 );
                 continue;
             }
@@ -6417,18 +6562,21 @@ impl DiffEngine {
                     "tar: entry payload exceeds archive size".into(),
                 ));
             }
-            entries.insert(
+            insert_archive_entry(
+                &mut entries,
                 name,
                 SliceEntryMeta {
                     data: SliceData::Range(offset, size),
                     size: size as u64,
                 },
+                label,
+                ctx,
             );
         }
         Ok(SliceStream {
             source,
             entries,
-            charged: Mutex::new(BTreeSet::new()),
+            charged: Mutex::new(precharged),
             stamps: Mutex::new(BTreeMap::new()),
             stopped: AtomicBool::new(false),
             max_file_bytes: self.options.max_file_bytes,
@@ -6742,15 +6890,19 @@ impl DiffEngine {
     }
 
     fn decompress_lzma(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
-        let result =
-            crate::diff::compression_extra::decompress_lzma(bytes, self.options.max_file_bytes);
+        let result = crate::diff::compression_extra::decompress_lzma_with_budget(
+            bytes,
+            self.options.max_file_bytes,
+            &ctx.budget,
+        );
         self.finish_extra_decompression(result, label, "lzma", ctx)
     }
 
     fn decompress_snappy(&self, bytes: &[u8], label: &str, ctx: &mut Ctx) -> Decompressed {
-        let result = crate::diff::compression_extra::decompress_snappy_framed(
+        let result = crate::diff::compression_extra::decompress_snappy_framed_with_budget(
             bytes,
             self.options.max_file_bytes,
+            &ctx.budget,
         );
         self.finish_extra_decompression(result, label, "snappy", ctx)
     }
@@ -6764,13 +6916,15 @@ impl DiffEngine {
     ) -> Decompressed {
         match result {
             Ok(data) => {
-                if !ctx.charge_expanded(label, data.len()) {
-                    return Decompressed::Limit;
-                }
+                // The decoder already charged each chunk against the budget
+                // before materializing it.
                 Decompressed::Data(data)
             }
             Err(error) => {
-                if error.contains("limit") || error.contains("exceeds") {
+                if error.contains("expanded-bytes budget exhausted") {
+                    ctx.budget_exhausted(label);
+                    Decompressed::Limit
+                } else if error.contains("limit") || error.contains("exceeds") {
                     ctx.warn(format!(
                         "{}: decompressed {format} exceeds the detailed-diff limit",
                         display_label(label)
@@ -6796,22 +6950,38 @@ impl DiffEngine {
     ) -> Decompressed {
         let mut data = Vec::new();
         let mut limited = decoder.take(limit_plus_one(self.options.max_file_bytes));
-        if let Err(error) = limited.read_to_end(&mut data) {
-            ctx.warn(format!(
-                "{}: could not decompress {format} ({error}); falling back to binary",
-                display_label(label)
-            ));
-            return Decompressed::Invalid;
-        }
-        if data.len() as u64 > self.options.max_file_bytes {
-            ctx.warn(format!(
-                "{}: decompressed {format} exceeds the detailed-diff limit",
-                display_label(label)
-            ));
-            return Decompressed::Limit;
-        }
-        if !ctx.charge_expanded(label, data.len()) {
-            return Decompressed::Limit;
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            let remaining =
+                limit_plus_one(self.options.max_file_bytes).saturating_sub(data.len() as u64);
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(scratch.len() as u64) as usize;
+            let read = match limited.read(&mut scratch[..take]) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) => {
+                    ctx.warn(format!(
+                        "{}: could not decompress {format} ({error}); falling back to binary",
+                        display_label(label)
+                    ));
+                    return Decompressed::Invalid;
+                }
+            };
+            if (data.len() as u64).saturating_add(read as u64) > self.options.max_file_bytes {
+                ctx.warn(format!(
+                    "{}: decompressed {format} exceeds the detailed-diff limit",
+                    display_label(label)
+                ));
+                return Decompressed::Limit;
+            }
+            // Charge each small chunk before growing the output buffer so a
+            // large stream cannot be materialized before the budget is checked.
+            if !ctx.charge_expanded(label, read) {
+                return Decompressed::Limit;
+            }
+            data.extend_from_slice(&scratch[..read]);
         }
         Decompressed::Data(data)
     }
@@ -6918,12 +7088,18 @@ impl DiffEngine {
                     stopped = true;
                     break;
                 }
-                entries.insert(name, link);
+                insert_archive_entry(&mut entries, name, link, label, ctx);
                 continue;
             }
 
-            let mut data = Vec::new();
-            let mut limited = (&mut entry).take(limit_plus_one(self.options.max_file_bytes));
+            let budget = ctx.budget.clone();
+            let Some(mut reservation) = budget.reserve(size) else {
+                ctx.budget_exhausted(label);
+                stopped = true;
+                break;
+            };
+            let mut data = Vec::with_capacity(reserve_for_declared(size));
+            let mut limited = (&mut entry).take(size.saturating_add(1));
             if let Err(err) = limited.read_to_end(&mut data) {
                 ctx.warn(format!(
                     "{}: cannot read tar entry {name}: {err}",
@@ -6933,19 +7109,20 @@ impl DiffEngine {
                 stopped = true;
                 break;
             }
-            if data.len() as u64 > self.options.max_file_bytes {
+            if data.len() as u64 > size {
                 ctx.warn(format!(
-                    "{}: archive entry {name} exceeds the detailed-diff limit",
+                    "{}: tar entry {name} exceeds its declared size",
                     display_label(label)
                 ));
                 ctx.omit();
                 continue;
             }
-            if !ctx.charge_expanded(label, data.len()) {
+            if !reservation.record(data.len() as u64) {
+                ctx.budget_exhausted(label);
                 stopped = true;
                 break;
             }
-            entries.insert(name, data);
+            insert_archive_entry(&mut entries, name, data, label, ctx);
         }
 
         // tar readers stop at the first end-of-archive block without reading
@@ -7767,13 +7944,7 @@ impl Ctx {
         self.omitted += 1;
     }
 
-    /// Charges `bytes` of unpacked data against the shared budget. `false`
-    /// means the budget is spent: the warning is emitted once per comparison
-    /// and the caller must stop materializing more data.
-    fn charge_expanded(&mut self, label: &str, bytes: usize) -> bool {
-        if self.budget.charge(bytes as u64) {
-            return true;
-        }
+    fn budget_exhausted(&mut self, label: &str) {
         if self.budget.announce_exhaustion() {
             self.warn(format!(
                 "{}: expanded-bytes budget exhausted ({} bytes); remaining unpacked data is skipped",
@@ -7782,6 +7953,16 @@ impl Ctx {
             ));
         }
         self.omit();
+    }
+
+    /// Charges `bytes` of unpacked data against the shared budget. `false`
+    /// means the budget is spent: the warning is emitted once per comparison
+    /// and the caller must stop materializing more data.
+    fn charge_expanded(&mut self, label: &str, bytes: usize) -> bool {
+        if self.budget.charge(bytes as u64) {
+            return true;
+        }
+        self.budget_exhausted(label);
         false
     }
 
@@ -8482,6 +8663,25 @@ impl Write for LimitedBuffer {
 /// disables the limit with a value near `u64::MAX`.
 fn limit_plus_one(limit: u64) -> u64 {
     limit.saturating_add(1)
+}
+
+/// Inserts an archive member, keeping the last occurrence for compatibility
+/// but warning and marking the comparison incomplete so an overwritten
+/// duplicate can never be silently lost.
+fn insert_archive_entry<T>(
+    entries: &mut BTreeMap<String, T>,
+    name: String,
+    value: T,
+    label: &str,
+    ctx: &mut Ctx,
+) {
+    if entries.insert(name.clone(), value).is_some() {
+        ctx.warn(format!(
+            "{}: duplicate archive entry name {name}; keeping the last one (archive marked incomplete)",
+            display_label(label)
+        ));
+        ctx.omit();
+    }
 }
 
 /// Normalises an archive member path for comparison: backslashes become

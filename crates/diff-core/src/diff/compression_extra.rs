@@ -4,6 +4,7 @@
 //! cannot force unbounded output allocation. Limits are compared using
 //! saturating arithmetic so callers may pass values near `u64::MAX`.
 
+use crate::engine::ResourceBudget;
 use std::io::{Read, Write};
 
 const LZMA_HEADER_BYTES: usize = 13;
@@ -13,6 +14,24 @@ const READ_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Decompress an LZMA-Alone stream, rejecting output larger than `limit`.
 pub fn decompress_lzma(bytes: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    decompress_lzma_inner(bytes, limit, None)
+}
+
+/// Like [`decompress_lzma`], but charges each produced chunk against the
+/// shared expanded-bytes budget before growing the output buffer.
+pub fn decompress_lzma_with_budget(
+    bytes: &[u8],
+    limit: u64,
+    budget: &ResourceBudget,
+) -> Result<Vec<u8>, String> {
+    decompress_lzma_inner(bytes, limit, Some(budget))
+}
+
+fn decompress_lzma_inner(
+    bytes: &[u8],
+    limit: u64,
+    budget: Option<&ResourceBudget>,
+) -> Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Err("LZMA input is empty".to_string());
     }
@@ -45,14 +64,32 @@ pub fn decompress_lzma(bytes: &[u8], limit: u64) -> Result<Vec<u8>, String> {
         ..Default::default()
     };
     let mut input = bytes;
-    let mut output = LimitedBuffer::new(limit);
+    let mut output = LimitedBuffer::new_budgeted(limit, budget);
     lzma_rs::lzma_decompress_with_options(&mut input, &mut output, &options)
         .map_err(|error| format!("invalid LZMA stream: {error}"))?;
-    Ok(output.data)
+    Ok(output.into_inner())
 }
 
 /// Decompress a Snappy framed stream, rejecting output larger than `limit`.
 pub fn decompress_snappy_framed(bytes: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+    decompress_snappy_framed_inner(bytes, limit, None)
+}
+
+/// Like [`decompress_snappy_framed`], but charges each produced chunk against
+/// the shared expanded-bytes budget before growing the output buffer.
+pub fn decompress_snappy_framed_with_budget(
+    bytes: &[u8],
+    limit: u64,
+    budget: &ResourceBudget,
+) -> Result<Vec<u8>, String> {
+    decompress_snappy_framed_inner(bytes, limit, Some(budget))
+}
+
+fn decompress_snappy_framed_inner(
+    bytes: &[u8],
+    limit: u64,
+    budget: Option<&ResourceBudget>,
+) -> Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Err("Snappy framed input is empty".to_string());
     }
@@ -61,7 +98,7 @@ pub fn decompress_snappy_framed(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Str
     }
     let ceiling = limit.saturating_add(1);
     let mut decoder = snap::read::FrameDecoder::new(bytes);
-    let mut output = LimitedBuffer::new(limit);
+    let mut output = LimitedBuffer::new_budgeted(limit, budget);
     let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
         let current = output.len() as u64;
@@ -88,17 +125,19 @@ pub fn decompress_snappy_framed(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Str
     Ok(output.into_inner())
 }
 
-struct LimitedBuffer {
+struct LimitedBuffer<'a> {
     data: Vec<u8>,
     limit: u64,
+    budget: Option<&'a ResourceBudget>,
 }
 
-impl LimitedBuffer {
-    fn new(limit: u64) -> Self {
+impl<'a> LimitedBuffer<'a> {
+    fn new_budgeted(limit: u64, budget: Option<&'a ResourceBudget>) -> Self {
         let capacity = limit.min(64 * 1024) as usize;
         Self {
             data: Vec::with_capacity(capacity),
             limit,
+            budget,
         }
     }
 
@@ -111,7 +150,7 @@ impl LimitedBuffer {
     }
 }
 
-impl Write for LimitedBuffer {
+impl Write for LimitedBuffer<'_> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let next = (self.data.len() as u64).checked_add(buffer.len() as u64);
         if next.is_none_or(|next| next > self.limit) {
@@ -119,6 +158,13 @@ impl Write for LimitedBuffer {
                 "output exceeds the limit of {} bytes",
                 self.limit
             )));
+        }
+        if let Some(budget) = self.budget
+            && !budget.charge(buffer.len() as u64)
+        {
+            return Err(std::io::Error::other(
+                "expanded-bytes budget exhausted while decompressing",
+            ));
         }
         self.data.extend_from_slice(buffer);
         Ok(buffer.len())

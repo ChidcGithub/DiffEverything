@@ -138,3 +138,33 @@ fn snappy_framed_rejects_malformed_and_truncated_input() {
     trailing.extend_from_slice(&[1, 2, 3]);
     assert!(decompress_snappy_framed(&trailing, 100_000).is_err());
 }
+
+#[test]
+fn budgeted_lzma_and_snappy_charge_before_materializing() {
+    let data = b"budgeted output ".repeat(2_000);
+    let lzma = lzma_compress(&data);
+    let budget = ResourceBudget::new(128);
+    let error = decompress_lzma_with_budget(&lzma, data.len() as u64, &budget).unwrap_err();
+    assert!(error.contains("expanded-bytes budget exhausted"), "{error}");
+    assert!(budget.expanded_bytes() <= 128);
+
+    let snappy = snappy_compress(&data);
+    let budget = ResourceBudget::new(128);
+    let error =
+        decompress_snappy_framed_with_budget(&snappy, data.len() as u64, &budget).unwrap_err();
+    assert!(error.contains("expanded-bytes budget exhausted"), "{error}");
+    assert!(budget.expanded_bytes() <= 128);
+
+    let budget = ResourceBudget::new(data.len() as u64);
+    assert_eq!(
+        decompress_lzma_with_budget(&lzma, data.len() as u64, &budget).unwrap(),
+        data
+    );
+    assert_eq!(budget.expanded_bytes(), data.len() as u64);
+    let budget = ResourceBudget::new(data.len() as u64);
+    assert_eq!(
+        decompress_snappy_framed_with_budget(&snappy, data.len() as u64, &budget).unwrap(),
+        data
+    );
+    assert_eq!(budget.expanded_bytes(), data.len() as u64);
+}

@@ -570,3 +570,316 @@ fn structured_diff_marks_truncation_only_when_changes_are_omitted() {
     assert!(zero.changes.is_empty());
     assert!(zero.truncated);
 }
+
+#[test]
+fn xml_preserves_whitespace_mixed_content_and_rejects_duplicate_attributes() {
+    let whitespace = parse_xml(b"<root>  lead\n  trail  </root>").unwrap();
+    assert_eq!(
+        whitespace["text"],
+        Value::String("  lead\n  trail  ".into())
+    );
+
+    let blank = parse_xml(b"<root> \n\t </root>").unwrap();
+    assert_eq!(blank["text"], Value::String(" \n\t ".into()));
+    assert!(blank.get("content").is_none());
+
+    let mixed = parse_xml(b"<p>Hello <b>world</b>!</p>").unwrap();
+    assert_eq!(mixed["text"], Value::String("Hello !".into()));
+    assert_eq!(mixed["children"][0]["name"], Value::String("b".into()));
+    assert_eq!(mixed["children"][0]["text"], Value::String("world".into()));
+    assert_eq!(mixed["content"], serde_json::json!(["Hello ", 0, "!"]));
+
+    let trailing = parse_xml(b"<p><b>a</b> tail </p>").unwrap();
+    assert_eq!(trailing["content"], serde_json::json!([0, " tail "]));
+
+    let error = parse_xml(b"<root a=\"1\" a=\"2\"/>").unwrap_err();
+    assert!(error.contains("duplicate XML attribute"), "{error}");
+}
+
+#[test]
+fn openapi_pattern_and_other_constraint_changes_are_breaking() {
+    let left: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+          "components": {
+            "schemas": {
+              "Item": {
+                "type": "string",
+                "pattern": "^a",
+                "format": "uuid",
+                "multipleOf": 2,
+                "exclusiveMinimum": false,
+                "minContains": 1,
+                "const": "x"
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let right: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+          "components": {
+            "schemas": {
+              "Item": {
+                "type": "string",
+                "pattern": "^b",
+                "format": "date-time",
+                "multipleOf": 3,
+                "exclusiveMinimum": true,
+                "minContains": 2,
+                "const": "y"
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let diff = compare_openapi(&left, &right, 500);
+    for path in [
+        "$.components.schemas.Item.pattern",
+        "$.components.schemas.Item.format",
+        "$.components.schemas.Item.multipleOf",
+        "$.components.schemas.Item.exclusiveMinimum",
+        "$.components.schemas.Item.minContains",
+        "$.components.schemas.Item.const",
+    ] {
+        let change = diff
+            .changes
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap_or_else(|| panic!("missing change {path}: {:?}", diff.changes));
+        assert!(change.breaking, "{path} must be breaking");
+    }
+}
+
+fn large_json_array(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            serde_json::json!({
+                "id": index,
+                "text": format!("item-{index}-[]{{}}\\\"-,{}", "x".repeat(170)),
+                "nested": {
+                    "flag": index % 2 == 0,
+                    "values": [index, index + 1, {"label": "café 雪"}]
+                }
+            })
+        })
+        .collect()
+}
+
+fn json_bytes(values: &[Value]) -> Vec<u8> {
+    serde_json::to_vec(values).unwrap()
+}
+
+fn assert_fast_path_matches_full(
+    left: &[u8],
+    right: &[u8],
+    max_changes: usize,
+    expect_fast: bool,
+) -> bool {
+    let fast = try_compare_large_json_arrays(left, right, max_changes);
+    if fast.is_some() {
+        assert!(expect_fast, "fast path unexpectedly accepted the input");
+    } else if expect_fast {
+        panic!("fast path unexpectedly declined the input");
+    }
+    let left_value: Value = serde_json::from_slice(left).unwrap();
+    let right_value: Value = serde_json::from_slice(right).unwrap();
+    let full = compare_values("json", &left_value, &right_value, max_changes);
+    if let Some(fast) = fast {
+        assert_eq!(
+            serde_json::to_value(&fast.changes).unwrap(),
+            serde_json::to_value(&full.changes).unwrap(),
+            "fast-path changes differ from full comparison"
+        );
+        assert_eq!(fast.truncated, full.truncated);
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn json_fast_path_matches_full_comparison_for_supported_edits() {
+    let base = large_json_array(1_100);
+    let left_bytes = json_bytes(&base);
+    assert!(left_bytes.len() * 2 > 256 * 1024);
+    assert_fast_path_matches_full(&left_bytes, &left_bytes, 100, true);
+
+    let mut changed = base.clone();
+    changed[5]["nested"]["label"] = serde_json::json!("changed 雪");
+    changed[1_050]["text"] = serde_json::json!("tail changed");
+    changed[77]["nested"]["values"][1] = serde_json::json!(9_999);
+    let right_bytes = json_bytes(&changed);
+    assert_fast_path_matches_full(&left_bytes, &right_bytes, 100, true);
+
+    // Escaped vs raw Unicode is semantically equal but differs byte-wise.
+    let mut escaped = String::from_utf8(left_bytes.clone()).unwrap();
+    escaped = escaped.replacen("\"café 雪\"", "\"caf\\u00e9 \\u96ea\"", 1);
+    let escaped_bytes = escaped.into_bytes();
+    let fast = try_compare_large_json_arrays(&left_bytes, &escaped_bytes, 100)
+        .expect("raw formatting difference should still use fast path");
+    assert!(fast.changes.is_empty());
+    assert!(!fast.truncated);
+
+    // Pretty-printed JSON with a nested change parses element ranges through
+    // whitespace correctly.
+    let pretty_left = serde_json::to_vec_pretty(&base).unwrap();
+    let pretty_right = serde_json::to_vec_pretty(&changed).unwrap();
+    assert_fast_path_matches_full(&pretty_left, &pretty_right, 100, true);
+}
+
+#[test]
+fn json_fast_path_declines_moves_insertions_deletions_and_boundaries() {
+    let base = large_json_array(1_100);
+    let left_bytes = json_bytes(&base);
+
+    let mut inserted = base.clone();
+    inserted.insert(500, serde_json::json!({"id": "inserted", "text": "new"}));
+    assert_fast_path_matches_full(&left_bytes, &json_bytes(&inserted), 100, false);
+
+    let mut removed = base.clone();
+    removed.remove(500);
+    assert_fast_path_matches_full(&left_bytes, &json_bytes(&removed), 100, false);
+
+    let mut moved = base.clone();
+    let value = moved.remove(500);
+    moved.insert(900, value);
+    assert_fast_path_matches_full(&left_bytes, &json_bytes(&moved), 100, false);
+
+    // Moving and editing an element in the same document must still be
+    // recognized as a moved-value case and deferred to the full diff.
+    let mut moved_changed = base.clone();
+    let mut value = moved_changed.remove(500);
+    value["text"] = serde_json::json!("moved and changed");
+    moved_changed.insert(900, value);
+    assert_fast_path_matches_full(&left_bytes, &json_bytes(&moved_changed), 100, false);
+
+    // Boundary: 1023 elements must use the full path; 1024 is the minimum.
+    let small = large_json_array(1_023);
+    assert!(try_compare_large_json_arrays(&json_bytes(&small), &json_bytes(&small), 100).is_none());
+    let minimum = large_json_array(1_024);
+    let minimum_bytes = json_bytes(&minimum);
+    assert_fast_path_matches_full(&minimum_bytes, &minimum_bytes, 100, true);
+
+    // Too many differing positions must decline the fast path.
+    let mut many = base.clone();
+    for (index, value) in many.iter_mut().enumerate().take(1_025) {
+        value["text"] = serde_json::json!(format!("many-{index}"));
+    }
+    assert_fast_path_matches_full(&left_bytes, &json_bytes(&many), 2_000, false);
+}
+
+#[test]
+fn json_fast_path_matches_full_comparison_for_truncation() {
+    let base = large_json_array(1_100);
+    let left_bytes = json_bytes(&base);
+    let mut changed = base.clone();
+    for index in [3usize, 17, 40, 88, 200, 777] {
+        changed[index]["text"] = serde_json::json!(format!("changed-{index}"));
+    }
+    let right_bytes = json_bytes(&changed);
+    for max_changes in [0usize, 1, 2, 5, 100] {
+        assert_fast_path_matches_full(&left_bytes, &right_bytes, max_changes, true);
+    }
+}
+
+#[test]
+fn myers_deadline_fallback_keeps_all_differences_complete() {
+    let left: Vec<Value> = (0..200).map(|index| serde_json::json!(index)).collect();
+    let mut right = left.clone();
+    right[10] = serde_json::json!("changed-10");
+    right[100] = serde_json::json!("changed-100");
+
+    let mut changes = Vec::new();
+    let mut truncated = false;
+    let mut sink = ChangeSink {
+        changes: &mut changes,
+        max_changes: 100,
+        truncated: &mut truncated,
+    };
+    // An already-expired deadline forces the conservative delete+insert
+    // fallback in similar; every unequal element must still be reported.
+    diff_array_myers_with_deadline("$", &left, &right, 0, 0, &mut sink, Some(Instant::now()));
+    assert!(!truncated);
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert!(changes.iter().all(|change| {
+        change.kind == StructuredChangeKind::Changed
+            && matches!(change.path.as_str(), "$[10]" | "$[100]")
+    }));
+
+    let mut limited_changes = Vec::new();
+    let mut limited_truncated = false;
+    let mut limited_sink = ChangeSink {
+        changes: &mut limited_changes,
+        max_changes: 1,
+        truncated: &mut limited_truncated,
+    };
+    diff_array_myers_with_deadline(
+        "$",
+        &left,
+        &right,
+        0,
+        0,
+        &mut limited_sink,
+        Some(Instant::now()),
+    );
+    assert!(limited_truncated);
+    assert_eq!(limited_changes.len(), 1);
+}
+
+#[test]
+fn openapi_additional_constraints_and_nullable_removal_are_conservative() {
+    let left: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+          "components": {
+            "schemas": {
+              "Item": {
+                "nullable": true,
+                "properties": {"kind": {"description": "kind"}}
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let right: Value = serde_json::from_str(
+        r#"{
+          "openapi": "3.0.0",
+          "paths": {"/items": {"get": {"responses": {"200": {"description": "ok"}}}}},
+          "components": {
+            "schemas": {
+              "Item": {
+                "type": "object",
+                "properties": {
+                  "kind": {"type": "string", "enum": ["a", "b"]}
+                },
+                "oneOf": [{"type": "object"}]
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let diff = compare_openapi(&left, &right, 500);
+    for path in [
+        "$.components.schemas.Item.nullable",
+        "$.components.schemas.Item.type",
+        "$.components.schemas.Item.properties.kind.type",
+        "$.components.schemas.Item.properties.kind.enum",
+        "$.components.schemas.Item.oneOf",
+    ] {
+        let change = diff
+            .changes
+            .iter()
+            .find(|change| change.path == path)
+            .unwrap_or_else(|| panic!("missing change {path}: {:?}", diff.changes));
+        assert!(change.breaking, "{path} must be breaking");
+    }
+}

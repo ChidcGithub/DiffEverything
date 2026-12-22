@@ -6,6 +6,82 @@
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
 
+## Targeted Defect Fix and Quality Audit (post v2.0.0-indev1222-fastup working tree)
+
+Audited the eight requested correctness/resource-safety areas against current
+HEAD and added targeted regression coverage:
+
+- **ResourceBudget and reservations**: archive/document readers
+  (`ZipStream`, `SliceStream`, gzip/zstd/bzip2/xz/lz4 streaming, 7z, RPM, CAB,
+  ISO, XAR TOC/entries, TAR streams and `Package`) now reserve the declared
+  expanded size (or charge chunks before growing the output buffer) instead of
+  allocating/decompressing before checking the shared budget. `ResourceBudget`
+  uses acquire/release atomics and concurrent reservation/release stress
+  coverage; `InflightGate` and `SliceFileCache` arithmetic is overflow-safe
+  near `u64::MAX`.
+- **Archive duplicates and path conflicts**: normalized duplicate entry names
+  (ZIP, 7z, TAR, CPIO, AR, ISO, CAB, RPM, XAR) emit a warning and mark the
+  archive incomplete (`ctx.omit()`), so overwritten entries are never silently
+  lost; ZIP and 7z duplicate fixtures are covered.
+- **XML parsing**: raw text nodes retain leading/trailing whitespace and
+  whitespace-only nodes, mixed content preserves text/child order via an
+  additive `content` index array while keeping `children`, and duplicate
+  attributes are rejected. Leaf/elemen-only fast paths avoid extra allocations.
+- **OpenAPI breaking rules**: changed `pattern`, `multipleOf`, `format`,
+  `const`, exclusive bounds, `minContains`/`maxContains`, added type/enum/
+  composition constraints, and `nullable: true` removal are conservatively
+  classified as potentially breaking instead of safe.
+- **JSON fast path**: differential tests compare the large-array fast path with
+  the full structured diff for identical input, nested/Unicode/pretty-printed
+  edits, insertion, deletion, moves (including moved+edited), element-count and
+  update-count boundaries, and report truncation; ambiguous moves defer to the
+  full path.
+- **Myers deadline**: an expired-deadline regression test confirms the
+  conservative delete+insert fallback reports every difference without setting
+  `truncated`; truncation remains reserved for changes actually dropped by the
+  report cap.
+- **Parallel ZIP budget determinism**: parallel batches reserve the whole
+  estimated budget atomically before decoding and settle actual usage once, so
+  tight-budget results match across `--jobs 1` and `--jobs 4`; a deterministic
+  comparison test covers this.
+- **Performance check**: release binary before/after comparison on synthetic
+  large ZIP (400 entries), gzip (~9 MB), XML (~2.7 MB) and JSON fast-path
+  (~640 KB) workloads showed no material regression (ZIP/gzip/JSON within
+  noise or slightly faster; XML within a few percent after the leaf fast path).
+- **Regression tests added**:
+  `inflight_gate_handles_limits_near_u64_max`,
+  `resource_budget_concurrent_reservations_never_exceed_the_cap`,
+  `zip_and_tar_entries_reserve_expanded_budget_before_reading`,
+  `streaming_decompression_charges_budget_before_growing_output`,
+  `budgeted_lzma_and_snappy_charge_before_materializing`,
+  `exact_fit_budget_still_rejects_stream_larger_than_declared_size`,
+  `zip_duplicate_paths_warn_and_mark_the_archive_incomplete`,
+  `seven_zip_duplicate_entries_mark_the_archive_incomplete`,
+  `archive_duplicate_helper_preserves_last_entry_and_marks_incomplete`,
+  `xml_preserves_whitespace_mixed_content_and_rejects_duplicate_attributes`,
+  `openapi_pattern_and_other_constraint_changes_are_breaking`,
+  `openapi_additional_constraints_and_nullable_removal_are_conservative`,
+  `json_fast_path_matches_full_comparison_for_supported_edits`,
+  `json_fast_path_declines_moves_insertions_deletions_and_boundaries`,
+  `json_fast_path_matches_full_comparison_for_truncation`,
+  `myers_deadline_fallback_keeps_all_differences_complete`, and
+  `parallel_zip_budget_results_are_deterministic_across_jobs`.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
+cargo clippy --workspace --all-targets --locked -- -D warnings               passed
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
+cargo test --workspace --locked                                              passed: 1116 tests
+cargo test --workspace --locked --no-default-features                        passed: 1075 tests
+cargo test --workspace --locked --all-features                               passed: 1145 tests
+cargo build --release --locked -p diff-cli --all-features                    passed
+scripts/smoke-test.ps1 -Exe target/release/diff-everything.exe               passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.0-indev1222-fastup (Cyprus)
+```
+
 ## Multi-Agent Format Expansion (post v2.0.0-indev1222-fastup working tree)
 
 Implemented in parallel worktrees and integrated without removing existing
