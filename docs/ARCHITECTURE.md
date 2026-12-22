@@ -33,6 +33,8 @@ crates/
 │  │  ├─ image.rs            pixel-level diff
 │  │  ├─ media.rs            video metadata/packet hashes and audio RMS waveform
 │  │  ├─ packages.rs         SquashFS/Snap/AppImage/Flatpak/DMG/MSIX/AAB/ext4
+│  │  ├─ filesystems.rs      bounded FAT12/16/32, NTFS $MFT and HFS/HFS+ metadata parsers
+│  │  ├─ rar.rs              bounded RAR4/RAR5 header/metadata parser (no external tools)
 │  │  ├─ serialization.rs    CBOR/MessagePack/generic protobuf wire decoding
 │  │  ├─ tabular.rs          Parquet/Avro/ORC schema and record comparison
 │  │  ├─ bson.rs            BSON binary documents

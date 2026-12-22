@@ -576,6 +576,68 @@ const FORMATS: &[FormatInfo] = &[
         notes: &[],
     },
     FormatInfo {
+        name: "rar",
+        category: "Archives and packages",
+        aliases: &["rar", "rar4", "rar5"],
+        summary: "RAR4/RAR5 archives (bounded header metadata comparison).",
+        features: &[
+            "Archive main header flags and volume metadata",
+            "File header names, sizes, CRC32, timestamps, attributes and split/encryption flags",
+            "RAR5 extra records (BLAKE2sp hashes, extra times, versions, redirections, owners)",
+            "Packed-payload SHA-256 without decompressing or spawning external tools",
+        ],
+        notes: &[
+            "No `unrar`/`7z`/`rar` process is required; payload contents are not decompressed.",
+            "Bounded header/extra-record/name caps; malformed or encrypted-header archives fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "fat",
+        category: "Archives and packages",
+        aliases: &["fat", "fat12", "fat16", "fat32", "vfat", "ima"],
+        summary: "FAT12/FAT16/FAT32 filesystem images (bounded metadata).",
+        features: &[
+            "Boot sector/BPB as well as volume label, serial, media and geometry",
+            "FAT allocation summary (clusters, free/used/EOF/bad, links, cycle detection)",
+            "Bounded root directory entries with attributes, sizes, first cluster, timestamps, digests and VFAT LFN names",
+        ],
+        notes: &[
+            "Metadata-only: does not extract file payloads or recurse into subdirectories.",
+            "Caps cluster scans/root entries; malformed images fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "ntfs",
+        category: "Archives and packages",
+        aliases: &["ntfs"],
+        summary: "NTFS filesystem images (bounded boot sector and $MFT metadata).",
+        features: &[
+            "Boot sector/BPB: OEM, geometry, cluster size, MFT/MFTMirr location, record sizes and volume serial",
+            "Bounded $MFT record parsing with FILE signature and update-sequence fixup validation",
+            "$STANDARD_INFORMATION, $FILE_NAME and $DATA metadata (names, parent, flags, sizes, timestamps, resident digests)",
+        ],
+        notes: &[
+            "Metadata-only: does not extract non-resident file data or walk directories.",
+            "Caps MFT records/bytes/attributes; malformed records or fixups fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
+        name: "hfs",
+        category: "Archives and packages",
+        aliases: &["hfs", "hfs+", "hfsplus", "hfsx"],
+        summary: "HFS, HFS+ and HFSX filesystem images (bounded metadata).",
+        features: &[
+            "HFS+/HFSX volume header: block size/count, free blocks, timestamps, attributes, finder info and encodings",
+            "Allocation/extents/catalog/attributes/startup fork extents and journal info",
+            "Bounded B-tree header node summary for catalog/extents/attributes forks",
+            "HFS classic MDB fields, volume name and extents overflow/catalog extents",
+        ],
+        notes: &[
+            "Metadata-only: does not read catalog leaf records, directories or file data.",
+            "Malformed or implausible headers are rejected so arbitrary binaries are not misdetected.",
+        ],
+    },
+    FormatInfo {
         name: "parquet",
         category: "Serialized data",
         aliases: &["parquet"],

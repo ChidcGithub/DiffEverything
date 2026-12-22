@@ -388,3 +388,118 @@ fn detects_open_ssh_keys_with_authorized_keys_options() {
         FileKind::Text
     );
 }
+
+fn minimal_fat_boot(with_label: bool) -> Vec<u8> {
+    let mut boot = vec![0u8; 512];
+    boot[0] = 0xeb;
+    boot[1] = 0x3c;
+    boot[2] = 0x90;
+    boot[3..11].copy_from_slice(b"MSDOS5.0");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 1;
+    boot[17..19].copy_from_slice(&16u16.to_le_bytes());
+    boot[19..21].copy_from_slice(&16u16.to_le_bytes());
+    boot[21] = 0xf8;
+    boot[22..24].copy_from_slice(&1u16.to_le_bytes());
+    boot[38] = 0x29;
+    if with_label {
+        boot[54..62].copy_from_slice(b"FAT12   ");
+    }
+    boot[510] = 0x55;
+    boot[511] = 0xaa;
+    boot
+}
+
+fn minimal_ntfs_boot() -> Vec<u8> {
+    let mut boot = vec![0u8; 512];
+    boot[0] = 0xeb;
+    boot[1] = 0x52;
+    boot[2] = 0x90;
+    boot[3..11].copy_from_slice(b"NTFS    ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1;
+    boot[21] = 0xf8;
+    boot[24..26].copy_from_slice(&63u16.to_le_bytes());
+    boot[26..28].copy_from_slice(&255u16.to_le_bytes());
+    boot[40..48].copy_from_slice(&100u64.to_le_bytes());
+    boot[48..56].copy_from_slice(&4u64.to_le_bytes());
+    boot[56..64].copy_from_slice(&8u64.to_le_bytes());
+    boot[64] = 0xf6;
+    boot[68] = 1;
+    boot[510] = 0x55;
+    boot[511] = 0xaa;
+    boot
+}
+
+fn minimal_hfs_plus() -> Vec<u8> {
+    let mut image = vec![0u8; 4096];
+    let header = 1024usize;
+    image[header..header + 2].copy_from_slice(&0x482bu16.to_be_bytes());
+    image[header + 2..header + 4].copy_from_slice(&4u16.to_be_bytes());
+    image[header + 40..header + 44].copy_from_slice(&512u32.to_be_bytes());
+    image[header + 44..header + 48].copy_from_slice(&8u32.to_be_bytes());
+    image[header + 48..header + 52].copy_from_slice(&4u32.to_be_bytes());
+    // Allocation fork: logical size = total blocks * block size, one extent.
+    image[header + 112..header + 120].copy_from_slice(&4096u64.to_be_bytes());
+    image[header + 124..header + 128].copy_from_slice(&8u32.to_be_bytes());
+    image[header + 128..header + 132].copy_from_slice(&0u32.to_be_bytes());
+    image[header + 132..header + 136].copy_from_slice(&8u32.to_be_bytes());
+    image
+}
+
+#[test]
+fn detects_rar_and_filesystem_image_magic() {
+    assert_eq!(
+        detect_bytes("archive", b"Rar!\x1a\x07\x00rest"),
+        FileKind::Rar
+    );
+    assert_eq!(
+        detect_bytes("archive", b"Rar!\x1a\x07\x01\x00rest"),
+        FileKind::Rar
+    );
+    assert_eq!(detect_bytes("archive.rar", b"not rar"), FileKind::Rar);
+    assert_eq!(detect_bytes("disk.fat", b"anything"), FileKind::Fat);
+    assert_eq!(detect_bytes("disk.ntfs", b"anything"), FileKind::Ntfs);
+    assert_eq!(detect_bytes("disk.hfs", b"anything"), FileKind::Hfs);
+
+    let fat = minimal_fat_boot(true);
+    assert_eq!(detect_bytes("disk.img", &fat), FileKind::Fat);
+    assert_eq!(detect_bytes("disk.unknownext", &fat), FileKind::Fat);
+    let fat_no_label = minimal_fat_boot(false);
+    assert_eq!(detect_bytes("disk.img", &fat_no_label), FileKind::Fat);
+    assert_eq!(
+        detect_bytes("disk.unknownext", &fat_no_label),
+        FileKind::Binary
+    );
+
+    let ntfs = minimal_ntfs_boot();
+    assert_eq!(detect_bytes("disk.img", &ntfs), FileKind::Ntfs);
+    assert_eq!(detect_bytes("disk.unknownext", &ntfs), FileKind::Ntfs);
+
+    let hfs_plus = minimal_hfs_plus();
+    assert_eq!(detect_bytes("disk.img", &hfs_plus), FileKind::Hfs);
+    assert_eq!(detect_bytes("disk.unknownext", &hfs_plus), FileKind::Hfs);
+}
+
+#[test]
+fn filesystem_detection_rejects_lookalikes_and_bad_geometry() {
+    let mut bad_fat = minimal_fat_boot(true);
+    bad_fat[13] = 3; // not a power of two
+    assert_eq!(detect_bytes("disk.img", &bad_fat), FileKind::Binary);
+
+    let mut bad_ntfs = minimal_ntfs_boot();
+    bad_ntfs[4] = b'X';
+    assert_eq!(detect_bytes("disk.img", &bad_ntfs), FileKind::Binary);
+
+    let mut bogus_hfs = vec![0u8; 4096];
+    bogus_hfs[1024..1026].copy_from_slice(&0x482bu16.to_be_bytes());
+    bogus_hfs[1026..1028].copy_from_slice(&4u16.to_be_bytes());
+    assert_eq!(detect_bytes("disk.img", &bogus_hfs), FileKind::Binary);
+
+    assert_eq!(
+        detect_bytes("notes.txt", b"Rar! is not a signature\n"),
+        FileKind::Text
+    );
+}

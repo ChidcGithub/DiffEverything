@@ -39,3 +39,6 @@ mod formats;
 
 #[path = "cases/robustness.rs"]
 mod robustness;
+
+#[path = "cases/rar_filesystems.rs"]
+mod rar_filesystems;

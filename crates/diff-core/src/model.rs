@@ -47,6 +47,7 @@ pub enum FileKind {
     Directory,
     Zip,
     SevenZip,
+    Rar,
     Tar,
     Deb,
     Rpm,
@@ -78,6 +79,9 @@ pub enum FileKind {
     Msix,
     Aab,
     Ext4,
+    Fat,
+    Ntfs,
+    Hfs,
     Parquet,
     Avro,
     Orc,
@@ -138,6 +142,7 @@ impl FileKind {
             Self::Directory => "directory",
             Self::Zip => "zip",
             Self::SevenZip => "7z",
+            Self::Rar => "rar",
             Self::Tar => "tar",
             Self::Deb => "deb",
             Self::Rpm => "rpm",
@@ -168,6 +173,9 @@ impl FileKind {
             Self::Msix => "msix",
             Self::Aab => "aab",
             Self::Ext4 => "ext4",
+            Self::Fat => "fat",
+            Self::Ntfs => "ntfs",
+            Self::Hfs => "hfs",
             Self::Parquet => "parquet",
             Self::Avro => "avro",
             Self::Orc => "orc",
@@ -252,6 +260,10 @@ impl FileKind {
                 | Self::Gguf
                 | Self::Onnx
                 | Self::Certificate
+                | Self::Rar
+                | Self::Fat
+                | Self::Ntfs
+                | Self::Hfs
         )
     }
 

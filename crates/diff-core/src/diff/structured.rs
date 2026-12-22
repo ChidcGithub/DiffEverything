@@ -59,6 +59,10 @@ pub fn format_label(kind: FileKind) -> &'static str {
         FileKind::Gguf => "gguf",
         FileKind::Onnx => "onnx",
         FileKind::Certificate => "certificate",
+        FileKind::Rar => "rar",
+        FileKind::Fat => "fat",
+        FileKind::Ntfs => "ntfs",
+        FileKind::Hfs => "hfs",
         _ => "structured",
     }
 }
@@ -363,6 +367,10 @@ pub fn parse_structured(kind: FileKind, bytes: &[u8]) -> std::result::Result<Val
         FileKind::Gguf => crate::diff::gguf::parse_gguf(bytes),
         FileKind::Onnx => crate::diff::onnx::parse_onnx(bytes),
         FileKind::Certificate => crate::diff::certificate::parse_certificate(bytes),
+        FileKind::Rar => crate::diff::rar::parse_rar(bytes),
+        FileKind::Fat => crate::diff::filesystems::parse_fat(bytes),
+        FileKind::Ntfs => crate::diff::filesystems::parse_ntfs(bytes),
+        FileKind::Hfs => crate::diff::filesystems::parse_hfs(bytes),
         _ => Err(format!("{} is not a structured format", kind.label())),
     }
 }

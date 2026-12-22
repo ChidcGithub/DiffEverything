@@ -183,6 +183,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
         return FileKind::SevenZip;
     }
+    if bytes.starts_with(b"Rar!\x1a\x07\x00") || bytes.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return FileKind::Rar;
+    }
     if bytes.starts_with(b"PAR1") {
         return FileKind::Parquet;
     }
@@ -215,6 +218,15 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if bytes.len() >= 1082 && bytes[1080..1082] == [0x53, 0xEF] {
         return FileKind::Ext4;
+    }
+    if crate::diff::filesystems::is_fat_boot(bytes, &lower) {
+        return FileKind::Fat;
+    }
+    if crate::diff::filesystems::is_ntfs_boot(bytes) {
+        return FileKind::Ntfs;
+    }
+    if crate::diff::filesystems::is_hfs_volume(bytes) {
+        return FileKind::Hfs;
     }
     if bytes.starts_with(&[0x1F, 0x8B]) {
         return FileKind::Gzip;
@@ -461,6 +473,10 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "flv" => FileKind::Video,
         "zip" | "jar" | "apk" | "whl" => FileKind::Zip,
         "7z" => FileKind::SevenZip,
+        "rar" => FileKind::Rar,
+        "fat" | "ima" => FileKind::Fat,
+        "ntfs" => FileKind::Ntfs,
+        "hfs" | "hfsx" | "hfsplus" => FileKind::Hfs,
         "tar" | "tgz" => FileKind::Tar,
         "deb" => FileKind::Deb,
         "rpm" => FileKind::Rpm,
