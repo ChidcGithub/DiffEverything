@@ -4,7 +4,7 @@ use quick_xml::{Reader, XmlVersion};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub fn format_label(kind: FileKind) -> &'static str {
@@ -957,6 +957,282 @@ pub fn compare_values(
     }
 }
 
+/// Large top-level JSON arrays with only a few raw element changes can be
+/// compared without materializing both `serde_json::Value` trees. The raw
+/// element slices are validated/scanned in place; only the differing elements
+/// are parsed, then diffed through the normal structured path. Any ambiguous
+/// pattern (length changes, many differing elements, duplicate/moved changed
+/// values, JSON5, invalid JSON) returns `None` so the caller uses the full
+/// parser.
+pub fn try_compare_large_json_arrays(
+    left: &[u8],
+    right: &[u8],
+    max_changes: usize,
+) -> Option<StructuredDiff> {
+    const MIN_TOTAL_BYTES: usize = 256 * 1024;
+    const MIN_ELEMENTS: usize = 1_024;
+    const MAX_DIFFERING_POSITIONS: usize = 1_024;
+
+    if left.len().saturating_add(right.len()) < MIN_TOTAL_BYTES {
+        return None;
+    }
+    if !valid_standard_json(left) || !valid_standard_json(right) {
+        return None;
+    }
+    let left_ranges = json_array_element_ranges(left)?;
+    let right_ranges = json_array_element_ranges(right)?;
+    if left_ranges.len() != right_ranges.len() || left_ranges.len() < MIN_ELEMENTS {
+        return None;
+    }
+    let mut differing = Vec::new();
+    for index in 0..left_ranges.len() {
+        let (left_start, left_end) = left_ranges[index];
+        let (right_start, right_end) = right_ranges[index];
+        if left[left_start..left_end] != right[right_start..right_end] {
+            differing.push(index);
+            if differing.len() > MAX_DIFFERING_POSITIONS {
+                return None;
+            }
+        }
+    }
+    if differing.is_empty() {
+        return Some(StructuredDiff {
+            format: "json".to_string(),
+            changes: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    // Track duplicate raw values only for hashes that occur at changed
+    // positions, avoiding full per-element hash maps for the common case.
+    let mut changed_hashes: HashMap<u64, (u32, u32)> =
+        HashMap::with_capacity(differing.len().saturating_mul(2));
+    for &index in &differing {
+        let (left_start, left_end) = left_ranges[index];
+        let (right_start, right_end) = right_ranges[index];
+        changed_hashes
+            .entry(raw_hash(&left[left_start..left_end]))
+            .or_insert((0, 0));
+        changed_hashes
+            .entry(raw_hash(&right[right_start..right_end]))
+            .or_insert((0, 0));
+    }
+    for &(start, end) in &left_ranges {
+        if let Some(counts) = changed_hashes.get_mut(&raw_hash(&left[start..end])) {
+            counts.0 += 1;
+        }
+    }
+    for &(start, end) in &right_ranges {
+        if let Some(counts) = changed_hashes.get_mut(&raw_hash(&right[start..end])) {
+            counts.1 += 1;
+        }
+    }
+    for &index in &differing {
+        let (left_start, left_end) = left_ranges[index];
+        let (right_start, right_end) = right_ranges[index];
+        let left_counts = changed_hashes
+            .get(&raw_hash(&left[left_start..left_end]))
+            .copied()
+            .unwrap_or_default();
+        let right_counts = changed_hashes
+            .get(&raw_hash(&right[right_start..right_end]))
+            .copied()
+            .unwrap_or_default();
+        if left_counts != (1, 0) || right_counts != (0, 1) {
+            return None;
+        }
+    }
+
+    let mut changed: Vec<(usize, Value, Value, u128, u128)> = Vec::with_capacity(differing.len());
+    for &index in &differing {
+        let (left_start, left_end) = left_ranges[index];
+        let (right_start, right_end) = right_ranges[index];
+        let left_value: Value = serde_json::from_slice(&left[left_start..left_end]).ok()?;
+        let right_value: Value = serde_json::from_slice(&right[right_start..right_end]).ok()?;
+        let left_fingerprint = value_fingerprint(&left_value);
+        let right_fingerprint = value_fingerprint(&right_value);
+        changed.push((
+            index,
+            left_value,
+            right_value,
+            left_fingerprint,
+            right_fingerprint,
+        ));
+    }
+    // If changed values collide with each other (within one side or across
+    // different positions), Myers alignment could pair a different index than
+    // the fast positional path. Defer those cases to the full diff.
+    let mut left_fingerprints: HashMap<u128, usize> = HashMap::with_capacity(changed.len());
+    let mut right_fingerprints: HashMap<u128, usize> = HashMap::with_capacity(changed.len());
+    for (position, (_, left_value, right_value, left_fp, right_fp)) in changed.iter().enumerate() {
+        if left_fingerprints.insert(*left_fp, position).is_some()
+            || right_fingerprints.insert(*right_fp, position).is_some()
+        {
+            return None;
+        }
+        if left_fp == right_fp && left_value != right_value {
+            // Fingerprint collision between unequal values; use the full path.
+            return None;
+        }
+    }
+    for (position, (_, left_value, right_value, left_fp, right_fp)) in changed.iter().enumerate() {
+        if let Some(&other) = right_fingerprints.get(left_fp)
+            && other != position
+            && changed[other].2 == *left_value
+        {
+            return None;
+        }
+        if let Some(&other) = left_fingerprints.get(right_fp)
+            && other != position
+            && changed[other].1 == *right_value
+        {
+            return None;
+        }
+    }
+
+    let mut changes = Vec::new();
+    let mut truncated = false;
+    {
+        let mut sink = ChangeSink {
+            changes: &mut changes,
+            max_changes,
+            truncated: &mut truncated,
+        };
+        for (index, left_value, right_value, _, _) in changed {
+            diff_value(&format!("$[{index}]"), &left_value, &right_value, &mut sink);
+            if *sink.truncated {
+                break;
+            }
+        }
+    }
+    Some(StructuredDiff {
+        format: "json".to_string(),
+        changes,
+        truncated,
+    })
+}
+
+fn valid_standard_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
+}
+
+fn skip_json_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\r' | b'\n') {
+        index += 1;
+    }
+    index
+}
+
+fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut index = start;
+            let mut in_string = false;
+            let mut escaped = false;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match byte {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(index + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                index += 1;
+            }
+            None
+        }
+        b'"' => {
+            let mut index = start + 1;
+            let mut escaped = false;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    return Some(index + 1);
+                }
+                index += 1;
+            }
+            None
+        }
+        _ => {
+            let mut index = start;
+            while index < bytes.len()
+                && !matches!(
+                    bytes[index],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}'
+                )
+            {
+                index += 1;
+            }
+            (index > start).then_some(index)
+        }
+    }
+}
+
+fn json_array_element_ranges(bytes: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let mut index = skip_json_whitespace(bytes, 0);
+    if bytes.get(index) != Some(&b'[') {
+        return None;
+    }
+    index += 1;
+    let mut ranges = Vec::new();
+    loop {
+        index = skip_json_whitespace(bytes, index);
+        if bytes.get(index)? == &b']' {
+            index += 1;
+            break;
+        }
+        let start = index;
+        let end = json_value_end(bytes, start)?;
+        ranges.push((start, end));
+        index = skip_json_whitespace(bytes, end);
+        match bytes.get(index)? {
+            b',' => index += 1,
+            b']' => {
+                index += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if skip_json_whitespace(bytes, index) != bytes.len() {
+        return None;
+    }
+    Some(ranges)
+}
+
+fn raw_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ bytes.len() as u64;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &byte in remainder {
+        hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    hash
+}
 pub fn looks_like_openapi(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;

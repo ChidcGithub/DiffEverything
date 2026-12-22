@@ -13,11 +13,12 @@ This pass keeps the feature set and version `2.0.0-indev1222` unchanged:
 - Performance: measured against the saved all-features `v2.0.0-indev1222`
   binary; full results and trade-offs are in `docs/PERFORMANCE.md`. Highlights:
   49 MB text 2.25x faster with 97% lower peak memory (8.9 MB vs 291.9 MB);
-  10k directory 4.55x faster; 10k ZIP 2.86x faster with `expanded_bytes`
-  164 MB -> 0.13 MB; 10k TAR 1.27x faster and 154.9 MB -> 25.1 MB;
-  default-capped JAR 13.3 s -> 0.75 s and 266.7 MB -> 111.3 MB; full JAR
-  18.4 s -> 2.78 s and 314.6 MB -> 174.0 MB; Weixin APK 11.0 s -> 5.49 s and
-  938.9 MB -> 169.4 MB.
+  `json-large` 3.41x faster with 85% lower peak memory (16.3 MB vs 109.4 MB)
+  and a byte-identical report; 10k directory 4.55x faster; 10k ZIP 2.86x
+  faster with `expanded_bytes` 164 MB -> 0.13 MB; 10k TAR 1.27x faster and
+  154.9 MB -> 25.1 MB; default-capped JAR 13.3 s -> 0.75 s and 266.7 MB ->
+  111.3 MB; full JAR 18.4 s -> 2.78 s and 314.6 MB -> 174.0 MB; Weixin APK
+  11.0 s -> 5.49 s and 938.9 MB -> 169.4 MB.
 - Stability/input-trust hardening in this pass: PDF page count and
   operand-array recursion caps; RTF group nesting and MIME part caps; pickle
   conversion depth and YAML document count caps; CAB entry limit enforced
@@ -43,8 +44,9 @@ This pass keeps the feature set and version `2.0.0-indev1222` unchanged:
   `rejects_declared_lengths_beyond_remaining_input`,
   `bounds_pdf_operand_array_recursion`,
   `rejects_excessive_rtf_group_nesting`,
-  `rejects_excessive_mime_parts`, and
-  `large_disjoint_arrays_report_bounded_changes`.
+  `rejects_excessive_mime_parts`,
+  `large_disjoint_arrays_report_bounded_changes`, and
+  `large_json_array_fast_path_matches_full_tree_diff`.
 
 Local verification (Windows x86_64, Rust 1.100.1):
 
@@ -53,9 +55,9 @@ cargo fmt --all -- --check                                                   pas
 cargo clippy --workspace --all-targets --locked -- -D warnings               passed
 cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings passed
 cargo clippy --workspace --all-targets --locked --all-features -- -D warnings passed
-cargo test --workspace --locked                                              passed: 791 tests
-cargo test --workspace --locked --no-default-features                        passed: 750 tests
-cargo test --workspace --locked --all-features                               passed: 811 tests
+cargo test --workspace --locked                                              passed: 792 tests
+cargo test --workspace --locked --no-default-features                        passed: 751 tests
+cargo test --workspace --locked --all-features                               passed: 812 tests
 cargo build --release --locked -p diff-cli --all-features                    passed
 scripts/smoke-test.ps1 (full release binary)                                 passed: 189 passed, 0 failed
 ```

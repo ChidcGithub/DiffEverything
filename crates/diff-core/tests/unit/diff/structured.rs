@@ -97,6 +97,47 @@ fn identical_json_has_no_changes() {
 }
 
 #[test]
+fn large_json_array_fast_path_matches_full_tree_diff() {
+    let mut left = String::from("[");
+    let mut right = String::from("[");
+    let pad = "x".repeat(96);
+    for index in 0..3_000 {
+        if index > 0 {
+            left.push(',');
+            right.push(',');
+        }
+        let left_value = index * 3;
+        let right_value = if index == 1_500 { -1 } else { index * 3 };
+        left.push_str(&format!(
+            r#"{{"id":{index},"name":"record-{index}","value":{left_value},"tags":["a","b"],"pad":"{pad}"}}"#
+        ));
+        let tags = if index == 2_999 {
+            r#"["a","b","changed"]"#
+        } else {
+            r#"["a","b"]"#
+        };
+        right.push_str(&format!(
+            r#"{{"id":{index},"name":"record-{index}","value":{right_value},"tags":{tags},"pad":"{pad}"}}"#
+        ));
+    }
+    left.push(']');
+    right.push(']');
+    let fast = try_compare_large_json_arrays(left.as_bytes(), right.as_bytes(), 500)
+        .expect("large sparse JSON array should use the streaming path");
+    let left_value: Value = serde_json::from_str(&left).unwrap();
+    let right_value: Value = serde_json::from_str(&right).unwrap();
+    let full = compare_values("json", &left_value, &right_value, 500);
+    assert_eq!(
+        serde_json::to_value(&fast).unwrap(),
+        serde_json::to_value(&full).unwrap()
+    );
+    assert_eq!(fast.changes.len(), 2);
+
+    let extended = format!("{},{{}}]", left.trim_end_matches(']'));
+    assert!(try_compare_large_json_arrays(left.as_bytes(), extended.as_bytes(), 500).is_none());
+}
+
+#[test]
 fn large_disjoint_arrays_report_bounded_changes() {
     let left = Value::Array(
         (0..2_000)

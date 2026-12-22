@@ -22,7 +22,7 @@ a few MB of peak RSS between runs.
 | `text-prefix` | 79.6 | 47.9 | 60% | 37.0 | 8.7 | 24% | 9.1 / 23.0 | 0 / 0 |
 | `text-prefix-large` | 315.0 | 139.7 | 44% | 291.9 | 8.9 | 3% | 93.1 / 232.9 | 0 / 0 |
 | `text-insert` | 51.9 | 43.6 | 84% | 21.6 | 4.0 | 19% | 4.6 / 4.6 | 0 / 0 |
-| `json-large` | 228.0 | 175.6 | 77% | 109.4 | 108.5 | 99% | 6.3 / 6.3 | 0 / 0 |
+| `json-large` | 228.0 | 66.9 | 29% | 109.4 | 16.3 | 15% | 6.3 / 6.3 | 0 / 0 |
 | `directory-10k` | 4070.3 | 894.8 | 22% | 20.7 | 21.0 | 101% | 0.8 / 0.4 | 0 / 0 |
 | `zip-10k` | 271.7 | 95.0 | 35% | 37.9 | 33.2 | 88% | 3.6 / 3.6 | 164 / 0.13 |
 | `tar-10k` | 237.0 | 186.8 | 79% | 154.9 | 25.1 | 16% | 97.7 / 107.8 | 80.09 / 0.06 |
@@ -77,6 +77,14 @@ What moved the numbers:
   records before materializing JSON values, section/segment hashing uses a
   fast 64-bit digest (same 16-hex field format), and left/right executable
   and 7z parses run in parallel.
+- **Large JSON arrays**: valid top-level JSON arrays with at least 1k
+  elements and only a sparse set of changed raw elements are scanned in
+  place; syntax is checked with a zero-allocation serde visitor, raw duplicate
+  checks only track changed-value hashes, and only differing elements are
+  parsed into `Value`s for the normal recursive diff. Length changes, large
+  edit counts, duplicate/moved changed values and JSON5/invalid inputs fall
+  back to the full tree parser. `json-large` drops from 175.6 ms / 108.5 MB
+  to 66.9 ms / 16.3 MB, with a byte-for-byte identical JSON report.
 - **Input trust fixes found in the audit**: PDF page count (10,000) and
   operand array nesting (32) caps; RTF group nesting (4,096) and MIME part
   count (10,000) caps; pickle conversion depth (256) and YAML document count
@@ -93,11 +101,12 @@ Honest trade-offs and remaining gaps:
   memory; the file-backed cache still reads slightly more bytes (97.7 MB ->
   107.8 MB) to avoid retaining the archives. The 10k ZIP case was already
   low-memory in the baseline (37.9 MB -> 33.2 MB).
-- `json-large` still materializes two `serde_json::Value` trees; memory is
-  nearly unchanged (109.4 MB -> 108.5 MB). Streaming JSON structural diff is
-  the main remaining memory opportunity. PDF/Office timings are dominated by
-  process startup/parsing noise and are effectively at parity (single-part
-  Office values vary by several ms and a few MB between runs).
+- JSON arrays with insertions/deletions, many changed elements or ambiguous
+  duplicate/moved changed values still fall back to full `serde_json::Value`
+  trees, so their memory remains proportional to the parsed document.
+  PDF/Office timings are dominated by process startup/parsing noise and are
+  effectively at parity (single-part Office values vary by several ms and a
+  few MB between runs).
 - Executable section/segment/code `digest` fields stay 16-hex strings but are
   now produced by a fast 64-bit hash instead of the previous byte-at-a-time
   FNV-1a; the actual digest values therefore differ from earlier releases.

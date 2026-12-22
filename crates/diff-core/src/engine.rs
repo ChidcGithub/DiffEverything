@@ -2407,6 +2407,28 @@ impl DiffEngine {
                 structured::format_label(right_kind)
             )
         };
+        if left_kind == FileKind::Json
+            && right_kind == FileKind::Json
+            && let Some(mut diff) = structured::try_compare_large_json_arrays(
+                left,
+                right,
+                self.options.max_json_changes,
+            )
+        {
+            diff.format = format.clone();
+            ctx.summary.structured_changes += diff.changes.len();
+            let status = if diff.changes.is_empty() {
+                DiffStatus::Equal
+            } else {
+                DiffStatus::Different
+            };
+            let detail_truncated = diff.truncated && !self.structured_cap_is_display_only();
+            return mark_truncation(
+                DiffNode::new(label, status, DiffBody::Structured(diff)),
+                false,
+                detail_truncated,
+            );
+        }
         let (left_result, right_result) = rayon::join(
             || structured::parse_structured(left_kind, left),
             || structured::parse_structured(right_kind, right),
