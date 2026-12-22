@@ -111,6 +111,12 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if bytes.starts_with(b"dex\n") {
         return FileKind::Dex;
     }
+    if crate::diff::pyc::looks_like_pyc(bytes) {
+        return FileKind::Pyc;
+    }
+    if crate::diff::lua_bytecode::looks_like_lua_bytecode(bytes) {
+        return FileKind::LuaBytecode;
+    }
     if bytes.starts_with(b"MThd") {
         return FileKind::Midi;
     }
@@ -183,6 +189,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
         && u16::from_be_bytes([bytes[6], bytes[7]]) >= 45
     {
         return FileKind::JavaClass;
+    }
+    if crate::diff::dotnet::looks_like_dotnet_pe(bytes, &lower) {
+        return FileKind::DotNetMetadata;
     }
     if is_executable(bytes) {
         return FileKind::Executable;
@@ -497,6 +506,9 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "mo" | "gmo" => FileKind::Mo,
         "wasm" => FileKind::Wasm,
         "class" => FileKind::JavaClass,
+        "pyc" | "pyo" => FileKind::Pyc,
+        "luac" => FileKind::LuaBytecode,
+        "netmodule" | "winmd" => FileKind::DotNetMetadata,
         "dex" => FileKind::Dex,
         "db" | "sqlite" | "sqlite3" => FileKind::Sqlite,
         "exe" | "dll" | "so" | "dylib" | "elf" | "macho" | "o" => FileKind::Executable,
@@ -577,7 +589,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         | "sql" | "graphql" | "gql" | "proto" | "gradle" | "lock" | "gitignore" | "dockerfile"
         | "makefile" | "cmake" | "tex" | "lua" | "r" | "dart" | "scala" | "clj" | "ex" | "exs"
         | "erl" | "hs" | "zig" | "nim" | "v" | "sol" | "asm" | "s" | "reg" => FileKind::Text,
-        "bin" | "dat" | "pyc" => FileKind::Binary,
+        "bin" | "dat" => FileKind::Binary,
         _ => FileKind::Unknown,
     };
     Some(kind)

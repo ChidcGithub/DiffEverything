@@ -19,6 +19,9 @@ macro_rules! options {
     (@value $field:ident) => { $field };
 }
 
+#[path = "cases/bytecode_dotnet.rs"]
+mod bytecode_dotnet;
+
 #[path = "cases/columnar_stores.rs"]
 mod columnar_stores;
 

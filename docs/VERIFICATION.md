@@ -57,6 +57,39 @@ cargo clippy -p diff-core --all-targets -- -D warnings                  passed
 cargo clippy -p diff-cli --all-targets -- -D warnings                   passed
 ```
 
+## Bytecode and .NET Metadata Parsers (post v2.0.0-indev1222-fastup working tree)
+
+Added bounded, panic-safe semantic parsers for Python `.pyc` (2.7–3.14),
+Lua 5.1–5.4 bytecode and .NET PE/CLI metadata:
+
+- **Python `.pyc`** (`diff/pyc.rs`): known release magic table (2.7 through
+  3.14), timestamp/source-size headers and PEP 552 timestamp/hash headers with
+  flag validation; bounded marshal decoder for code objects, strings/bytes,
+  ints/bigints/floats/complex, tuples/lists/dicts/sets/slices, references and
+  FLAG_REF with depth/object/container/string/retention caps; extracts code
+  filename/name/qualname, first line, argument counts/flags, bytecode digest,
+  constants digest/summary, names/varnames/freevars/cellvars and line/exception
+  table presence plus nested code objects.
+- **Lua bytecode** (`diff/lua_bytecode.rs`): `\x1bLua` 5.1–5.4 headers with
+  little/big-endian and 4/8-byte integer/number validation (including LUAC_DATA,
+  LUAC_INT/LUAC_NUM probes), bounded prototypes, decoded instruction summaries,
+  constants/upvalues/nested prototypes and capped debug line/locals/upvalue
+  metadata.
+- **.NET metadata** (`diff/dotnet.rs`): PE/COFF CLI header mapping, `BSJB`
+  metadata root/stream headers (`#~`, `#-`, `#Strings`, `#US`, `#GUID`,
+  `#Blob`), table stream validation and row-size/index-width calculation with
+  bounded row counts; decodes Module, TypeRef, TypeDef, Field, MethodDef, Param,
+  MemberRef, Assembly/AssemblyRef, resolves heap string/blob/GUID references,
+  decodes field/method signatures, computes public key tokens, summarizes
+  CustomAttributes and emits deterministic per-table/stream digests. `.dll`/
+  `.exe` PE files with a CLI directory route to `dotnet-metadata`; native PEs
+  remain generic executables.
+- **Fallback and tests**: malformed parsers fall back through the existing
+  structured-to-binary path with a warning. Unit fixtures are synthesized in
+  `tests/unit/diff/{pyc,lua_bytecode,dotnet}.rs`; integration coverage in
+  `tests/cases/bytecode_dotnet.rs` covers semantic diff/equality, lazy mode and
+  malformed fallback.
+
 ## AI Model Diff Enhancement (post v2.0.0-indev1222-fastup working tree)
 
 Enhanced AI/model diffing (NumPy `.npy`/`.npz`, safetensors, GGUF, ONNX) from

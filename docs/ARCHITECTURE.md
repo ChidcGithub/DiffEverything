@@ -40,6 +40,9 @@ crates/
 │  │  ├─ tabular.rs          Parquet/Avro/ORC schema and record comparison
 │  │  ├─ bson.rs            BSON binary documents
 │  │  ├─ certificate.rs     X.509 certificate parser and OpenSSH cert model
+│  │  ├─ dotnet.rs          bounded PE/CLI (.NET) metadata parser
+│  │  ├─ lua_bytecode.rs    bounded Lua 5.1–5.4 bytecode parser
+│  │  ├─ pyc.rs             bounded Python .pyc marshal/code-object parser
 │  │  ├─ compression_extra.rs bounded LZMA-Alone and Snappy framed decoders
 │  │  ├─ config_formats.rs  HCL/Terraform subset parser
 │  │  ├─ gguf.rs            GGUF model parser and quantized block decoder

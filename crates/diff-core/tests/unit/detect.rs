@@ -103,6 +103,62 @@ fn detects_archives() {
 }
 
 #[test]
+fn detects_python_lua_and_dotnet_formats() {
+    assert_eq!(
+        detect_bytes("unknown", &[0x03, 0xf3, 0x0d, 0x0a, 0, 0, 0, 0]),
+        FileKind::Pyc
+    );
+    assert_eq!(
+        detect_bytes("module.pyc", &[0xa7, 0x0d, 0x0d, 0x0a]),
+        FileKind::Pyc
+    );
+    assert_eq!(
+        detect_bytes("module.pyc", b"not valid bytecode"),
+        FileKind::Pyc
+    );
+    assert_eq!(
+        detect_bytes("unknown", b"\x1bLua\x54\x00rest"),
+        FileKind::LuaBytecode
+    );
+    assert_eq!(
+        detect_bytes("chunk.luac", b"anything"),
+        FileKind::LuaBytecode
+    );
+    assert_eq!(detect_bytes("source.lua", b"print('hi')\n"), FileKind::Text);
+
+    let dotnet = minimal_pe_with_cli(0x2000, 72);
+    assert_eq!(
+        detect_bytes("library.dll", &dotnet),
+        FileKind::DotNetMetadata
+    );
+    assert_eq!(
+        detect_bytes("program.exe", &dotnet),
+        FileKind::DotNetMetadata
+    );
+    let native = minimal_pe_with_cli(0, 0);
+    assert_eq!(detect_bytes("native.dll", &native), FileKind::Executable);
+    assert_eq!(detect_bytes("native.exe", &native), FileKind::Executable);
+}
+
+fn minimal_pe_with_cli(cli_rva: u32, cli_size: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x180];
+    bytes[0..2].copy_from_slice(b"MZ");
+    bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84usize;
+    bytes[coff..coff + 2].copy_from_slice(&0x14cu16.to_le_bytes());
+    bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+    bytes[coff + 16..coff + 18].copy_from_slice(&0xe0u16.to_le_bytes());
+    let optional = 0x98usize;
+    bytes[optional..optional + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+    bytes[optional + 92..optional + 96].copy_from_slice(&16u32.to_le_bytes());
+    let cli_dir = optional + 96 + 14 * 8;
+    bytes[cli_dir..cli_dir + 4].copy_from_slice(&cli_rva.to_le_bytes());
+    bytes[cli_dir + 4..cli_dir + 8].copy_from_slice(&cli_size.to_le_bytes());
+    bytes
+}
+
+#[test]
 fn extensionless_utf8_is_text() {
     assert_eq!(detect_bytes("README", b"hello\nworld\n"), FileKind::Text);
 }

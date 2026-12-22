@@ -7194,6 +7194,9 @@ impl FormatParser for StructuredParser {
             FileKind::Mo,
             FileKind::Wasm,
             FileKind::JavaClass,
+            FileKind::Pyc,
+            FileKind::LuaBytecode,
+            FileKind::DotNetMetadata,
             FileKind::AndroidXml,
             FileKind::GitIndex,
             FileKind::Ico,
@@ -8929,7 +8932,10 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::BerkeleyDb
         | FileKind::Psd
         | FileKind::Ora
-        | FileKind::Exr => true,
+        | FileKind::Exr
+        | FileKind::Pyc
+        | FileKind::LuaBytecode
+        | FileKind::DotNetMetadata => true,
         FileKind::Certificate => !std::str::from_utf8(bytes)
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,

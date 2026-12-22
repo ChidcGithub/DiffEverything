@@ -1022,6 +1022,52 @@ const FORMATS: &[FormatInfo] = &[
         notes: &[],
     },
     FormatInfo {
+        name: "pyc",
+        category: "Other formats",
+        aliases: &["pyc", "pyo", "python-bytecode"],
+        summary: "Python .pyc bytecode files (2.7 through 3.14).",
+        features: &[
+            "Magic/version detection, timestamp and PEP 552 hash-based headers",
+            "Bounded marshal decoding with reference/flag handling and constants digests",
+            "Code filename/name/qualname, argument flags, locals, line/exception table summaries and nested code objects",
+        ],
+        notes: &["Malformed or unsupported bytecode falls back to binary comparison."],
+    },
+    FormatInfo {
+        name: "lua-bytecode",
+        category: "Other formats",
+        aliases: &["luac", "lua-bytecode", "lua-bytecode-file"],
+        summary: "Lua 5.1–5.4 precompiled bytecode (.luac).",
+        features: &[
+            "Header version/format/endianness/int/float/size validation",
+            "Bounded prototypes with code digests, decoded instruction summaries and constants",
+            "Upvalues, nested prototypes and capped debug line/locals/upvalues metadata",
+        ],
+        notes: &["Malformed or truncated chunks fall back to binary comparison."],
+    },
+    FormatInfo {
+        name: "dotnet-metadata",
+        category: "Other formats",
+        aliases: &[
+            "dotnet",
+            "dotnet-metadata",
+            "cil",
+            "net-assembly",
+            "netmodule",
+            "winmd",
+        ],
+        summary: ".NET PE/COFF CLI metadata assemblies.",
+        features: &[
+            "PE/CLI header, BSJB metadata root and stream heap validation",
+            "Module, TypeRef/TypeDef, Field, MethodDef, Param, MemberRef and Assembly/AssemblyRef tables",
+            "Decoded field/method signatures, public key tokens, custom-attribute summaries and per-table digests",
+        ],
+        notes: &[
+            "Native PE files without a CLI header remain generic executables.",
+            "Malformed metadata falls back to binary comparison.",
+        ],
+    },
+    FormatInfo {
         name: "dex",
         category: "Other formats",
         aliases: &["dex", "dalvik"],
