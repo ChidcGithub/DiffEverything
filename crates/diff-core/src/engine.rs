@@ -7219,6 +7219,10 @@ impl FormatParser for StructuredParser {
             FileKind::BerkeleyDb,
             FileKind::Rtf,
             FileKind::Eml,
+            FileKind::Msg,
+            FileKind::Msi,
+            FileKind::LegacyDoc,
+            FileKind::LegacyPpt,
             FileKind::Epub,
             FileKind::Squashfs,
             FileKind::Snap,
@@ -8935,7 +8939,11 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::Exr
         | FileKind::Pyc
         | FileKind::LuaBytecode
-        | FileKind::DotNetMetadata => true,
+        | FileKind::DotNetMetadata
+        | FileKind::Msg
+        | FileKind::Msi
+        | FileKind::LegacyDoc
+        | FileKind::LegacyPpt => true,
         FileKind::Certificate => !std::str::from_utf8(bytes)
             .is_ok_and(|text| text.contains("-----BEGIN CERTIFICATE-----")),
         _ => false,

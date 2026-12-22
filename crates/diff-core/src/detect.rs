@@ -223,6 +223,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if is_ora(bytes) {
         return FileKind::Ora;
     }
+    if crate::diff::cfb::is_cfb(bytes) {
+        return detect_cfb_kind(bytes);
+    }
     if is_zip(bytes) {
         return FileKind::Zip;
     }
@@ -459,7 +462,96 @@ fn is_container_extension(kind: FileKind) -> bool {
             | FileKind::Lz4
             | FileKind::Lzma
             | FileKind::Snappy
+            | FileKind::Msg
+            | FileKind::Msi
+            | FileKind::LegacyDoc
+            | FileKind::LegacyPpt
     )
+}
+
+fn detect_cfb_kind(bytes: &[u8]) -> FileKind {
+    if let Ok(cfb) = crate::diff::cfb::Cfb::parse(bytes) {
+        let mut has_msi_streams = false;
+        for entry in cfb.streams() {
+            let name = entry.name.as_str();
+            if name.eq_ignore_ascii_case("WordDocument") {
+                return FileKind::LegacyDoc;
+            }
+            if name.eq_ignore_ascii_case("PowerPoint Document") {
+                return FileKind::LegacyPpt;
+            }
+            if name.eq_ignore_ascii_case("__properties_version1.0")
+                || name.starts_with("__substg1.0_")
+                || name.starts_with("__recip_version1.0_")
+                || name.starts_with("__attach_version1.0_")
+            {
+                return FileKind::Msg;
+            }
+            let decoded = crate::diff::msi::decode_stream_name(name);
+            if decoded.eq_ignore_ascii_case("_StringPool")
+                || decoded.eq_ignore_ascii_case("_StringData")
+                || decoded.eq_ignore_ascii_case("_Columns")
+                || decoded.eq_ignore_ascii_case("_Tables")
+            {
+                has_msi_streams = true;
+            }
+        }
+        if has_msi_streams {
+            return FileKind::Msi;
+        }
+    }
+    let window = bytes.get(..bytes.len().min(65_536)).unwrap_or(bytes);
+    if contains_utf16le(window, "WordDocument") {
+        return FileKind::LegacyDoc;
+    }
+    if contains_utf16le(window, "PowerPoint Document") {
+        return FileKind::LegacyPpt;
+    }
+    if contains_utf16le(window, "__properties_version1.0")
+        || contains_utf16le(window, "__substg1.0_")
+        || contains_utf16le(window, "__recip_version1.0_")
+        || contains_utf16le(window, "__attach_version1.0_")
+    {
+        return FileKind::Msg;
+    }
+    if contains_utf16le(window, "_StringPool")
+        || contains_utf16le(window, "_StringData")
+        || contains_utf16le(window, "_Columns")
+        || contains_utf16le(window, "_Tables")
+    {
+        return FileKind::Msi;
+    }
+    FileKind::Binary
+}
+
+fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
+    let units = needle.encode_utf16().collect::<Vec<_>>();
+    if units.is_empty() {
+        return true;
+    }
+    let needle_len = units.len();
+    if haystack.len() < needle_len.saturating_mul(2) {
+        return false;
+    }
+    let last = haystack.len() - needle_len * 2;
+    for start in (0..=last).step_by(2) {
+        let mut matched = true;
+        for (index, unit) in units.iter().enumerate() {
+            let offset = start + index * 2;
+            let Some(pair) = haystack.get(offset..offset + 2) else {
+                matched = false;
+                break;
+            };
+            if u16::from_le_bytes([pair[0], pair[1]]) != *unit {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 fn kind_from_name(name: &str) -> Option<FileKind> {
@@ -525,10 +617,12 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "pdf" => FileKind::Pdf,
         "ofd" => FileKind::Ofd,
         "docx" => FileKind::Docx,
-        "doc" => FileKind::Office,
+        "doc" => FileKind::LegacyDoc,
         "xlsx" | "xlsm" | "xls" | "ods" => FileKind::Xlsx,
         "pptx" => FileKind::Pptx,
-        "ppt" => FileKind::Office,
+        "ppt" => FileKind::LegacyPpt,
+        "msg" => FileKind::Msg,
+        "msi" => FileKind::Msi,
         "odt" => FileKind::Odt,
         "odp" => FileKind::Odp,
         "epub" => FileKind::Epub,

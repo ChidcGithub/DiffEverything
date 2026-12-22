@@ -159,6 +159,34 @@ fn minimal_pe_with_cli(cli_rva: u32, cli_size: u32) -> Vec<u8> {
 }
 
 #[test]
+fn detects_legacy_ole_formats_by_extension_and_streams() {
+    assert_eq!(detect_bytes("a.msg", b"junk"), FileKind::Msg);
+    assert_eq!(detect_bytes("a.msi", b"junk"), FileKind::Msi);
+    assert_eq!(detect_bytes("a.doc", b"junk"), FileKind::LegacyDoc);
+    assert_eq!(detect_bytes("a.ppt", b"junk"), FileKind::LegacyPpt);
+    assert_eq!(detect_bytes("a.docx", b"PK\x03\x04"), FileKind::Docx);
+    assert_eq!(detect_bytes("a.xlsx", b"PK\x03\x04"), FileKind::Xlsx);
+    assert_eq!(detect_bytes("a.pptx", b"PK\x03\x04"), FileKind::Pptx);
+
+    let msg = crate::diff::cfb::tests::build_cfb(&[
+        ("__properties_version1.0", &[0u8; 32]),
+        ("__substg1.0_0037001F", &[0u8; 4]),
+    ]);
+    assert_eq!(detect_bytes("message-bin", &msg), FileKind::Msg);
+    let doc = crate::diff::cfb::tests::build_cfb(&[("WordDocument", &[0u8; 32])]);
+    assert_eq!(detect_bytes("document-bin", &doc), FileKind::LegacyDoc);
+    let ppt = crate::diff::cfb::tests::build_cfb(&[("PowerPoint Document", &[0u8; 32])]);
+    assert_eq!(detect_bytes("slides-bin", &ppt), FileKind::LegacyPpt);
+    let msi = crate::diff::cfb::tests::build_cfb(&[
+        ("_StringPool", &[0u8; 16]),
+        ("_StringData", &[0u8; 16]),
+    ]);
+    assert_eq!(detect_bytes("installer-bin", &msi), FileKind::Msi);
+    let generic = crate::diff::cfb::tests::build_cfb(&[("Other", b"value")]);
+    assert_eq!(detect_bytes("generic-bin", &generic), FileKind::Binary);
+}
+
+#[test]
 fn extensionless_utf8_is_text() {
     assert_eq!(detect_bytes("README", b"hello\nworld\n"), FileKind::Text);
 }

@@ -43,6 +43,11 @@ crates/
 │  │  ├─ dotnet.rs          bounded PE/CLI (.NET) metadata parser
 │  │  ├─ lua_bytecode.rs    bounded Lua 5.1–5.4 bytecode parser
 │  │  ├─ pyc.rs             bounded Python .pyc marshal/code-object parser
+│  │  ├─ cfb.rs             shared bounded OLE/CFB container reader
+│  │  ├─ msg.rs             Outlook .msg metadata/recipients/attachments
+│  │  ├─ msi.rs             Windows Installer schema/string-pool/table parser
+│  │  ├─ legacy_doc.rs      Word 97-2003 FIB/Clx text extractor
+│  │  ├─ legacy_ppt.rs      PowerPoint 97-2003 record/text extractor
 │  │  ├─ compression_extra.rs bounded LZMA-Alone and Snappy framed decoders
 │  │  ├─ config_formats.rs  HCL/Terraform subset parser
 │  │  ├─ gguf.rs            GGUF model parser and quantized block decoder

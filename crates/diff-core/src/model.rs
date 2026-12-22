@@ -112,6 +112,10 @@ pub enum FileKind {
     Epub,
     Rtf,
     Eml,
+    Msg,
+    Msi,
+    LegacyDoc,
+    LegacyPpt,
     Video,
     GitHistory,
     JsonLines,
@@ -225,6 +229,10 @@ impl FileKind {
             Self::Epub => "epub",
             Self::Rtf => "rtf",
             Self::Eml => "eml",
+            Self::Msg => "msg",
+            Self::Msi => "msi",
+            Self::LegacyDoc => "doc",
+            Self::LegacyPpt => "ppt",
             Self::Video => "video",
             Self::GitHistory => "git-history",
             Self::JsonLines => "jsonl",
@@ -301,6 +309,10 @@ impl FileKind {
                 | Self::Protobuf
                 | Self::Rtf
                 | Self::Eml
+                | Self::Msg
+                | Self::Msi
+                | Self::LegacyDoc
+                | Self::LegacyPpt
                 | Self::GitHistory
                 | Self::JsonLines
                 | Self::Properties
