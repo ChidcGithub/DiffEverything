@@ -8,7 +8,7 @@
 
 **Semantic diff for everything** — a fast, local, single-binary CLI written in Rust that compares text, code, structured data, AI models, documents, archives, disk images and executables by structure, not just bytes.
 
-![DiffEverything terminal demo](docs/assets/demo.gif)
+![DiffEverything terminal screenshot](docs/assets/screenshot.png)
 
 ## Why DiffEverything
 
