@@ -562,6 +562,56 @@ fn auto_engine_chunked_handles_large_insertions_and_deletions() {
 }
 
 #[test]
+fn auto_engine_edge_configurations_are_valid() {
+    let mut rng = XorShift(0x6a09_e667_f3bc_c908);
+    for limit in [0usize, 1, 2, 7, 64] {
+        for cap in [0usize, 1, 2, 5, 16] {
+            let engine = AutoDiffEngine::new()
+                .with_small_file_limit(limit)
+                .with_max_edit_distance(cap);
+            for case in 0..8 {
+                let old_len = rng.below(260);
+                let new_len = rng.below(260);
+                let old: Vec<u8> = (0..old_len).map(|_| b'a' + rng.below(4) as u8).collect();
+                let new: Vec<u8> = (0..new_len).map(|_| b'a' + rng.below(4) as u8).collect();
+                let first = engine.diff(&old, &new);
+                let second = engine.diff(&old, &new);
+                assert_eq!(first, second, "limit={limit} cap={cap} case={case}");
+                assert_script_is_well_formed(&first.diff, &old, &new);
+                let cost = old.len() + new.len() - 2 * lcs_len(&old, &new);
+                let middle_total = {
+                    let trimmed = fast_diff(&old, &new);
+                    trimmed.old_middle_len + trimmed.new_middle_len
+                };
+                if middle_total <= limit && !first.diff.truncated {
+                    assert_eq!(first.diff.edit_cost(), cost, "limit={limit} cap={cap}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn diff_bytes_larger_random_inputs_stay_minimal_or_truncated() {
+    let mut rng = XorShift(0xbb67_ae85_84ca_a73b);
+    for case in 0..120 {
+        let old_len = rng.below(96);
+        let new_len = rng.below(96);
+        let old: Vec<u8> = (0..old_len).map(|_| b'a' + rng.below(3) as u8).collect();
+        let new: Vec<u8> = (0..new_len).map(|_| b'a' + rng.below(3) as u8).collect();
+        let cap = rng.below(80);
+        let diff = DiffEngine::with_max_edit_distance(cap).diff_bytes(&old, &new);
+        assert_script_is_well_formed(&diff, &old, &new);
+        let cost = old.len() + new.len() - 2 * lcs_len(&old, &new);
+        if diff.truncated {
+            assert!(cost > cap, "case={case} cost={cost} cap={cap}");
+        } else {
+            assert_eq!(diff.edit_cost(), cost, "case={case} cap={cap}");
+        }
+    }
+}
+
+#[test]
 fn concurrent_and_repeated_engine_calls_are_stable() {
     let mut handles = Vec::new();
     for thread_index in 0..4u64 {

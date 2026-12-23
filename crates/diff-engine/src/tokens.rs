@@ -482,8 +482,7 @@ fn chunked_diff(
 
 pub(crate) fn auto_diff_tokens(config: &AutoDiffEngine, old: &[u64], new: &[u64]) -> AutoTokenDiff {
     let trimmed = trim_tokens(old, new);
-    let direct = (trimmed.old_middle == 0 && trimmed.new_middle == 0)
-        || trimmed.old_middle == 0
+    let direct = trimmed.old_middle == 0
         || trimmed.new_middle == 0
         || (trimmed.old_middle == 1 && trimmed.new_middle == 1);
     if direct {

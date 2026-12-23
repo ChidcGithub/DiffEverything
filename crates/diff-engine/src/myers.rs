@@ -192,6 +192,70 @@ pub(crate) fn aligned_upper_bound_bytes(old: &[u8], new: &[u8], cap: usize) -> O
 /// Fast byte-only Myers path using compact contiguous parity arrays and
 /// 32-bit trace storage. Falls back to the generic implementation for slices
 /// larger than `i32`.
+fn trace_capacity_for(limit: usize) -> usize {
+    if (256..=2048).contains(&limit) {
+        let side = limit + 1;
+        side.saturating_mul(side) / 4 + side + 16
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn merge_middle_ops(rev: &mut Vec<MiddleOp>) {
+    rev.reverse();
+    let mut write = 0usize;
+    for read in 0..rev.len() {
+        let op = rev[read];
+        if write > 0 {
+            let merged = match (&mut rev[write - 1], op) {
+                (
+                    MiddleOp::Equal {
+                        old_start,
+                        new_start,
+                        len,
+                    },
+                    MiddleOp::Equal {
+                        old_start: next_old,
+                        new_start: next_new,
+                        len: next_len,
+                    },
+                ) if *old_start + *len == next_old && *new_start + *len == next_new => {
+                    *len += next_len;
+                    true
+                }
+                (
+                    MiddleOp::Delete { old_start, len },
+                    MiddleOp::Delete {
+                        old_start: next_old,
+                        len: next_len,
+                    },
+                ) if *old_start + *len == next_old => {
+                    *len += next_len;
+                    true
+                }
+                (
+                    MiddleOp::Insert { new_start, len },
+                    MiddleOp::Insert {
+                        new_start: next_new,
+                        len: next_len,
+                    },
+                ) if *new_start + *len == next_new => {
+                    *len += next_len;
+                    true
+                }
+                _ => false,
+            };
+            if merged {
+                continue;
+            }
+        }
+        rev[write] = op;
+        write += 1;
+    }
+    rev.truncate(write);
+}
+
 pub(crate) fn myers_diff_bytes_with_upper(
     old: &[u8],
     new: &[u8],
@@ -269,12 +333,7 @@ fn myers_diff_bytes_inner(
         return MyersOutcome::DistanceExceeded;
     }
     let buffer_len = limit + 1 + 2 * PAD;
-    let trace_capacity = if (256..=2048).contains(&limit) {
-        let side = limit + 1;
-        side.saturating_mul(side) / 4 + side + 16
-    } else {
-        0
-    };
+    let trace_capacity = trace_capacity_for(limit);
     MYERS_WORKSPACE.with(|cell| {
         let mut workspace = cell.borrow_mut();
         let MyersWorkspace {
@@ -449,57 +508,7 @@ fn myers_diff_bytes_inner(
                 len: x as usize,
             });
         }
-        rev.reverse();
-        let mut write = 0usize;
-        for read in 0..rev.len() {
-            let op = rev[read];
-            if write > 0 {
-                let merged = match (&mut rev[write - 1], op) {
-                    (
-                        MiddleOp::Equal {
-                            old_start,
-                            new_start,
-                            len,
-                        },
-                        MiddleOp::Equal {
-                            old_start: next_old,
-                            new_start: next_new,
-                            len: next_len,
-                        },
-                    ) if *old_start + *len == next_old && *new_start + *len == next_new => {
-                        *len += next_len;
-                        true
-                    }
-                    (
-                        MiddleOp::Delete { old_start, len },
-                        MiddleOp::Delete {
-                            old_start: next_old,
-                            len: next_len,
-                        },
-                    ) if *old_start + *len == next_old => {
-                        *len += next_len;
-                        true
-                    }
-                    (
-                        MiddleOp::Insert { new_start, len },
-                        MiddleOp::Insert {
-                            new_start: next_new,
-                            len: next_len,
-                        },
-                    ) if *new_start + *len == next_new => {
-                        *len += next_len;
-                        true
-                    }
-                    _ => false,
-                };
-                if merged {
-                    continue;
-                }
-            }
-            rev[write] = op;
-            write += 1;
-        }
-        rev.truncate(write);
+        merge_middle_ops(&mut rev);
         MyersOutcome::Diff(rev)
     })
 }
@@ -507,6 +516,8 @@ fn myers_diff_bytes_inner(
 /// Bounded Myers diff over the changed middle slices.
 ///
 /// Returns `None` when the minimal edit distance exceeds `max_distance`.
+/// Kept out of line so the specialized byte fast path does not inherit the
+/// generic fallback's code size.
 #[inline(never)]
 pub(crate) fn myers_diff<T: MyersSymbol>(
     old: &[T],
@@ -579,12 +590,7 @@ pub(crate) fn myers_diff_limited<T: MyersSymbol>(
     let offset = limit as isize + PADDING;
     let size = 2 * limit + 1 + 2 * PADDING as usize;
     let mut v = vec![NEG; size];
-    let trace_capacity = if (256..=2048).contains(&limit) {
-        let side = limit + 1;
-        side.saturating_mul(side) / 4 + side + 16
-    } else {
-        0
-    };
+    let trace_capacity = trace_capacity_for(limit);
     let mut trace: Vec<isize> = Vec::with_capacity(trace_capacity);
     let mut trace_rows: Vec<TraceRow> = Vec::with_capacity(limit + 1);
     trace_rows.push(TraceRow {
@@ -743,57 +749,7 @@ pub(crate) fn myers_diff_limited<T: MyersSymbol>(
         });
     }
 
-    rev.reverse();
-    let mut write = 0usize;
-    for read in 0..rev.len() {
-        let op = rev[read];
-        if write > 0 {
-            let merged = match (&mut rev[write - 1], op) {
-                (
-                    MiddleOp::Equal {
-                        old_start,
-                        new_start,
-                        len,
-                    },
-                    MiddleOp::Equal {
-                        old_start: next_old,
-                        new_start: next_new,
-                        len: next_len,
-                    },
-                ) if *old_start + *len == next_old && *new_start + *len == next_new => {
-                    *len += next_len;
-                    true
-                }
-                (
-                    MiddleOp::Delete { old_start, len },
-                    MiddleOp::Delete {
-                        old_start: next_old,
-                        len: next_len,
-                    },
-                ) if *old_start + *len == next_old => {
-                    *len += next_len;
-                    true
-                }
-                (
-                    MiddleOp::Insert { new_start, len },
-                    MiddleOp::Insert {
-                        new_start: next_new,
-                        len: next_len,
-                    },
-                ) if *new_start + *len == next_new => {
-                    *len += next_len;
-                    true
-                }
-                _ => false,
-            };
-            if merged {
-                continue;
-            }
-        }
-        rev[write] = op;
-        write += 1;
-    }
-    rev.truncate(write);
+    merge_middle_ops(&mut rev);
     MyersOutcome::Diff(rev)
 }
 
