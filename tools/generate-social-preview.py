@@ -193,17 +193,34 @@ def find_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.Fr
     return ImageFont.load_default()
 
 
+def find_title_font(size: int) -> ImageFont.FreeTypeFont:
+    # Bundled handwriting face (SIL OFL) keeps local and CI output consistent.
+    bundled = ROOT / "tools" / "fonts" / "Kalam-Bold.ttf"
+    if bundled.exists():
+        return ImageFont.truetype(str(bundled), size)
+    for fallback in (
+        r"C:\Windows\Fonts\segoescb.ttf",
+        r"C:\Windows\Fonts\Inkfree.ttf",
+        "/usr/share/fonts/truetype/comic-neue/ComicNeue-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        path = Path(fallback)
+        if path.exists():
+            return ImageFont.truetype(str(path), size)
+    return ImageFont.load_default()
+
+
 def fit_title_font(draw: ImageDraw.ImageDraw, max_width: int) -> ImageFont.FreeTypeFont:
-    # Use a code/monospace face for both title lines and shrink until both fit.
-    for size in range(92, 36, -2):
-        font = find_font(size, bold=True, mono=True)
-        widths = [
-            draw.textbbox((0, 0), line, font=font)[2]
-            for line in (TITLE_LINE_1, TITLE_LINE_2)
-        ]
-        if max(widths) <= max_width:
+    # Handwritten first line, enlarged until it fills the allowed width.
+    for size in range(150, 40, -2):
+        font = find_title_font(size)
+        box = draw.textbbox((0, 0), TITLE_LINE_1, font=font)
+        if box[2] - box[0] <= max_width:
             return font
-    return find_font(40, bold=True, mono=True)
+    return find_title_font(44)
+
+
+SECOND_LINE_FONT_SIZE = 50
 
 
 def generate(
@@ -259,28 +276,31 @@ def generate(
     canvas.alpha_composite(shade)
 
     draw = ImageDraw.Draw(canvas)
-    title_font = fit_title_font(draw, 820)
+    title_font = fit_title_font(draw, 800)
+    second_font = find_font(SECOND_LINE_FONT_SIZE, bold=True, mono=True)
     box1 = draw.textbbox((0, 0), TITLE_LINE_1, font=title_font)
-    box2 = draw.textbbox((0, 0), TITLE_LINE_2, font=title_font)
+    box2 = draw.textbbox((0, 0), TITLE_LINE_2, font=second_font)
     w1, h1 = box1[2] - box1[0], box1[3] - box1[1]
     w2, h2 = box2[2] - box2[0], box2[3] - box2[1]
-    gap = 18
+    gap = 14
     total_h = h1 + gap + h2
     top = (HEIGHT - total_h) // 2
-    x1 = (WIDTH - w1) // 2 - box1[0]
+    left1 = (WIDTH - w1) // 2
+    x1 = left1 - box1[0]
     y1 = top - box1[1]
-    # Second line is deliberately offset to the right of center.
-    x2 = int(WIDTH * 0.60 - w2 / 2) - box2[0]
+    # Second line stays in code font, smaller, right-aligned under the first line.
+    left2 = left1 + w1 - w2
+    x2 = left2 - box2[0]
     y2 = top + h1 + gap - box2[1]
 
     shadow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(shadow)
     sdraw.text((x1 + 4, y1 + 5), TITLE_LINE_1, font=title_font, fill=(0, 0, 0, 210))
-    sdraw.text((x2 + 4, y2 + 5), TITLE_LINE_2, font=title_font, fill=(0, 0, 0, 210))
+    sdraw.text((x2 + 4, y2 + 5), TITLE_LINE_2, font=second_font, fill=(0, 0, 0, 210))
     shadow = shadow.filter(ImageFilter.GaussianBlur(10))
     canvas.alpha_composite(shadow)
     draw.text((x1, y1), TITLE_LINE_1, font=title_font, fill=(255, 255, 255, 255))
-    draw.text((x2, y2), TITLE_LINE_2, font=title_font, fill=(255, 255, 255, 255))
+    draw.text((x2, y2), TITLE_LINE_2, font=second_font, fill=(255, 255, 255, 255))
 
     output.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(output, optimize=True)
