@@ -83,6 +83,7 @@ diff-core = { path = "../diff-core", default-features = false }
 quick-xml = { workspace = true, optional = true }
 ratatui = "0.30.2"
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { version = "1", features = ["rt"], optional = true }
 ssh2 = { version = "0.9", optional = true }
 tempfile = "3"

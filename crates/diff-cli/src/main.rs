@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod error_report;
+mod greeting;
 mod link;
 mod remote;
 mod support;
@@ -626,6 +627,15 @@ struct Cli {
         num_args = 0..=1
     )]
     support: Option<Option<String>>,
+
+    #[arg(
+        help_heading = "External tools & help",
+        long = "eggs",
+        value_name = "KEY",
+        num_args = 0..=1,
+        hide = true
+    )]
+    eggs: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -816,10 +826,16 @@ fn normalized_args() -> Vec<OsString> {
             // Accept the commonly typed single-dash spelling without
             // consuming a positional file literally named "-lazy" after "--".
             if arg == "-lazy" {
-                OsString::from("--lazy")
-            } else {
-                arg
+                return OsString::from("--lazy");
             }
+            if let Some(text) = arg.to_str()
+                && let Some(rest) = text.strip_prefix("--eggs")
+                && !rest.is_empty()
+                && !rest.starts_with('=')
+            {
+                return OsString::from(format!("--eggs={rest}"));
+            }
+            arg
         })
         .collect()
 }
@@ -835,6 +851,14 @@ fn run() -> Result<i32> {
             anyhow::bail!("do not pass LEFT/RIGHT together with --support");
         }
         support::print(format.as_deref())?;
+        return Ok(0);
+    }
+    if let Some(key) = &cli.eggs {
+        let revealed = key.as_deref().and_then(greeting::reveal);
+        match revealed {
+            Some(message) => println!("{message}"),
+            None => println!("Hello diffeverything!"),
+        }
         return Ok(0);
     }
     if !(0.0..=1.0).contains(&cli.image_threshold) {
