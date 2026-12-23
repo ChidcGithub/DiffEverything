@@ -5,7 +5,27 @@
 - Windows / PowerShell
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
-- Current package/display version: `2.0.0-pre3` (Cyprus)
+- Current package/display version: `2.0.0` (Cyprus)
+
+## 2.0.0 Stable Release Verification
+
+Version metadata is synchronized to `2.0.0` (Cyprus) with release notes in
+`docs/releases/v2.0.0.md`. The stable release includes the experimental
+`diff-engine` crate and adaptive dispatch, ordinary-file diff performance
+improvements, existing-format parser depth extensions, and the carried-over
+2.0 feature batches.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features -- -D warnings         passed
+cargo test --workspace --all-features --locked                              passed:
+  diff-cli unit 13, CLI tests 111
+  diff-core unit 1068, integration 181
+  diff-engine unit 4, integration 18
+python tools/bump-version.py --check                                         passed: 2.0.0 (Cyprus)
+```
 
 ## Existing Format Depth Extension Verification (post-2.0.0-pre3 working tree)
 
