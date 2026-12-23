@@ -39,7 +39,7 @@ WIDTH, HEIGHT = 1280, 640
 SLANT_DEGREES = 21.0
 TITLE_LINE_1 = "DiffEverything"
 TITLE_LINE_2 = "in your terminal"
-MAX_PAIRS = 12
+MAX_PAIRS = 16
 MAX_LINE_CHARS = 38
 SECOND_LINE_FONT_SIZE = 50
 DIFF_FONT_SIZE = 29
@@ -176,21 +176,39 @@ def choose_pairs(
     if not candidates:
         raise SystemExit("no recent git commits found")
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
-    commit = requested or rng.choice(candidates)
-    pairs = diff_pairs_for_commit(commit)
-    if not pairs:
-        # A commit with only additions or only deletions (or no mixed hunk)
-        # must leave the existing image untouched.
-        return commit, None
-    if len(pairs) > MAX_PAIRS:
-        indexes = sorted(rng.sample(range(len(pairs)), MAX_PAIRS))
-        pairs = [pairs[index] for index in indexes]
-    return commit, pairs
+    if requested:
+        commit = requested
+        pairs = diff_pairs_for_commit(commit)
+        if not pairs:
+            # A commit with only additions or only deletions (or no mixed hunk)
+            # must leave the existing image untouched.
+            return commit[:10], None
+        if len(pairs) > MAX_PAIRS:
+            indexes = sorted(rng.sample(range(len(pairs)), MAX_PAIRS))
+            pairs = [pairs[index] for index in indexes]
+        return commit[:10], pairs
+
+    rng.shuffle(candidates)
+    fallback: tuple[str, list[Pair]] | None = None
+    for commit in candidates:
+        pairs = diff_pairs_for_commit(commit)
+        if not pairs:
+            continue
+        if fallback is None or len(pairs) > len(fallback[1]):
+            fallback = (commit, pairs)
+        if len(pairs) >= MAX_PAIRS:
+            if len(pairs) > MAX_PAIRS:
+                indexes = sorted(rng.sample(range(len(pairs)), MAX_PAIRS))
+                pairs = [pairs[index] for index in indexes]
+            return commit[:10], pairs
+    if fallback is not None:
+        return fallback[0][:10], fallback[1]
+    return candidates[0][:10], None
 
 
 def group_snippets(pairs: list[Pair], rng: random.Random) -> list[Snippet]:
     """Group pairs into snippets of 2-8 lines, each with both colors."""
-    target_count = min(5, len(pairs))
+    target_count = min(8, len(pairs))
     sizes = [1] * target_count
     remaining = len(pairs) - target_count
     while remaining > 0:
