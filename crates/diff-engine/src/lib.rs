@@ -72,6 +72,27 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(buffer)
 }
 
+/// Lower bound on insert/delete edit distance from byte-frequency counts.
+///
+/// Each insert or delete changes the current byte-count vector by one in L1
+/// norm, so reaching the target counts requires at least the L1 distance
+/// between the two count vectors. This is a rigorous lower bound and is cheap
+/// enough to reject very different large inputs before starting Myers search.
+fn byte_count_lower_bound(old: &[u8], new: &[u8]) -> usize {
+    let mut counts = [0i32; 256];
+    for &byte in old {
+        counts[byte as usize] += 1;
+    }
+    for &byte in new {
+        counts[byte as usize] -= 1;
+    }
+    let l1: u64 = counts
+        .iter()
+        .map(|&count| u64::from(count.unsigned_abs()))
+        .sum();
+    usize::try_from(l1).unwrap_or(usize::MAX)
+}
+
 /// Fastest diff primitive: find the common prefix and suffix with no
 /// allocation, scanning eight bytes per iteration.
 ///
@@ -325,54 +346,89 @@ impl DiffEngine {
         fast_diff(old, new)
     }
 
-    /// Compute a full edit script.
-    pub fn diff_bytes(&self, old: &[u8], new: &[u8]) -> Diff {
+    /// Append the edit script for `old..new` into `ops`, shifting offsets by
+    /// `old_base` / `new_base`. Returns the `truncated` flag.
+    fn diff_into(
+        &self,
+        old: &[u8],
+        new: &[u8],
+        ops: &mut Vec<EditOp>,
+        old_base: usize,
+        new_base: usize,
+    ) -> bool {
         let trimmed = fast_diff(old, new);
         if trimmed.is_equal() {
-            let mut ops = Vec::new();
-            push_equal(&mut ops, 0, 0, old.len());
-            return Diff {
-                ops,
-                truncated: false,
-            };
+            push_equal(ops, old_base, new_base, old.len());
+            return false;
         }
 
         let prefix = trimmed.common_prefix;
         let suffix = trimmed.common_suffix;
         let old_middle = &old[prefix..old.len() - suffix];
         let new_middle = &new[prefix..new.len() - suffix];
-        let mut ops = Vec::new();
 
-        push_equal(&mut ops, 0, 0, prefix);
+        push_equal(ops, old_base, new_base, prefix);
         if old_middle.is_empty() {
-            push_insert(&mut ops, prefix, new_middle.len());
-            push_equal(&mut ops, old.len() - suffix, new.len() - suffix, suffix);
-            return Diff {
+            push_insert(ops, new_base + prefix, new_middle.len());
+            push_equal(
                 ops,
-                truncated: false,
-            };
+                old_base + old.len() - suffix,
+                new_base + new.len() - suffix,
+                suffix,
+            );
+            return false;
         }
         if new_middle.is_empty() {
-            push_delete(&mut ops, prefix, old_middle.len());
-            push_equal(&mut ops, old.len() - suffix, new.len() - suffix, suffix);
-            return Diff {
+            push_delete(ops, old_base + prefix, old_middle.len());
+            push_equal(
                 ops,
-                truncated: false,
-            };
+                old_base + old.len() - suffix,
+                new_base + new.len() - suffix,
+                suffix,
+            );
+            return false;
         }
         // Single-byte substitution is the common case after prefix/suffix
         // trimming; emit the minimal delete+insert without building a trace.
         if old_middle.len() == 1 && new_middle.len() == 1 && self.max_edit_distance >= 2 {
-            push_delete(&mut ops, prefix, 1);
-            push_insert(&mut ops, prefix, 1);
-            push_equal(&mut ops, old.len() - suffix, new.len() - suffix, suffix);
-            return Diff {
+            push_delete(ops, old_base + prefix, 1);
+            push_insert(ops, new_base + prefix, 1);
+            push_equal(
                 ops,
-                truncated: false,
-            };
+                old_base + old.len() - suffix,
+                new_base + new.len() - suffix,
+                suffix,
+            );
+            return false;
         }
 
-        match myers::myers_diff(old_middle, new_middle, self.max_edit_distance) {
+        let aligned_upper = if old_middle.len() == new_middle.len() {
+            myers::aligned_upper_bound_bytes(old_middle, new_middle, self.max_edit_distance)
+        } else {
+            None
+        };
+        if aligned_upper.is_none()
+            && self.max_edit_distance > 0
+            && old_middle.len().saturating_add(new_middle.len()) >= 1024
+            && byte_count_lower_bound(old_middle, new_middle) > self.max_edit_distance
+        {
+            push_delete(ops, old_base + prefix, old_middle.len());
+            push_insert(ops, new_base + prefix, new_middle.len());
+            push_equal(
+                ops,
+                old_base + old.len() - suffix,
+                new_base + new.len() - suffix,
+                suffix,
+            );
+            return true;
+        }
+
+        match myers::myers_diff_bytes_with_upper(
+            old_middle,
+            new_middle,
+            self.max_edit_distance,
+            Some(aligned_upper),
+        ) {
             Some(middle_ops) => {
                 for op in middle_ops {
                     match op {
@@ -381,32 +437,60 @@ impl DiffEngine {
                             new_start,
                             len,
                         } => {
-                            push_equal(&mut ops, prefix + old_start, prefix + new_start, len);
+                            push_equal(
+                                ops,
+                                old_base + prefix + old_start,
+                                new_base + prefix + new_start,
+                                len,
+                            );
                         }
                         MiddleOp::Delete { old_start, len } => {
-                            push_delete(&mut ops, prefix + old_start, len);
+                            push_delete(ops, old_base + prefix + old_start, len);
                         }
                         MiddleOp::Insert { new_start, len } => {
-                            push_insert(&mut ops, prefix + new_start, len);
+                            push_insert(ops, new_base + prefix + new_start, len);
                         }
                     }
                 }
-                push_equal(&mut ops, old.len() - suffix, new.len() - suffix, suffix);
-                Diff {
+                push_equal(
                     ops,
-                    truncated: false,
-                }
+                    old_base + old.len() - suffix,
+                    new_base + new.len() - suffix,
+                    suffix,
+                );
+                false
             }
             None => {
-                push_delete(&mut ops, prefix, old_middle.len());
-                push_insert(&mut ops, prefix, new_middle.len());
-                push_equal(&mut ops, old.len() - suffix, new.len() - suffix, suffix);
-                Diff {
+                push_delete(ops, old_base + prefix, old_middle.len());
+                push_insert(ops, new_base + prefix, new_middle.len());
+                push_equal(
                     ops,
-                    truncated: true,
-                }
+                    old_base + old.len() - suffix,
+                    new_base + new.len() - suffix,
+                    suffix,
+                );
+                true
             }
         }
+    }
+
+    /// Compute a full edit script.
+    pub fn diff_bytes(&self, old: &[u8], new: &[u8]) -> Diff {
+        let mut ops = Vec::new();
+        let truncated = self.diff_into(old, new, &mut ops, 0, 0);
+        Diff { ops, truncated }
+    }
+
+    #[inline]
+    pub(crate) fn diff_bytes_into(
+        &self,
+        old: &[u8],
+        new: &[u8],
+        ops: &mut Vec<EditOp>,
+        old_base: usize,
+        new_base: usize,
+    ) -> bool {
+        self.diff_into(old, new, ops, old_base, new_base)
     }
 }
 

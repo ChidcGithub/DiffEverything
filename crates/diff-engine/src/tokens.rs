@@ -1,6 +1,6 @@
 use std::hash::BuildHasherDefault;
 
-use crate::chunked::{ChunkMap, FNV_OFFSET, FNV_PRIME, U64Hasher};
+use crate::chunked::{ChunkLocations, ChunkMap, FNV_OFFSET, FNV_PRIME, U64Hasher};
 use crate::myers::{MyersOutcome, myers_diff_limited};
 use crate::{AutoDiffEngine, AutoTokenDiff, DiffStrategy, MiddleOp, TokenDiff, TokenEditOp};
 
@@ -399,25 +399,39 @@ fn chunked_diff(
         BuildHasherDefault::<U64Hasher>::default(),
     );
     for (index, chunk) in old_chunks.iter().enumerate() {
-        old_map.entry(chunk.hash).or_default().push(index);
+        old_map
+            .entry(chunk.hash)
+            .and_modify(|locations| locations.push(index))
+            .or_insert(ChunkLocations::One(index));
     }
 
     let mut anchors: Vec<(usize, usize)> = Vec::new();
     let mut old_cursor = 0usize;
     for (new_index, new_chunk) in new_chunks.iter().enumerate() {
-        let Some(candidates) = old_map.get(&new_chunk.hash) else {
+        let Some(locations) = old_map.get(&new_chunk.hash) else {
             continue;
         };
-        let start = candidates.partition_point(|&index| index < old_cursor);
         let new_slice = &new[new_chunk.start..new_chunk.end];
-        for &old_index in candidates[start..].iter().take(MAX_TOKEN_CANDIDATES) {
+        let matches = |old_index: usize| {
             let old_chunk = old_chunks[old_index];
-            if old_chunk.len() == new_chunk.len()
-                && old[old_chunk.start..old_chunk.end] == *new_slice
-            {
-                anchors.push((old_index, new_index));
-                old_cursor = old_index + 1;
-                break;
+            old_chunk.len() == new_chunk.len() && old[old_chunk.start..old_chunk.end] == *new_slice
+        };
+        match locations {
+            ChunkLocations::One(old_index) => {
+                if *old_index >= old_cursor && matches(*old_index) {
+                    anchors.push((*old_index, new_index));
+                    old_cursor = *old_index + 1;
+                }
+            }
+            ChunkLocations::Many(indices) => {
+                let start = indices.partition_point(|&index| index < old_cursor);
+                for &old_index in indices[start..].iter().take(MAX_TOKEN_CANDIDATES) {
+                    if matches(old_index) {
+                        anchors.push((old_index, new_index));
+                        old_cursor = old_index + 1;
+                        break;
+                    }
+                }
             }
         }
     }
