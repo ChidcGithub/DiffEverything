@@ -1,12 +1,85 @@
 # DiffEverything
 
-**Current release: 2.0.0-pre1 (Cyprus)**
+[![CI](https://github.com/ChidcGithub/DiffEverything/actions/workflows/ci.yml/badge.svg)](https://github.com/ChidcGithub/DiffEverything/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ChidcGithub/DiffEverything?include_prereleases&sort=semver)](https://github.com/ChidcGithub/DiffEverything/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#install)
 
-A Rust CLI that compares heterogeneous files by normalizing them into one diff tree. It does not replace `diff`; it adds format-aware comparison and multiple report formats.
+**Semantic diff for everything** — a fast, local, single-binary CLI written in Rust that compares text, code, structured data, AI models, documents, archives, disk images and executables by structure, not just bytes.
+
+![DiffEverything terminal demo](docs/assets/demo.gif)
+
+## Why DiffEverything
+
+- **Format-aware, not just byte-aware** — semantic trees for JSON/YAML/TOML/XML/HTML/plist, key-aware tables and spreadsheets, PDF/DOCX/PPTX/EPUB, SQLite/Parquet/Arrow/HDF5, AI checkpoints, ELF/PE/Mach-O disassembly, archives and disk images.
+- **Cross-format** — compare `YAML` vs `JSON`, `PLIST` vs `JSON`, `PDF` vs `DOCX` and other formats through a common normalized tree.
+- **Built for real artifacts** — single files, directories, archives, three-way merge, directory sync, binary patches and reusable reports in ANSI, JSON, Markdown, HTML or unified diff.
+- **Fast and memory-bounded** — streaming paths, shared expanded-byte budgets, `--lazy` minimal-memory mode and parallel directory/archive comparison.
+- **Safe on hostile input** — bounded parsers with panic isolation; malformed or unsupported files fall back to binary comparison with a warning.
+- **Deterministic and local** — no service required, stable report envelope (`schema_version: "2.0"`), reproducible release builds, SBOMs and checksums.
+
+## Install
+
+### Prebuilt binaries
+
+Download the latest [GitHub Release](https://github.com/ChidcGithub/DiffEverything/releases). Releases ship `minimal`, `standard` (default) and `full` archives for Windows x64, Linux x64 and macOS arm64, plus `SHA256SUMS`, CycloneDX SBOMs and build-provenance attestations. See [Build Variants](#build-variants) for the differences.
+
+### Build or install from source
+
+Requires Rust 1.88+ (MSRV; CI/release toolchain is Rust 1.100.1).
+
+```bash
+# install the standard binary directly from Git
+cargo install --locked --git https://github.com/ChidcGithub/DiffEverything.git --package diff-cli --bin diff-everything
+
+# or clone and build release variants locally
+git clone https://github.com/ChidcGithub/DiffEverything.git
+cd DiffEverything
+cargo build --release -p diff-cli                 # standard (default syntax-core)
+cargo build --release -p diff-cli --all-features  # full
+```
+
+**Current release:** `2.0.0-pre1 (Cyprus)` — a 2.0 pre-release, not marked Latest. See the [release notes](docs/releases/v2.0.0-pre1.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md).
+
+## Quick Start
+
+```bash
+# rich semantic diff in the terminal
+diff-everything old.yaml new.yaml
+
+# key-aware CSV comparison
+diff-everything old.csv new.csv --key id
+
+# compare documents and emit Markdown
+diff-everything old.docx new.docx --format markdown --output report.md
+
+# list supported formats, or inspect one format's capabilities
+diff-everything --support
+diff-everything --support parquet
+```
+
+Example output:
+
+```text
+$ diff-everything fixtures/structured/old.yaml fixtures/structured/new.yaml
+DiffEverything 2.0.0-pre1 (Cyprus)
+left     old.yaml  [yaml | 119 B]
+right    new.yaml  [yaml | 136 B]
+status   [DIFFERENT]
+summary  1 files/entries compared | 1 changed | 5 structured changes
+
+-- Changes -------------------------------------------------------------
+~ YAML: 5 change(s)
+  + $.features[3]: "yaml"
+  ~ $.settings.max_file_mb: 64 -> 128
+  ~ $.settings.theme: "light" -> "dark"
+  ~ $.version: "0.1.0" -> "0.2.0"
+```
+
+More examples are below under [Usage Examples](#usage-examples).
 
 The design draws on diffoscope, Graphtage, difftastic, Open Diff, uni-diff, diff-pdf, nbdime, HDiffPatch and others. See [docs/REFERENCES.md](docs/REFERENCES.md).
-
-**2.0 pre-release:** `2.0.0-indev1219 (Cyprus)` introduces the versioned report envelope (`schema_version: "2.0"`), `#[non_exhaustive]` public model types, feature-split builds (`minimal` / `standard` / `full`), version-bump tooling and a tag-driven multi-platform release workflow. See [docs/REPORT-SCHEMA.md](docs/REPORT-SCHEMA.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md). This pre-release is not marked Latest.
 
 ## Features
 
@@ -74,16 +147,11 @@ full         = ["syntax-full", "pdf-report", "pdf-fallback", "remote"]
 
 Build locally with `cargo build --release -p diff-cli` (standard), add `--no-default-features` for `minimal`, or `--all-features` / `--features full` for `full`. Disabled syntax languages fall back to text diff with a warning. `minimal`/`standard` reject HTTP(S) and remote URL inputs with a message pointing to the full build; they still produce HTML, JSON, PNG and `report-vector.pdf` from `--pdf-visual`, but skip `report.pdf`/`report-overlay.pdf` without `pdf-report`. Single languages can be enabled explicitly with `--no-default-features --features lang-<name>`.
 
-## Quick Start
-
-Requires Rust 1.88+ (MSRV). The current release/CI toolchain is Rust 1.100.1.
+## Usage Examples
 
 ```powershell
-cargo build --release -p diff-cli
 .\target\release\diff-everything.exe old new
 ```
-
-Common examples:
 
 ```powershell
 # Version, codename and build metadata (-V prints the short version only)
