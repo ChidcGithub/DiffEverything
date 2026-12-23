@@ -2,12 +2,15 @@
 """Generate the repository social preview from a recent commit diff.
 
 Design: black background, centered white "DiffEverything" (Barlow Bold) plus a
-smaller right-aligned "in your terminal" in code font. The background places
-multiple non-repeating snippets at random positions, all slanted 21 degrees;
-each snippet is a paired deletion (red) plus addition (green) from a mixed hunk
-of a randomly selected recent commit. Snippets are laid out on a coverage grid
-with a computed offset so the banner is filled edge-to-edge, and snippets
-farther from the center are progressively blurred.
+smaller right-aligned "in your terminal" in code font. The background contains
+multiple non-repeating snippets (2-8 lines each, mixing red deletions and green
+additions) from mixed hunks of a randomly selected recent commit. Snippets are
+slanted 21 degrees and placed by a scored offset search that favors a small
+overlap with existing snippets (but not excessive overlap), covers empty banner
+space, and blurs farther from the center. Placement scores every glyph/character
+pixel by proximity: too close (overlap) and too far both lower the score, and
+neighbouring perimeter slots favor contrasting line counts. If the selected
+commit has only additions or only deletions, no new image is written.
 
 The GitHub Actions `social-preview` workflow runs this on pushes to main and on
 a schedule so the artwork refreshes automatically from recent project history.
@@ -16,6 +19,7 @@ a schedule so the artwork refreshes automatically from recent project history.
 from __future__ import annotations
 
 import argparse
+import math
 import random
 import re
 import subprocess
@@ -23,7 +27,7 @@ import sys
 from pathlib import Path
 
 try:
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 except ImportError as error:  # pragma: no cover - helpful local error
     raise SystemExit(
         "Pillow is required: python -m pip install pillow"
@@ -34,15 +38,17 @@ WIDTH, HEIGHT = 1280, 640
 SLANT_DEGREES = 21.0
 TITLE_LINE_1 = "DiffEverything"
 TITLE_LINE_2 = "in your terminal"
-TARGET_BLOCKS = 10
-MAX_LINE_CHARS = 64
+MAX_PAIRS = 12
+MAX_LINE_CHARS = 38
 SECOND_LINE_FONT_SIZE = 50
 DIFF_FONT_SIZE = 29
 DIFF_LINE_HEIGHT = 44
+TARGET_OVERLAP = 0.06
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 Pair = list[tuple[str, str]]
+Snippet = list[tuple[str, str]]
 
 
 def run_git(*args: str) -> str:
@@ -112,8 +118,6 @@ def parse_diff_pairs(diff: str) -> list[Pair]:
     for removed, added in hunks:
         if not removed or not added:
             continue
-        # Pair changed lines in order within the same mixed hunk. Keeping one
-        # red and one green line per snippet guarantees both colors appear.
         remaining_removed = list(removed)
         remaining_added = list(added)
         while remaining_removed and remaining_added:
@@ -167,37 +171,46 @@ def diff_pairs_for_commit(commit: str) -> list[Pair]:
 
 def choose_pairs(
     seed: int | None, requested: str | None
-) -> tuple[str, list[Pair]]:
+) -> tuple[str, list[Pair] | None]:
     candidates = recent_commits()
-    if requested:
-        candidates = [requested]
     if not candidates:
         raise SystemExit("no recent git commits found")
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
-    if not requested:
-        rng.shuffle(candidates)
-    fallback: tuple[str, list[Pair]] | None = None
-    for commit in candidates:
-        pairs = diff_pairs_for_commit(commit)
-        if not pairs:
-            continue
-        if fallback is None or len(pairs) > len(fallback[1]):
-            fallback = (commit, pairs)
-        if len(pairs) >= TARGET_BLOCKS:
-            if len(pairs) > TARGET_BLOCKS:
-                chosen = rng.sample(pairs, TARGET_BLOCKS)
-                # Preserve original order inside the commit for determinism.
-                chosen_ids = {id(pair) for pair in chosen}
-                chosen = [pair for pair in pairs if id(pair) in chosen_ids]
-            else:
-                chosen = pairs
-            return commit, chosen
-    if fallback is not None:
-        commit, pairs = fallback
-        return commit, pairs
-    raise SystemExit(
-        "could not find a recent commit with hunks containing added and removed lines"
-    )
+    commit = requested or rng.choice(candidates)
+    pairs = diff_pairs_for_commit(commit)
+    if not pairs:
+        # A commit with only additions or only deletions (or no mixed hunk)
+        # must leave the existing image untouched.
+        return commit, None
+    if len(pairs) > MAX_PAIRS:
+        indexes = sorted(rng.sample(range(len(pairs)), MAX_PAIRS))
+        pairs = [pairs[index] for index in indexes]
+    return commit, pairs
+
+
+def group_snippets(pairs: list[Pair], rng: random.Random) -> list[Snippet]:
+    """Group pairs into snippets of 2-8 lines, each with both colors."""
+    target_count = min(5, len(pairs))
+    sizes = [1] * target_count
+    remaining = len(pairs) - target_count
+    while remaining > 0:
+        expandable = [index for index, size in enumerate(sizes) if size < 4]
+        if not expandable:
+            break
+        chosen = rng.choice(expandable)
+        sizes[chosen] += 1
+        remaining -= 1
+    snippets: list[Snippet] = []
+    index = 0
+    for pair_count in sizes:
+        snippet: Snippet = []
+        for pair in pairs[index : index + pair_count]:
+            snippet.extend(pair)
+        index += pair_count
+        if 2 <= len(snippet) <= 8:
+            snippets.append(snippet)
+    rng.shuffle(snippets)
+    return snippets
 
 
 def find_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTypeFont:
@@ -257,15 +270,15 @@ def fit_title_font(draw: ImageDraw.ImageDraw, max_width: int) -> ImageFont.FreeT
     return find_title_font(44)
 
 
-def render_diff_block(pair: Pair, mono: ImageFont.FreeTypeFont) -> Image.Image:
+def render_diff_block(snippet: Snippet, mono: ImageFont.FreeTypeFont) -> Image.Image:
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1), (0, 0, 0, 0)))
-    texts = [f"{sign} {line}" for sign, line in pair]
+    texts = [f"{sign} {line}" for sign, line in snippet]
     widths = [probe.textbbox((0, 0), text, font=mono)[2] for text in texts]
     width = max(widths) + 18
-    height = len(pair) * DIFF_LINE_HEIGHT + 12
+    height = len(snippet) * DIFF_LINE_HEIGHT + 12
     patch = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(patch)
-    for index, ((sign, _), text) in enumerate(zip(pair, texts)):
+    for index, ((sign, _), text) in enumerate(zip(snippet, texts)):
         color = (63, 185, 80, 160) if sign == "+" else (248, 81, 73, 160)
         draw.text((8, index * DIFF_LINE_HEIGHT + 4), text, font=mono, fill=color)
     rotated = patch.rotate(
@@ -280,34 +293,170 @@ def render_diff_block(pair: Pair, mono: ImageFont.FreeTypeFont) -> Image.Image:
     return rotated
 
 
+def coverage_mask(block: Image.Image) -> Image.Image:
+    """Quarter-resolution binary coverage mask for fast overlap scoring."""
+    small_w = max(1, round(block.width / 4))
+    small_h = max(1, round(block.height / 4))
+    alpha = block.getchannel("A").resize((small_w, small_h), Image.Resampling.BOX)
+    # Preserve thin antialiased text strokes when downsampling the coverage mask.
+    return alpha.point(lambda value: 255 if value > 1 else 0)
+
+
+def crop_at(mask: Image.Image, qx: int, qy: int) -> tuple[Image.Image, int, int] | None:
+    grid_w, grid_h = WIDTH // 4, HEIGHT // 4
+    sx = max(0, qx)
+    sy = max(0, qy)
+    ex = min(grid_w, qx + mask.width)
+    ey = min(grid_h, qy + mask.height)
+    if ex <= sx or ey <= sy:
+        return None
+    crop = mask.crop((sx - qx, sy - qy, ex - qx, ey - qy))
+    return crop, sx, sy
+
+
 def compute_placements(
-    blocks: list[Image.Image], rng: random.Random
+    blocks: list[Image.Image],
+    line_counts: list[int],
+    rng: random.Random,
 ) -> list[tuple[int, int]]:
-    """Compute a randomly offset coverage grid so snippets fill the banner."""
+    """Place snippets on perimeter slots with per-character density scoring."""
+    grid_w, grid_h = WIDTH // 4, HEIGHT // 4
+    cell_total = grid_w * grid_h
+    occupancy = Image.new("L", (grid_w, grid_h), 0)
+    title_mask = Image.new("L", (grid_w, grid_h), 0)
+    title_draw = ImageDraw.Draw(title_mask)
+    title_draw.ellipse(
+        [
+            (WIDTH / 2 - 430) / 4,
+            (HEIGHT / 2 - 132) / 4,
+            (WIDTH / 2 + 430) / 4,
+            (HEIGHT / 2 + 132) / 4,
+        ],
+        fill=255,
+    )
+
+    # Eight perimeter slots around the centered title. Adjacent slots receive
+    # alternating very tall / short snippets (large line-count contrast).
+    perimeter = [
+        (WIDTH * 0.18, HEIGHT * 0.20),
+        (WIDTH * 0.50, HEIGHT * 0.12),
+        (WIDTH * 0.82, HEIGHT * 0.20),
+        (WIDTH * 0.88, HEIGHT * 0.50),
+        (WIDTH * 0.82, HEIGHT * 0.80),
+        (WIDTH * 0.50, HEIGHT * 0.88),
+        (WIDTH * 0.18, HEIGHT * 0.80),
+        (WIDTH * 0.12, HEIGHT * 0.50),
+    ]
     count = len(blocks)
-    if count == 0:
-        return []
-    columns = 5 if count >= 9 else 4 if count >= 7 else 3 if count >= 5 else 2
-    rows = max(1, (count + columns - 1) // columns)
-    cell_w = WIDTH / columns
-    cell_h = HEIGHT / rows
-    # Spread the grid slightly beyond the edges and shift it by a random
-    # coverage offset, keeping the banner filled to all four borders.
-    margin_x = max(18.0, cell_w * 0.08)
-    margin_y = max(14.0, cell_h * 0.07)
-    offset_x = rng.uniform(-margin_x, margin_x)
-    offset_y = rng.uniform(-margin_y, margin_y)
-    cells = [(col, row) for row in range(rows) for col in range(columns)]
-    rng.shuffle(cells)
-    placements: list[tuple[int, int]] = []
-    for index, block in enumerate(blocks):
-        col, row = cells[index]
-        jitter_x = rng.uniform(-cell_w * 0.18, cell_w * 0.18)
-        jitter_y = rng.uniform(-cell_h * 0.18, cell_h * 0.18)
-        xc = int((col + 0.5) * cell_w + offset_x + jitter_x)
-        yc = int((row + 0.5) * cell_h + offset_y + jitter_y)
-        placements.append((xc, yc))
-    return placements
+    slot_indices = list(range(len(perimeter)))
+    rng.shuffle(slot_indices)
+    slot_indices = sorted(slot_indices[:count])
+    rotation = rng.randrange(len(perimeter))
+    chosen_slots = [perimeter[(index + rotation) % len(perimeter)] for index in slot_indices]
+
+    sorted_blocks = sorted(range(count), key=lambda index: line_counts[index])
+    arranged: list[int] = []
+    low, high = 0, count - 1
+    while low <= high:
+        arranged.append(sorted_blocks[high])
+        high -= 1
+        if low <= high:
+            arranged.append(sorted_blocks[low])
+            low += 1
+    assignments = list(zip(arranged, chosen_slots))
+
+    # Per-character density score lookup: density from Gaussian-blurred
+    # occupancy peaks at an ideal "slight proximity" value. Very close
+    # (high density / overlap) and too far (zero density) both score lower.
+    sigma = 14.0
+    ideal_density = 55.0
+    width = 42.0
+    density_lut = [
+        math.exp(-(((value - ideal_density) / width) ** 2))
+        for value in range(256)
+    ]
+
+    results: list[tuple[int, int] | None] = [None] * count
+    density = occupancy.filter(ImageFilter.GaussianBlur(sigma))
+    for block_index, (slot_x, slot_y) in assignments:
+        block = blocks[block_index]
+        mask = coverage_mask(block)
+        candidates: list[tuple[int, int]] = []
+        for dy in (-80, -40, 0, 40, 80):
+            for dx in (-130, -65, 0, 65, 130):
+                candidates.append(
+                    (
+                        int(slot_x + dx + rng.uniform(-16, 16)),
+                        int(slot_y + dy + rng.uniform(-12, 12)),
+                    )
+                )
+        for _ in range(80):
+            candidates.append(
+                (
+                    int(slot_x + rng.uniform(-155, 155)),
+                    int(slot_y + rng.uniform(-105, 105)),
+                )
+            )
+        rng.shuffle(candidates)
+
+        best: tuple[float, int, int, Image.Image, int, int] | None = None
+        for xc, yc in candidates:
+            qx = round((xc - block.width / 2) / 4)
+            qy = round((yc - block.height / 2) / 4)
+            clipped = crop_at(mask, qx, qy)
+            if clipped is None:
+                continue
+            crop, sx, sy = clipped
+            inside = crop.histogram()[255]
+            if inside == 0:
+                continue
+            existing = occupancy.crop((sx, sy, sx + crop.width, sy + crop.height))
+            in_title = title_mask.crop((sx, sy, sx + crop.width, sy + crop.height))
+            density_crop = density.crop((sx, sy, sx + crop.width, sy + crop.height))
+            overlap = ImageChops.multiply(crop, existing).histogram()[255]
+
+            # Score every glyph/character pixel individually by its local
+            # proximity to already placed diff characters.
+            weighted_density = ImageChops.multiply(crop, density_crop)
+            hist = weighted_density.histogram()
+            summed = 0.0
+            nonzero_pixels = 0
+            for value in range(1, 256):
+                count_pixels = hist[value]
+                if count_pixels:
+                    summed += count_pixels * density_lut[value]
+                    nonzero_pixels += count_pixels
+            zero_pixels = max(0, inside - nonzero_pixels)
+            char_score = (summed + zero_pixels * density_lut[0]) / inside
+
+            title_overlap = ImageChops.multiply(crop, in_title).histogram()[255]
+            title_fraction = title_overlap / inside
+            overlap_fraction = overlap / inside
+            new_coverage = (inside - overlap) / cell_total
+            score = (
+                char_score * 2.4
+                + new_coverage * 1.2
+                - 3.0 * max(0.0, overlap_fraction - 0.22)
+                - 2.5 * title_fraction
+                + rng.uniform(0.0, 0.008)
+            )
+            if best is None or score > best[0]:
+                best = (score, qx, qy, crop, sx, sy)
+        if best is None:
+            results[block_index] = (int(slot_x), int(slot_y))
+            continue
+        _, qx, qy, crop, sx, sy = best
+        region = occupancy.crop((sx, sy, sx + crop.width, sy + crop.height))
+        occupancy.paste(ImageChops.lighter(region, crop), (sx, sy))
+        density = occupancy.filter(ImageFilter.GaussianBlur(sigma))
+        paste_x = qx * 4
+        paste_y = qy * 4
+        results[block_index] = (
+            paste_x + block.width // 2,
+            paste_y + block.height // 2,
+        )
+
+    return [item if item is not None else (WIDTH // 2, HEIGHT // 2) for item in results]
 
 
 def apply_radial_blur(layer: Image.Image) -> Image.Image:
@@ -327,7 +476,7 @@ def apply_radial_blur(layer: Image.Image) -> Image.Image:
     mask = mask_small.resize((WIDTH, HEIGHT), Image.Resampling.BICUBIC)
 
     out = layer.copy()
-    for radius, low, high in [(2.0, 24, 96), (4.0, 84, 160), (6.0, 148, 255)]:
+    for radius, low, high in [(1.5, 24, 96), (3.0, 84, 160), (4.5, 148, 255)]:
         blurred = layer.filter(ImageFilter.GaussianBlur(radius))
         lut = [
             0
@@ -358,17 +507,21 @@ def generate(
     output: Path,
     seed: int | None,
     commit: str | None,
-) -> tuple[str, list[Pair]]:
+) -> tuple[str, list[Snippet] | None]:
     selected, pairs = choose_pairs(seed, commit)
     short = selected[:10]
+    if pairs is None:
+        return short, None
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    snippets = group_snippets(pairs, rng)
 
     mono = find_font(DIFF_FONT_SIZE, bold=True, mono=True)
-    rendered_blocks = [render_diff_block(pair, mono) for pair in pairs]
-    placements = compute_placements(rendered_blocks, rng)
+    rendered_blocks = [render_diff_block(snippet, mono) for snippet in snippets]
+    line_counts = [len(snippet) for snippet in snippets]
+    scored_placements = compute_placements(rendered_blocks, line_counts, rng)
 
     background = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    for block, (xc, yc) in zip(rendered_blocks, placements):
+    for block, (xc, yc) in zip(rendered_blocks, scored_placements):
         paste_x = xc - block.width // 2
         paste_y = yc - block.height // 2
         _paste_clipped(background, block, paste_x, paste_y)
@@ -416,7 +569,7 @@ def generate(
 
     output.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(output, optimize=True)
-    return short, pairs
+    return short, snippets
 
 
 def main() -> int:
@@ -430,7 +583,7 @@ def main() -> int:
         "--seed",
         type=int,
         default=None,
-        help="Deterministic random seed for choosing a commit, pairs and positions",
+        help="Deterministic random seed for choosing a commit, snippets and offsets",
     )
     parser.add_argument(
         "--commit",
@@ -441,11 +594,19 @@ def main() -> int:
     output = Path(args.output)
     if not output.is_absolute():
         output = ROOT / output
-    short, pairs = generate(output, args.seed, args.commit)
+    short, snippets = generate(output, args.seed, args.commit)
+    if snippets is None:
+        print(
+            f"skipped: commit {short} has only additions, only deletions, or no mixed diff hunk; existing image left unchanged"
+        )
+        return 0
     print(f"social preview: {output}")
     print(f"commit: {short}")
-    for lines in pairs:
-        print(f"  pair: {' | '.join(f'{sign} {line}' for sign, line in lines)}")
+    for snippet in snippets:
+        print(
+            f"  snippet ({len(snippet)} lines): "
+            + " | ".join(f"{sign} {line}" for sign, line in snippet)
+        )
     return 0
 
 

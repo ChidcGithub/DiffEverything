@@ -31,7 +31,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fonts-dejavu-core
           python -m pip install --quiet pillow
+      - name: Check current commit has both additions and deletions
+        id: sides
+        run: |
+          added=$(git show --format= --numstat HEAD | awk '$1 ~ /^[0-9]+$/ {a+=$1} END{print a+0}')
+          deleted=$(git show --format= --numstat HEAD | awk '$2 ~ /^[0-9]+$/ {d+=$2} END{print d+0}')
+          echo "HEAD additions=${added}, deletions=${deleted}"
+          if [ "${added}" -gt 0 ] && [ "${deleted}" -gt 0 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Generate social preview from a recent diff
+        if: steps.sides.outputs.run == 'true'
         run: python tools/generate-social-preview.py --output docs/assets/social-preview.png
       - name: Commit refreshed preview
         run: |
