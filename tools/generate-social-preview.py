@@ -29,7 +29,8 @@ except ImportError as error:  # pragma: no cover - helpful local error
 ROOT = Path(__file__).resolve().parent.parent
 WIDTH, HEIGHT = 1280, 640
 SLANT_DEGREES = 21.0
-TITLE = "DiffEverything in your terminal"
+TITLE_LINE_1 = "DiffEverything"
+TITLE_LINE_2 = "in your terminal"
 MAX_DIFF_ROWS = 10
 MAX_LINE_CHARS = 64
 
@@ -193,12 +194,16 @@ def find_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.Fr
 
 
 def fit_title_font(draw: ImageDraw.ImageDraw, max_width: int) -> ImageFont.FreeTypeFont:
-    for size in range(78, 36, -2):
-        font = find_font(size, bold=True, mono=False)
-        box = draw.textbbox((0, 0), TITLE, font=font)
-        if box[2] - box[0] <= max_width:
+    # Use a code/monospace face for both title lines and shrink until both fit.
+    for size in range(92, 36, -2):
+        font = find_font(size, bold=True, mono=True)
+        widths = [
+            draw.textbbox((0, 0), line, font=font)[2]
+            for line in (TITLE_LINE_1, TITLE_LINE_2)
+        ]
+        if max(widths) <= max_width:
             return font
-    return find_font(40, bold=True, mono=False)
+    return find_font(40, bold=True, mono=True)
 
 
 def generate(
@@ -247,26 +252,35 @@ def generate(
     shade = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     sd = ImageDraw.Draw(shade)
     sd.ellipse(
-        [WIDTH // 2 - 520, HEIGHT // 2 - 90, WIDTH // 2 + 520, HEIGHT // 2 + 90],
-        fill=(0, 0, 0, 120),
+        [WIDTH // 2 - 640, HEIGHT // 2 - 175, WIDTH // 2 + 700, HEIGHT // 2 + 175],
+        fill=(0, 0, 0, 130),
     )
-    shade = shade.filter(ImageFilter.GaussianBlur(70))
+    shade = shade.filter(ImageFilter.GaussianBlur(78))
     canvas.alpha_composite(shade)
 
     draw = ImageDraw.Draw(canvas)
-    title_font = fit_title_font(draw, 1140)
-    box = draw.textbbox((0, 0), TITLE, font=title_font)
-    text_w = box[2] - box[0]
-    text_h = box[3] - box[1]
-    text_x = (WIDTH - text_w) // 2 - box[0]
-    text_y = (HEIGHT - text_h) // 2 - box[1]
+    title_font = fit_title_font(draw, 820)
+    box1 = draw.textbbox((0, 0), TITLE_LINE_1, font=title_font)
+    box2 = draw.textbbox((0, 0), TITLE_LINE_2, font=title_font)
+    w1, h1 = box1[2] - box1[0], box1[3] - box1[1]
+    w2, h2 = box2[2] - box2[0], box2[3] - box2[1]
+    gap = 18
+    total_h = h1 + gap + h2
+    top = (HEIGHT - total_h) // 2
+    x1 = (WIDTH - w1) // 2 - box1[0]
+    y1 = top - box1[1]
+    # Second line is deliberately offset to the right of center.
+    x2 = int(WIDTH * 0.60 - w2 / 2) - box2[0]
+    y2 = top + h1 + gap - box2[1]
 
     shadow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(shadow)
-    sdraw.text((text_x + 4, text_y + 5), TITLE, font=title_font, fill=(0, 0, 0, 210))
+    sdraw.text((x1 + 4, y1 + 5), TITLE_LINE_1, font=title_font, fill=(0, 0, 0, 210))
+    sdraw.text((x2 + 4, y2 + 5), TITLE_LINE_2, font=title_font, fill=(0, 0, 0, 210))
     shadow = shadow.filter(ImageFilter.GaussianBlur(10))
     canvas.alpha_composite(shadow)
-    draw.text((text_x, text_y), TITLE, font=title_font, fill=(255, 255, 255, 255))
+    draw.text((x1, y1), TITLE_LINE_1, font=title_font, fill=(255, 255, 255, 255))
+    draw.text((x2, y2), TITLE_LINE_2, font=title_font, fill=(255, 255, 255, 255))
 
     output.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(output, optimize=True)
