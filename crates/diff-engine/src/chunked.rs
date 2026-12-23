@@ -507,3 +507,69 @@ pub(crate) fn diff_chunked(
     );
     stats
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split_chunks_reference(bytes: &[u8], params: ChunkParams) -> Vec<Chunk> {
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        let mut gear = 0u8;
+        for (index, &byte) in bytes.iter().enumerate() {
+            gear = gear_step(gear, byte);
+            let end = index + 1;
+            let len = end - start;
+            if len >= params.min_bytes && ((gear & params.mask) == 0 || len >= params.max_bytes) {
+                chunks.push(Chunk {
+                    start,
+                    end,
+                    hash: hash_chunk(&bytes[start..end]),
+                });
+                start = end;
+            }
+        }
+        if start < bytes.len() {
+            chunks.push(Chunk {
+                start,
+                end: bytes.len(),
+                hash: hash_chunk(&bytes[start..]),
+            });
+        }
+        chunks
+    }
+
+    #[test]
+    fn lane_split_matches_sequential_reference() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for case in 0..80 {
+            let len = if case < 10 {
+                case * 37
+            } else {
+                513 + (next() % 4096) as usize
+            };
+            let bytes: Vec<u8> = (0..len).map(|_| (next() >> 24) as u8).collect();
+            for depth in 0..=2 {
+                let params = chunk_params(depth);
+                let fast: Vec<(usize, usize, u64)> = split_chunks(&bytes, params)
+                    .into_iter()
+                    .map(|chunk| (chunk.start, chunk.end, chunk.hash))
+                    .collect();
+                let reference: Vec<(usize, usize, u64)> = split_chunks_reference(&bytes, params)
+                    .into_iter()
+                    .map(|chunk| (chunk.start, chunk.end, chunk.hash))
+                    .collect();
+                assert_eq!(fast, reference, "case={case} depth={depth} len={len}");
+            }
+        }
+    }
+}

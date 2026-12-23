@@ -562,6 +562,42 @@ fn auto_engine_chunked_handles_large_insertions_and_deletions() {
 }
 
 #[test]
+fn concurrent_and_repeated_engine_calls_are_stable() {
+    let mut handles = Vec::new();
+    for thread_index in 0..4u64 {
+        handles.push(std::thread::spawn(move || {
+            let mut rng = XorShift(0x9e37_79b9_7f4a_7c15 ^ thread_index);
+            for case in 0..80 {
+                let old_len = 1 + rng.below(1500);
+                let new_len = 1 + rng.below(1500);
+                let old: Vec<u8> = (0..old_len).map(|_| b'a' + rng.below(8) as u8).collect();
+                let new: Vec<u8> = (0..new_len).map(|_| b'a' + rng.below(8) as u8).collect();
+                let cap = 1 + rng.below(96);
+                let engine = DiffEngine::with_max_edit_distance(cap);
+                let first = engine.diff_bytes(&old, &new);
+                let second = engine.diff_bytes(&old, &new);
+                assert_eq!(first, second, "thread={thread_index} case={case}");
+                assert_script_is_well_formed(&first, &old, &new);
+                let cost = old.len() + new.len() - 2 * lcs_len(&old, &new);
+                if !first.truncated {
+                    assert_eq!(first.edit_cost(), cost, "thread={thread_index} case={case}");
+                } else {
+                    assert!(cost > cap, "thread={thread_index} case={case}");
+                }
+
+                let auto_a = auto_diff(&old, &new);
+                let auto_b = auto_diff(&old, &new);
+                assert_eq!(auto_a, auto_b, "auto thread={thread_index} case={case}");
+                assert_script_is_well_formed(&auto_a.diff, &old, &new);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+}
+
+#[test]
 fn auto_engine_random_chunked_reconstructs_losslessly() {
     let mut rng = XorShift(0x517c_c1b7_2722_0a95);
     for case in 0..120 {

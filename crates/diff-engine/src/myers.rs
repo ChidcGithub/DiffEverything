@@ -855,4 +855,32 @@ mod tests {
             myers_diff::<u8>(&old, &new, 10_000)
         );
     }
+
+    #[test]
+    fn byte_fast_matches_generic_on_varied_shapes_and_caps() {
+        let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+        for case in 0..240 {
+            let old_len = (rng.next() % 320) as usize;
+            let new_len = (rng.next() % 320) as usize;
+            let alphabet = 1 + (case % 8) as u8;
+            let old: Vec<u8> = (0..old_len)
+                .map(|_| (rng.next() % u64::from(alphabet)) as u8)
+                .collect();
+            let new: Vec<u8> = (0..new_len)
+                .map(|_| (rng.next() % u64::from(alphabet)) as u8)
+                .collect();
+            for cap in [0usize, 1, 2, 3, 5, 9, 17, 33, 65, 129, usize::MAX] {
+                assert_eq!(
+                    myers_diff_bytes_with_upper(&old, &new, cap, None),
+                    myers_diff::<u8>(&old, &new, cap),
+                    "case={case} old={old:?} new={new:?} cap={cap}"
+                );
+                assert_eq!(
+                    myers_diff_bytes_with_upper(&old, &new, cap, Some(None)),
+                    myers_diff::<u8>(&old, &new, cap),
+                    "case={case} precomputed old={old:?} new={new:?} cap={cap}"
+                );
+            }
+        }
+    }
 }
