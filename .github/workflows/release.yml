@@ -70,7 +70,7 @@ jobs:
             archive: tar.gz
           - variant: minimal
             features: "--no-default-features"
-            os: macos-15
+            os: macos-26
             target: aarch64-apple-darwin
             archive: tar.gz
           - variant: standard
@@ -85,7 +85,7 @@ jobs:
             archive: tar.gz
           - variant: standard
             features: "--no-default-features --features syntax-core"
-            os: macos-15
+            os: macos-26
             target: aarch64-apple-darwin
             archive: tar.gz
           - variant: full
@@ -100,7 +100,7 @@ jobs:
             archive: tar.gz
           - variant: full
             features: "--all-features"
-            os: macos-15
+            os: macos-26
             target: aarch64-apple-darwin
             archive: tar.gz
     runs-on: ${{ matrix.os }}
