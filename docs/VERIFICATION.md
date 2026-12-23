@@ -7,6 +7,39 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.0` (Cyprus)
 
+## Packed Tree-sitter Grammar Data (post-2.0.0 working tree)
+
+Replaced raw tree-sitter grammar static tables with feature-gated zlib blobs
+(`crates/diff-packed-syntax`) decompressed in memory on first language use:
+
+- Full Windows x86_64 release binary: **101,285,376 bytes (96.59 MiB) -> 52,407,808 bytes (49.98 MiB)**, a
+  **48,877,568-byte (-48.26%)** reduction. For reference, the compressed `standard`
+  binary is 36,179,456 bytes (34.50 MiB) and `minimal` is 35,700,736 bytes (34.05 MiB). `.rdata` shrank from 65,508,864 bytes
+  to 16,676,352 bytes (-74.5%), while `.text` stayed nearly unchanged
+  (34,466,816 -> 34,440,704 bytes).
+- Packed blobs: 23 language blobs (including TypeScript and TSX) total
+  **4,041,078 bytes (3.85 MiB)** compressed, roughly 13x smaller than the
+  52.86 MB raw language data. The largest decompressed blob is SQL at 12.7 MiB;
+  decompression is lazy per used language, not done at startup.
+- All 23 enabled grammars were smoke-parsed with valid sample snippets without
+  parser errors; all token/tree/graph unit tests pass unchanged.
+- License texts for the embedded generated grammar code are bundled under
+  `crates/diff-packed-syntax/licenses/` and reproduced in
+  `THIRD_PARTY_LICENSES.md`.
+
+Verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features -- -D warnings         passed
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings  passed
+cargo test --workspace --all-features --locked                              passed
+cargo test --workspace --locked                                             passed
+cargo test --workspace --locked --no-default-features                       passed
+cargo build --release --locked -p diff-cli --all-features                   passed
+python tools/bump-version.py --check                                         passed: 2.0.0 (Cyprus)
+```
+
 ## 2.0.0 Stable Release Verification
 
 Version metadata is synchronized to `2.0.0` (Cyprus) with release notes in

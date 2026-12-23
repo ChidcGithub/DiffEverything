@@ -3,7 +3,7 @@
 use super::*;
 
 fn rust(source: &str) -> SyntaxNode {
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let language: tree_sitter::Language = diff_packed_syntax::rust().expect("rust grammar");
     build_tree(source, &language, TreeOptions::default()).unwrap()
 }
 
@@ -435,7 +435,7 @@ fn aligns_identical_siblings_by_content() {
 
 #[test]
 fn comments_can_be_ignored() {
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let language: tree_sitter::Language = diff_packed_syntax::rust().expect("rust grammar");
     let options = TreeOptions {
         ignore_comments: true,
         ..TreeOptions::default()

@@ -1,0 +1,40 @@
+[package]
+name = "diff-packed-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+lang-bash = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-c = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-c-sharp = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-cpp = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-dart = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-elixir = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-go = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-haskell = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-java = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-javascript = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-kotlin = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-lua = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-php = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-powershell = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-python = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-ruby = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-rust = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-scala = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-sql = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-swift = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-typescript = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+lang-zig = ["dep:flate2", "dep:tree-sitter", "dep:tree-sitter-language"]
+
+[dependencies]
+flate2 = { version = "1.1.11", optional = true }
+tree-sitter = { version = "0.26.13", optional = true }
+tree-sitter-language = { version = "0.1", optional = true }
+
+[build-dependencies]
+cc = "1.2"

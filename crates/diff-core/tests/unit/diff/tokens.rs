@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn tokenizes_rust() {
     let source = "fn main() { let value = 1; println!(\"{value}\"); }";
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let language: tree_sitter::Language = diff_packed_syntax::rust().expect("rust grammar");
     let tokens = tokenize(source, &language, TokenizeOptions::default()).unwrap();
     let texts: Vec<&str> = tokens.iter().map(|token| token.text.as_str()).collect();
     assert!(texts.contains(&"fn"));
@@ -18,7 +18,7 @@ fn tokenizes_rust() {
 fn detects_syntax_change() {
     let left = "fn main() { let value = 1; }";
     let right = "fn main() { let value = 2; }";
-    let language = tree_sitter_rust::LANGUAGE.into();
+    let language = diff_packed_syntax::rust().expect("rust grammar");
     let left_tokens = tokenize(left, &language, TokenizeOptions::default()).unwrap();
     let right_tokens = tokenize(right, &language, TokenizeOptions::default()).unwrap();
     let diff = compare_token_streams("rust", &left_tokens, &right_tokens, 100);
@@ -236,7 +236,7 @@ fn tokenizes_zig() {
 #[test]
 fn ignores_comments_when_requested() {
     let source = "fn main() { /* comment */ let value = 1; }";
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let language: tree_sitter::Language = diff_packed_syntax::rust().expect("rust grammar");
     let tokens = tokenize(
         source,
         &language,
@@ -252,7 +252,7 @@ fn ignores_comments_when_requested() {
 #[test]
 fn enforces_token_limit_at_the_boundary_while_collecting() {
     let source = "fn main() { let value = 1; let other = 2; }";
-    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let language: tree_sitter::Language = diff_packed_syntax::rust().expect("rust grammar");
     let all = tokenize(source, &language, TokenizeOptions::default()).unwrap();
     assert!(all.len() > 4);
     let exact = tokenize(

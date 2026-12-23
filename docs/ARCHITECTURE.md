@@ -349,6 +349,30 @@ The extended-format batch adds bounded semantic parsers under `src/diff/` while 
 - Hints cover missing paths, permissions, truncated data, timeouts and other common cases.
 - ANSI styling is used only when stderr is a terminal and neither `--no-color` nor `NO_COLOR` is set.
 
+## Packed Tree-sitter Grammar Data
+
+To avoid linking tens of megabytes of raw parser tables in syntax-enabled builds,
+`crates/diff-packed-syntax` replaces the upstream tree-sitter grammar crates:
+
+- Each enabled language links only generated lexer/scanner C code (compiled by
+  `cc` in `build.rs`) plus a small zlib-compressed blob under `blobs/`. Blobs are
+  included through feature-gated `include_bytes!`, so `minimal` contributes no
+  grammar data and `standard` only includes its seven syntax-core languages.
+- On first use, `diff-core::diff::tokens::language_for_name` calls the packed
+  API; the blob is decompressed in memory, a `TSLanguage` and its arrays are
+  reconstructed by the C runtime in `c/runtime.c`, and the resulting
+  `tree_sitter::Language` is cached in a `OnceLock` for the process lifetime.
+  Only the language actually used is decompressed; all 23 language blobs total
+  about 3.85 MiB compressed and at most about 12.7 MiB raw for SQL.
+- Parser ABI versions 14 and 15 are preserved (including ABI14 4-byte lex-mode
+  entries and keyword-capture token fields); raw array layouts, symbol/field
+  name tables, supertype maps, reserved words and external scanner callbacks are
+  rebuilt faithfully. The C builder validates blob bounds and magic, and returns
+  null on malformed data so `language_for_name` can fall back to text mode.
+- The packed crate is the single FFI boundary (`#![allow(unsafe_code)]` limited
+  to `LanguageFn::from_raw` and C declarations); `diff-core`, `diff-cli` and
+  `diff-engine` keep `#![forbid(unsafe_code)]`.
+
 ## Existing Format Depth Extensions (post-2.0.0-pre3)
 
 A bounded depth-extension batch enriched existing formats without adding new
