@@ -195,13 +195,12 @@ def find_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.Fr
 
 def find_title_font(size: int) -> ImageFont.FreeTypeFont:
     # Bundled handwriting face (SIL OFL) keeps local and CI output consistent.
-    bundled = ROOT / "tools" / "fonts" / "Kalam-Bold.ttf"
+    bundled = ROOT / "tools" / "fonts" / "Barlow-Bold.ttf"
     if bundled.exists():
         return ImageFont.truetype(str(bundled), size)
     for fallback in (
-        r"C:\Windows\Fonts\segoescb.ttf",
-        r"C:\Windows\Fonts\Inkfree.ttf",
-        "/usr/share/fonts/truetype/comic-neue/ComicNeue-Bold.ttf",
+        r"C:\Windows\Fonts\seguisb.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ):
         path = Path(fallback)
@@ -211,7 +210,7 @@ def find_title_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 def fit_title_font(draw: ImageDraw.ImageDraw, max_width: int) -> ImageFont.FreeTypeFont:
-    # Handwritten first line, enlarged until it fills the allowed width.
+    # Professional first line, enlarged until it fills the allowed width.
     for size in range(150, 40, -2):
         font = find_title_font(size)
         box = draw.textbbox((0, 0), TITLE_LINE_1, font=font)
