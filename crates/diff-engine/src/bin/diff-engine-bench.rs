@@ -1,30 +1,45 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use diff_engine::{DiffEngine, diff_bytes, fast_diff};
+use diff_engine::{AutoDiffEngine, DiffEngine, diff_bytes, fast_diff};
 
 const TARGET_NS: f64 = 100.0;
-const SAMPLE_WINDOW: Duration = Duration::from_millis(60);
-const MIN_ITERS: u64 = 1_000;
+const SAMPLE_WINDOW: Duration = Duration::from_millis(35);
 
 fn measure<F, R>(mut operation: F) -> f64
 where
     F: FnMut() -> R,
 {
+    // Warm up caches and branch predictors, then calibrate how many iterations
+    // fit into the sample window. Slow large cases run only a few times.
+    black_box(operation());
     let start = Instant::now();
-    let mut iters = 0u64;
-    while start.elapsed() < Duration::from_millis(10) || iters < MIN_ITERS {
-        black_box(operation());
-        iters += 1;
+    black_box(operation());
+    let first = start.elapsed().as_secs_f64();
+    let iters =
+        ((SAMPLE_WINDOW.as_secs_f64() / first.max(1e-9)).round() as u64).clamp(1, 20_000_000);
+    let mut best = f64::INFINITY;
+    for _ in 0..3 {
+        let start = Instant::now();
+        for _ in 0..iters {
+            black_box(operation());
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
+        best = best.min(elapsed);
     }
-    let elapsed = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
-    let sample_iters =
-        ((SAMPLE_WINDOW.as_secs_f64() * 1e9) / elapsed.max(1.0)).max(MIN_ITERS as f64) as u64;
-    let start = Instant::now();
-    for _ in 0..sample_iters {
-        black_box(operation());
+    best
+}
+
+fn pseudo_random(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(length);
+    for _ in 0..length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push((state >> 24) as u8);
     }
-    start.elapsed().as_secs_f64() * 1e9 / sample_iters as f64
+    out
 }
 
 fn main() {
@@ -49,6 +64,15 @@ fn main() {
     text_4096_changed[2048] ^= 1;
 
     let engine = DiffEngine::new();
+    let auto_engine = AutoDiffEngine::new();
+
+    let sparse_old = pseudo_random(512 * 1024, 0x1234_5678_9abc_def0);
+    let mut sparse_new = sparse_old.clone();
+    for index in (1024..506 * 1024).step_by(1024) {
+        sparse_new[index] ^= 0x5a;
+    }
+    let dense_old = pseudo_random(64 * 1024, 0x0bad_f00d_dead_beef);
+    let dense_new = pseudo_random(64 * 1024, 0xfeed_face_cafe_babe);
 
     let cases: Vec<(&str, f64, bool)> = vec![
         (
@@ -121,4 +145,27 @@ fn main() {
         println!("{name:<38} {ns:>10.2} ns/iter  [{status}]");
     }
     println!("{fast_pass}/{fast_total} fast paths within {TARGET_NS:.0} ns");
+
+    println!("\nlarge diff auto dispatch (small-file acceleration)");
+    let sparse_exact =
+        measure(|| engine.diff_bytes(black_box(&sparse_old), black_box(&sparse_new)));
+    let sparse_auto =
+        measure(|| auto_engine.diff_bytes(black_box(&sparse_old), black_box(&sparse_new)));
+    let sparse_strategy = auto_engine.diff(&sparse_old, &sparse_new).strategy;
+    println!(
+        "sparse 512 KiB exact {:>10.2} us  auto {:>10.2} us  {:>6.2}x  {sparse_strategy:?}",
+        sparse_exact / 1e3,
+        sparse_auto / 1e3,
+        sparse_exact / sparse_auto.max(1.0)
+    );
+    let dense_exact = measure(|| engine.diff_bytes(black_box(&dense_old), black_box(&dense_new)));
+    let dense_auto =
+        measure(|| auto_engine.diff_bytes(black_box(&dense_old), black_box(&dense_new)));
+    let dense_strategy = auto_engine.diff(&dense_old, &dense_new).strategy;
+    println!(
+        "dense  64 KiB exact {:>10.2} us  auto {:>10.2} us  {:>6.2}x  {dense_strategy:?}",
+        dense_exact / 1e3,
+        dense_auto / 1e3,
+        dense_exact / dense_auto.max(1.0)
+    );
 }

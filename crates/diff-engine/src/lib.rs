@@ -2,7 +2,7 @@
 //! `diff-engine` — an experimental zero-dependency diff engine focused on
 //! nanosecond-scale fast paths.
 //!
-//! The engine has two layers:
+//! The engine has three layers:
 //!
 //! - [`fast_diff`] trims common prefixes and suffixes without allocation using
 //!   word-at-a-time XOR scans. This is the hottest path: equality and tiny
@@ -13,7 +13,11 @@
 //!   insert/delete cases directly, and runs a bounded Myers O((N+M)D) search
 //!   over the changed middle. Oversized edit distances fall back to a single
 //!   replacement marked `truncated`.
+//! - [`AutoDiffEngine`] automatically dispatches between those direct/small
+//!   file paths and a content-defined chunked small-file accelerator for large
+//!   changed regions.
 
+mod chunked;
 mod myers;
 
 /// Result of a zero-allocation prefix/suffix trim.
@@ -405,6 +409,134 @@ impl DiffEngine {
     }
 }
 
+/// Strategy selected automatically by [`AutoDiffEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffStrategy {
+    /// Equal inputs, one-sided edits and single-byte substitutions handled by
+    /// the direct fast paths.
+    Direct,
+    /// A changed middle within the small-file limit handled by bounded Myers.
+    SmallFile,
+    /// A larger changed middle split into content-defined small files; gaps
+    /// between verified anchors were diffed by the small-file engine.
+    Chunked {
+        chunks: usize,
+        anchors: usize,
+        small_files: usize,
+    },
+}
+
+/// Result of [`AutoDiffEngine::diff`], including the selected strategy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoDiff {
+    pub diff: Diff,
+    pub strategy: DiffStrategy,
+}
+
+impl AutoDiff {
+    #[inline]
+    pub fn into_diff(self) -> Diff {
+        self.diff
+    }
+}
+
+/// Automatic diff engine dispatcher.
+///
+/// Small or localized differences stay on the direct/Meyers fast paths. Once
+/// the changed middle exceeds `small_file_limit`, the engine switches to the
+/// small-file accelerator: content-defined chunks are matched between both
+/// sides and only the small gaps between anchors are diffed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoDiffEngine {
+    /// Maximum Myers edit distance for each small-file comparison.
+    pub max_edit_distance: usize,
+    /// Changed-middle size at which the chunked small-file path activates.
+    pub small_file_limit: usize,
+}
+
+impl Default for AutoDiffEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AutoDiffEngine {
+    pub const fn new() -> Self {
+        Self {
+            max_edit_distance: 1024,
+            small_file_limit: 4 * 1024,
+        }
+    }
+
+    pub const fn with_max_edit_distance(mut self, max_edit_distance: usize) -> Self {
+        self.max_edit_distance = max_edit_distance;
+        self
+    }
+
+    pub const fn with_small_file_limit(mut self, small_file_limit: usize) -> Self {
+        self.small_file_limit = small_file_limit;
+        self
+    }
+
+    /// Compare inputs and report which engine path was selected.
+    pub fn diff(&self, old: &[u8], new: &[u8]) -> AutoDiff {
+        let trimmed = fast_diff(old, new);
+        let exact = DiffEngine::with_max_edit_distance(self.max_edit_distance);
+        let direct = trimmed.is_equal()
+            || trimmed.old_middle_len == 0
+            || trimmed.new_middle_len == 0
+            || (trimmed.old_middle_len == 1 && trimmed.new_middle_len == 1);
+        if direct {
+            return AutoDiff {
+                diff: exact.diff_bytes(old, new),
+                strategy: DiffStrategy::Direct,
+            };
+        }
+
+        let middle_total = trimmed
+            .old_middle_len
+            .saturating_add(trimmed.new_middle_len);
+        if middle_total <= self.small_file_limit {
+            return AutoDiff {
+                diff: exact.diff_bytes(old, new),
+                strategy: DiffStrategy::SmallFile,
+            };
+        }
+
+        let prefix = trimmed.common_prefix;
+        let suffix = trimmed.common_suffix;
+        let old_middle = trimmed.old_middle(old);
+        let new_middle = trimmed.new_middle(new);
+        let mut ops = Vec::new();
+        push_equal(&mut ops, 0, 0, prefix);
+        let mut truncated = false;
+        let stats = chunked::diff_chunked(
+            old_middle,
+            new_middle,
+            prefix,
+            prefix,
+            self,
+            &mut ops,
+            &mut truncated,
+        );
+        push_equal(&mut ops, old.len() - suffix, new.len() - suffix, suffix);
+        AutoDiff {
+            diff: Diff { ops, truncated },
+            strategy: DiffStrategy::Chunked {
+                chunks: stats.chunks,
+                anchors: stats.anchors,
+                small_files: stats.small_files,
+            },
+        }
+    }
+
+    /// Convenience wrapper returning only the edit script.
+    #[inline]
+    pub fn diff_bytes(&self, old: &[u8], new: &[u8]) -> Diff {
+        self.diff(old, new).diff
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MiddleOp {
     Equal {
@@ -423,7 +555,7 @@ pub(crate) enum MiddleOp {
 }
 
 #[inline]
-fn push_equal(ops: &mut Vec<EditOp>, old_start: usize, new_start: usize, len: usize) {
+pub(crate) fn push_equal(ops: &mut Vec<EditOp>, old_start: usize, new_start: usize, len: usize) {
     if len == 0 {
         return;
     }
@@ -446,7 +578,7 @@ fn push_equal(ops: &mut Vec<EditOp>, old_start: usize, new_start: usize, len: us
 }
 
 #[inline]
-fn push_delete(ops: &mut Vec<EditOp>, old_start: usize, len: usize) {
+pub(crate) fn push_delete(ops: &mut Vec<EditOp>, old_start: usize, len: usize) {
     if len == 0 {
         return;
     }
@@ -463,7 +595,7 @@ fn push_delete(ops: &mut Vec<EditOp>, old_start: usize, len: usize) {
 }
 
 #[inline]
-fn push_insert(ops: &mut Vec<EditOp>, new_start: usize, len: usize) {
+pub(crate) fn push_insert(ops: &mut Vec<EditOp>, new_start: usize, len: usize) {
     if len == 0 {
         return;
     }
@@ -479,8 +611,14 @@ fn push_insert(ops: &mut Vec<EditOp>, new_start: usize, len: usize) {
     ops.push(EditOp::Insert { new_start, len });
 }
 
-/// Convenience wrapper using the default edit-distance cap.
+/// Convenience wrapper using the default exact engine.
 #[inline]
 pub fn diff_bytes(old: &[u8], new: &[u8]) -> Diff {
     DiffEngine::new().diff_bytes(old, new)
+}
+
+/// Convenience wrapper for the automatic adaptive engine.
+#[inline]
+pub fn auto_diff(old: &[u8], new: &[u8]) -> AutoDiff {
+    AutoDiffEngine::new().diff(old, new)
 }

@@ -1,4 +1,4 @@
-use diff_engine::{DiffEngine, EditOp, fast_diff};
+use diff_engine::{AutoDiffEngine, DiffEngine, DiffStrategy, EditOp, auto_diff, fast_diff};
 
 fn naive_trim(old: &[u8], new: &[u8]) -> (usize, usize, usize, usize) {
     let common = old.len().min(new.len());
@@ -296,4 +296,170 @@ fn apply_with_inserts_rejects_inconsistent_scripts() {
 
 fn diff_bytes_for(old: &[u8], new: &[u8]) -> diff_engine::Diff {
     DiffEngine::new().diff_bytes(old, new)
+}
+
+fn assert_script_is_well_formed(diff: &diff_engine::Diff, old: &[u8], new: &[u8]) {
+    assert_eq!(
+        diff.apply_with_inserts(old, new).as_deref(),
+        Some(new),
+        "old_len={} new_len={} ops={:?}",
+        old.len(),
+        new.len(),
+        diff.ops
+    );
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    for op in &diff.ops {
+        match *op {
+            EditOp::Equal {
+                old_start,
+                new_start,
+                len,
+            } => {
+                assert_eq!(old_start, old_cursor);
+                assert_eq!(new_start, new_cursor);
+                assert!(len > 0);
+                assert_eq!(
+                    &old[old_cursor..old_cursor + len],
+                    &new[new_cursor..new_cursor + len]
+                );
+                old_cursor += len;
+                new_cursor += len;
+            }
+            EditOp::Delete { old_start, len } => {
+                assert_eq!(old_start, old_cursor);
+                assert!(len > 0);
+                old_cursor += len;
+            }
+            EditOp::Insert { new_start, len } => {
+                assert_eq!(new_start, new_cursor);
+                assert!(len > 0);
+                new_cursor += len;
+            }
+        }
+    }
+    assert_eq!(old_cursor, old.len());
+    assert_eq!(new_cursor, new.len());
+}
+
+fn pseudo_random_bytes(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(length);
+    for _ in 0..length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push((state >> 24) as u8);
+    }
+    out
+}
+
+#[test]
+fn auto_engine_dispatches_small_and_chunked_paths() {
+    let direct = auto_diff(b"abc", b"axc");
+    assert_eq!(direct.strategy, DiffStrategy::Direct);
+    assert_eq!(direct.diff, DiffEngine::new().diff_bytes(b"abc", b"axc"));
+
+    let small = AutoDiffEngine::new().diff(b"abcdefgh", b"abXdefYh");
+    assert_eq!(small.strategy, DiffStrategy::SmallFile);
+    assert!(!small.diff.truncated);
+    assert_script_is_well_formed(&small.diff, b"abcdefgh", b"abXdefYh");
+
+    let old = pseudo_random_bytes(128 * 1024, 0x1234_5678_9abc_def0);
+    let mut new = old.clone();
+    for index in (1024..122 * 1024).step_by(1024) {
+        new[index] ^= 0x5a;
+    }
+    let auto = auto_diff(&old, &new);
+    assert!(
+        matches!(
+            auto.strategy,
+            DiffStrategy::Chunked { anchors, .. } if anchors > 0
+        ),
+        "strategy={:?}",
+        auto.strategy
+    );
+    assert!(!auto.diff.truncated);
+    assert_script_is_well_formed(&auto.diff, &old, &new);
+    let mutation_count = (1024..122 * 1024).step_by(1024).count();
+    assert_eq!(auto.diff.edit_cost(), mutation_count * 2);
+}
+
+#[test]
+fn auto_engine_dense_large_diff_is_deterministic_and_valid() {
+    let old = pseudo_random_bytes(64 * 1024, 0x0bad_f00d_dead_beef);
+    let new = pseudo_random_bytes(64 * 1024, 0xfeed_face_cafe_babe);
+    let engine = AutoDiffEngine::new();
+    let first = engine.diff(&old, &new);
+    let second = engine.diff(&old, &new);
+    assert_eq!(first, second);
+    assert!(first.diff.truncated);
+    assert!(matches!(
+        first.strategy,
+        DiffStrategy::Chunked { anchors: 0, .. }
+    ));
+    assert_script_is_well_formed(&first.diff, &old, &new);
+}
+
+#[test]
+fn auto_engine_chunked_handles_large_insertions_and_deletions() {
+    let old = pseudo_random_bytes(128 * 1024, 0x1122_3344_5566_7788);
+    let mut new = old.clone();
+    new.drain(96 * 1024..96 * 1024 + 256);
+    new.splice(
+        60 * 1024..60 * 1024,
+        pseudo_random_bytes(512, 0x99aa_bbcc_ddee_ff00),
+    );
+    let auto = auto_diff(&old, &new);
+    assert!(
+        matches!(
+            auto.strategy,
+            DiffStrategy::Chunked { anchors, .. } if anchors > 0
+        ),
+        "strategy={:?}",
+        auto.strategy
+    );
+    assert!(!auto.diff.truncated);
+    assert_script_is_well_formed(&auto.diff, &old, &new);
+    assert_eq!(auto.diff.edit_cost(), 512 + 256);
+}
+
+#[test]
+fn auto_engine_random_chunked_reconstructs_losslessly() {
+    let mut rng = XorShift(0x517c_c1b7_2722_0a95);
+    for case in 0..120 {
+        let base_len = if case % 3 == 0 {
+            rng.below(256)
+        } else {
+            rng.below(4096)
+        };
+        let base: Vec<u8> = (0..base_len).map(|_| b'a' + rng.below(6) as u8).collect();
+        let mut new = base.clone();
+        let edits = rng.below(8);
+        for _ in 0..edits {
+            match rng.below(3) {
+                0 if !new.is_empty() => {
+                    let index = rng.below(new.len());
+                    new[index] = b'a' + rng.below(6) as u8;
+                }
+                1 if !new.is_empty() => {
+                    let index = rng.below(new.len());
+                    let remove = rng.below(16).min(new.len() - index);
+                    new.drain(index..index + remove);
+                }
+                _ => {
+                    let index = rng.below(new.len() + 1);
+                    let insert: Vec<u8> = (0..rng.below(16))
+                        .map(|_| b'a' + rng.below(6) as u8)
+                        .collect();
+                    new.splice(index..index, insert);
+                }
+            }
+        }
+        let engine = AutoDiffEngine::new().with_small_file_limit(64);
+        let first = engine.diff(&base, &new);
+        let second = engine.diff(&base, &new);
+        assert_eq!(first, second);
+        assert_script_is_well_formed(&first.diff, &base, &new);
+    }
 }
