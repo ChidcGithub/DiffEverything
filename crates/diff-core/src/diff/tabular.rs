@@ -34,6 +34,17 @@ const MAX_ORC_ROW_INDEX_GROUPS_PER_STREAM: usize = 4096;
 const MAX_ORC_TOTAL_ROW_INDEX_GROUPS: usize = 20_000;
 const MAX_ORC_ROW_INDEX_POSITIONS: usize = 16_384;
 const MAX_ORC_BUCKET_COUNTS: usize = 100_000;
+/// Additional cap on data streams decompressed while decoding row samples.
+/// Metadata/stripe-footer/row-index decompression has its own shared budget.
+const MAX_ORC_TOTAL_DECODED_DATA_BYTES: usize = 64 * 1024 * 1024;
+/// Cap for individual string/binary values materialized into decoded rows.
+const MAX_ORC_SAMPLE_VALUE_BYTES: usize = 64 * 1024;
+const MAX_ORC_DICTIONARY_ENTRIES: usize = 1_000_000;
+const MAX_ORC_DECODED_COLUMNS: usize = 4096;
+const MAX_ORC_BIGINT_VARINT_BYTES: usize = 64;
+const MAX_ORC_DECIMAL_SCALE: usize = 1024;
+/// Seconds from the Unix epoch to the ORC timestamp base 2015-01-01 UTC.
+const ORC_TIMESTAMP_BASE_SECONDS: i64 = 1_420_070_400;
 
 struct TabularRowBudget {
     budget: Option<Arc<ResourceBudget>>,
@@ -535,17 +546,41 @@ fn decimal_bytes_to_string(bytes: &[u8], scale: usize) -> String {
     }
 }
 
-/// Parse ORC metadata, column schemas, column/stripe statistics and stripe
-/// indexes without decoding encoded column data streams.
+/// Parse ORC metadata, column schemas, column/stripe statistics, stripe
+/// indexes and a bounded sample of decoded flat primitive row values.
 ///
 /// ORC's footer, metadata and stripe footers are protobuf messages. This
 /// parser decodes their schema, statistics, streams/encodings and row-index
 /// summaries with checked bounds. The stripe payload region is also hashed so
-/// row-data changes remain visible. Full ORC row decoding (RLEv1/RLEv2,
-/// dictionaries, bit-packing, etc.) is intentionally not implemented, and
-/// LZO/LZ4 metadata compression remains unsupported; both are documented
-/// limitations.
+/// row-data changes remain visible. Flat primitive data streams are decoded
+/// with bounded RLEv1/RLEv2/boolean/dictionary support; unsupported nested or
+/// exotic encodings are reported in `decoded_columns` rather than failing the
+/// parse. LZO-compressed data streams are likewise marked unsupported.
 pub fn parse_orc(bytes: &[u8]) -> Result<Value, String> {
+    parse_orc_bounded(
+        bytes,
+        DEFAULT_TABULAR_MAX_ROWS,
+        DEFAULT_TABULAR_MAX_BYTES,
+        None,
+    )
+}
+
+/// Parse ORC with an explicit tabular row cap and shared expanded-byte budget,
+/// matching the Parquet/Avro engine entry points.
+pub(crate) fn parse_orc_with_limits(
+    bytes: &[u8],
+    max_rows: usize,
+    budget: Option<Arc<ResourceBudget>>,
+) -> Result<Value, String> {
+    parse_orc_bounded(bytes, max_rows, u64::MAX, budget)
+}
+
+fn parse_orc_bounded(
+    bytes: &[u8],
+    max_rows: usize,
+    max_bytes: u64,
+    budget: Option<Arc<ResourceBudget>>,
+) -> Result<Value, String> {
     if !bytes.starts_with(b"ORC") {
         return Err("ORC: missing ORC magic".to_string());
     }
@@ -638,6 +673,13 @@ pub fn parse_orc(bytes: &[u8]) -> Result<Value, String> {
     let mut details_truncated = footer_info.stripes_truncated;
     let mut detail_budget = MAX_ORC_TOTAL_DECOMPRESSED_BYTES.saturating_sub(decompressed_total);
     let mut total_index_groups = 0usize;
+    let mut decode_state = OrcDecodeState::new(
+        &footer_info.types,
+        &column_paths,
+        max_rows,
+        max_bytes,
+        budget,
+    );
     let mut stripes = Vec::with_capacity(footer_info.stripes.len());
     for (stripe_index, stripe_info) in footer_info.stripes.iter().enumerate() {
         let parse_details = stripe_index < MAX_ORC_DETAIL_STRIPES && detail_budget > 0;
@@ -655,8 +697,10 @@ pub fn parse_orc(bytes: &[u8]) -> Result<Value, String> {
             compression,
             parse_details,
             &column_paths,
+            &footer_info.types,
             &mut detail_budget,
             &mut total_index_groups,
+            &mut decode_state,
         )?;
         if detail
             .get("details_truncated")
@@ -679,6 +723,10 @@ pub fn parse_orc(bytes: &[u8]) -> Result<Value, String> {
     let file_statistics = orc_stats_with_paths(footer_info.statistics, &column_paths);
     let types_json = orc_types_json(&footer_info.types);
     let columns_json = orc_columns_json(&footer_info.types, &column_paths);
+    let decoded_row_count = decode_state.rows.len();
+    let decoded_truncated = decode_state.truncated;
+    let decoded_columns_json = decode_state.columns_json();
+    let decoded_rows = decode_state.rows;
     let mut result = json!({
         "postscript": rename_fields(postscript, &[
             ("field_1", "footer_length"),
@@ -716,6 +764,11 @@ pub fn parse_orc(bytes: &[u8]) -> Result<Value, String> {
         "stripe_region_bytes": stripe_region.len(),
         "stripe_region_sha256": stripe_hash,
         "file_size": bytes.len(),
+        "decoded_rows": decoded_rows,
+        "decoded_row_count": decoded_row_count,
+        "decoded_columns": decoded_columns_json,
+        "decoded_rows_truncated": decoded_truncated,
+        "rows_truncated": decoded_truncated,
     });
     if let Value::Object(object) = &mut result {
         if let Some(number_of_rows) = footer_info.number_of_rows {
@@ -1834,8 +1887,10 @@ fn parse_orc_stripe_details(
     compression: u64,
     parse_details: bool,
     column_paths: &[Option<String>],
+    types: &[OrcTypeInfo],
     decompressed_budget: &mut usize,
     total_index_groups: &mut usize,
+    decode_state: &mut OrcDecodeState,
 ) -> Result<Value, String> {
     let stripe_start = usize::try_from(stripe.offset)
         .map_err(|_| format!("ORC: stripe {stripe_index} offset exceeds address space"))?;
@@ -1875,6 +1930,9 @@ fn parse_orc_stripe_details(
         if parse_details && *decompressed_budget == 0 {
             object.insert("details_truncated".to_string(), Value::Bool(true));
         }
+        if stripe.number_of_rows.unwrap_or(0) > 0 {
+            decode_state.truncated = true;
+        }
         return Ok(Value::Object(object));
     }
     let footer_raw = bytes
@@ -1885,6 +1943,9 @@ fn parse_orc_stripe_details(
         Ok(data) => data,
         Err(error) if error.contains("size limit") => {
             object.insert("details_truncated".to_string(), Value::Bool(true));
+            if stripe.number_of_rows.unwrap_or(0) > 0 {
+                decode_state.truncated = true;
+            }
             return Ok(Value::Object(object));
         }
         Err(error) => {
@@ -2040,7 +2101,1692 @@ fn parse_orc_stripe_details(
     if local_truncated {
         object.insert("details_truncated".to_string(), Value::Bool(true));
     }
+    decode_orc_stripe_rows(
+        bytes,
+        stripe_index,
+        stripe,
+        &streams,
+        &encodings,
+        types,
+        compression,
+        decode_state,
+    )?;
     Ok(Value::Object(object))
+}
+
+enum OrcDecodeError {
+    Malformed(String),
+    Truncated(String),
+    Unsupported(String),
+}
+
+impl From<String> for OrcDecodeError {
+    fn from(message: String) -> Self {
+        Self::Malformed(message)
+    }
+}
+
+struct OrcDecodeCursor {
+    bytes: Vec<u8>,
+    pos: usize,
+}
+
+impl OrcDecodeCursor {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        let byte = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "truncated ORC data stream".to_string())?;
+        self.pos = self
+            .pos
+            .checked_add(1)
+            .ok_or_else(|| "ORC stream offset overflow".to_string())?;
+        Ok(byte)
+    }
+
+    fn read_varint(&mut self) -> Result<u64, String> {
+        let mut value = 0u64;
+        for index in 0..10u32 {
+            let byte = self.read_u8()?;
+            if index == 9 {
+                if byte & 0x80 != 0 {
+                    return Err("varint too long".to_string());
+                }
+                if byte > 1 {
+                    return Err("varint overflow".to_string());
+                }
+            }
+            value |= u64::from(byte & 0x7f) << (index * 7);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err("varint too long".to_string())
+    }
+
+    fn read_signed_varint(&mut self) -> Result<i64, String> {
+        Ok(zigzag_decode(self.read_varint()?))
+    }
+
+    fn read_be_uint(&mut self, size: usize) -> Result<u64, String> {
+        if size == 0 || size > 8 {
+            return Err("invalid big-endian integer width".to_string());
+        }
+        let mut value = 0u64;
+        for _ in 0..size {
+            value = (value << 8) | u64::from(self.read_u8()?);
+        }
+        Ok(value)
+    }
+}
+
+struct OrcByteRleReader {
+    cursor: OrcDecodeCursor,
+    repeat: bool,
+    repeat_value: u8,
+    literals: [u8; 128],
+    literal_pos: usize,
+    remaining: usize,
+}
+
+impl OrcByteRleReader {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            cursor: OrcDecodeCursor::new(bytes),
+            repeat: false,
+            repeat_value: 0,
+            literals: [0; 128],
+            literal_pos: 0,
+            remaining: 0,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), String> {
+        let control = self.cursor.read_u8()?;
+        if control < 0x80 {
+            let count = usize::from(control) + 3;
+            self.repeat_value = self.cursor.read_u8()?;
+            self.repeat = true;
+            self.remaining = count;
+        } else {
+            let count = 0x100usize - usize::from(control);
+            for index in 0..count {
+                let byte = self.cursor.read_u8()?;
+                let slot = self
+                    .literals
+                    .get_mut(index)
+                    .ok_or_else(|| "byte RLE literal count exceeds limit".to_string())?;
+                *slot = byte;
+            }
+            self.repeat = false;
+            self.literal_pos = 0;
+            self.remaining = count;
+        }
+        Ok(())
+    }
+
+    fn next_byte(&mut self) -> Result<u8, String> {
+        if self.remaining == 0 {
+            self.refill()?;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.repeat {
+            Ok(self.repeat_value)
+        } else {
+            let value = *self
+                .literals
+                .get(self.literal_pos)
+                .ok_or_else(|| "byte RLE literal index out of range".to_string())?;
+            self.literal_pos = self
+                .literal_pos
+                .checked_add(1)
+                .ok_or_else(|| "byte RLE literal index overflow".to_string())?;
+            Ok(value)
+        }
+    }
+}
+
+struct OrcBitReader {
+    bytes: OrcByteRleReader,
+    current: u8,
+    bit_index: u8,
+}
+
+impl OrcBitReader {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: OrcByteRleReader::new(bytes),
+            current: 0,
+            bit_index: 8,
+        }
+    }
+
+    fn next_bit(&mut self) -> Result<bool, String> {
+        if self.bit_index >= 8 {
+            self.current = self.bytes.next_byte()?;
+            self.bit_index = 0;
+        }
+        let shift = 7u8.saturating_sub(self.bit_index);
+        let bit = (self.current >> shift) & 1;
+        self.bit_index = self.bit_index.saturating_add(1);
+        Ok(bit != 0)
+    }
+}
+
+struct OrcRleV1Reader {
+    cursor: OrcDecodeCursor,
+    signed: bool,
+    literals: [i64; 128],
+    literal_pos: usize,
+    remaining: usize,
+    repeat: bool,
+    value: i64,
+    delta: i64,
+}
+
+impl OrcRleV1Reader {
+    fn new(bytes: Vec<u8>, signed: bool) -> Self {
+        Self {
+            cursor: OrcDecodeCursor::new(bytes),
+            signed,
+            literals: [0; 128],
+            literal_pos: 0,
+            remaining: 0,
+            repeat: false,
+            value: 0,
+            delta: 0,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), String> {
+        let control = self.cursor.read_u8()?;
+        if control < 0x80 {
+            let count = usize::from(control) + 3;
+            let delta_byte = self.cursor.read_u8()?;
+            let delta = i64::from(delta_byte as i8);
+            let raw = self.cursor.read_varint()?;
+            let first = if self.signed {
+                zigzag_decode(raw)
+            } else {
+                raw as i64
+            };
+            self.repeat = true;
+            self.remaining = count;
+            self.value = first;
+            self.delta = delta;
+        } else {
+            let count = 0x100usize - usize::from(control);
+            for index in 0..count {
+                let raw = self.cursor.read_varint()?;
+                let value = if self.signed {
+                    zigzag_decode(raw)
+                } else {
+                    raw as i64
+                };
+                let slot = self
+                    .literals
+                    .get_mut(index)
+                    .ok_or_else(|| "RLEv1 literal count exceeds limit".to_string())?;
+                *slot = value;
+            }
+            self.repeat = false;
+            self.literal_pos = 0;
+            self.remaining = count;
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<i64, String> {
+        if self.remaining == 0 {
+            self.refill()?;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.repeat {
+            let value = self.value;
+            self.value = self.value.wrapping_add(self.delta);
+            Ok(value)
+        } else {
+            let value = *self
+                .literals
+                .get(self.literal_pos)
+                .ok_or_else(|| "RLEv1 literal index out of range".to_string())?;
+            self.literal_pos = self
+                .literal_pos
+                .checked_add(1)
+                .ok_or_else(|| "RLEv1 literal index overflow".to_string())?;
+            Ok(value)
+        }
+    }
+}
+
+fn orc_decode_rle_v2_bit_width(code: u32) -> usize {
+    if code <= 23 {
+        code as usize + 1
+    } else {
+        match code {
+            24 => 26,
+            25 => 28,
+            26 => 30,
+            27 => 32,
+            28 => 40,
+            29 => 48,
+            30 => 56,
+            _ => 64,
+        }
+    }
+}
+
+fn orc_closest_fixed_bits(bits: usize) -> usize {
+    if bits == 0 {
+        1
+    } else if bits <= 24 {
+        bits
+    } else if bits <= 26 {
+        26
+    } else if bits <= 28 {
+        28
+    } else if bits <= 30 {
+        30
+    } else if bits <= 32 {
+        32
+    } else if bits <= 40 {
+        40
+    } else if bits <= 48 {
+        48
+    } else if bits <= 56 {
+        56
+    } else {
+        64
+    }
+}
+
+fn orc_load_patched_entry(
+    patches: &[u64],
+    patch_width: usize,
+    patch_mask: u64,
+    mut patch_index: usize,
+    patch_list_length: usize,
+) -> Result<(usize, usize, u64), String> {
+    let mut gap_total = 0usize;
+    loop {
+        let entry = *patches
+            .get(patch_index)
+            .ok_or_else(|| "patched base patch list truncated".to_string())?;
+        let gap = entry >> (patch_width as u32);
+        let patch = entry & patch_mask;
+        if gap == 255 && patch == 0 {
+            gap_total = gap_total
+                .checked_add(255)
+                .ok_or_else(|| "patched base gap overflow".to_string())?;
+            patch_index = patch_index
+                .checked_add(1)
+                .ok_or_else(|| "patched base patch index overflow".to_string())?;
+            if patch_index >= patch_list_length {
+                return Err("patched base gap exceeds patch list".to_string());
+            }
+        } else {
+            let gap = usize::try_from(gap).map_err(|_| "patched base gap overflow".to_string())?;
+            gap_total = gap_total
+                .checked_add(gap)
+                .ok_or_else(|| "patched base gap overflow".to_string())?;
+            return Ok((patch_index, gap_total, patch));
+        }
+    }
+}
+
+fn orc_bit_mask(bits: usize) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+fn read_orc_bitpacked_ints(
+    cursor: &mut OrcDecodeCursor,
+    count: usize,
+    width: usize,
+    output: &mut Vec<u64>,
+) -> Result<(), String> {
+    if width > 64 {
+        return Err("RLEv2 bit width exceeds 64".to_string());
+    }
+    if width == 0 {
+        for _ in 0..count {
+            output.push(0);
+        }
+        return Ok(());
+    }
+    let mut current = 0u8;
+    let mut bits_available = 0usize;
+    for _ in 0..count {
+        let mut value = 0u64;
+        let mut bits_needed = width;
+        while bits_needed > 0 {
+            if bits_available == 0 {
+                current = cursor.read_u8()?;
+                bits_available = 8;
+            }
+            let take = bits_needed.min(bits_available);
+            let shift = bits_available - take;
+            let mask = if take >= 8 {
+                0xffu8
+            } else {
+                ((1u16 << take) - 1) as u8
+            };
+            let chunk = (current >> (shift as u32)) & mask;
+            value = (value << (take as u32)) | u64::from(chunk);
+            bits_available -= take;
+            bits_needed -= take;
+        }
+        output.push(value);
+    }
+    Ok(())
+}
+
+struct OrcRleV2Reader {
+    cursor: OrcDecodeCursor,
+    signed: bool,
+    values: Vec<i64>,
+    index: usize,
+}
+
+impl OrcRleV2Reader {
+    fn new(bytes: Vec<u8>, signed: bool) -> Self {
+        Self {
+            cursor: OrcDecodeCursor::new(bytes),
+            signed,
+            values: Vec::with_capacity(512),
+            index: 0,
+        }
+    }
+
+    fn next(&mut self) -> Result<i64, String> {
+        if self.index >= self.values.len() {
+            self.values.clear();
+            self.index = 0;
+            self.refill()?;
+        }
+        let value = *self
+            .values
+            .get(self.index)
+            .ok_or_else(|| "RLEv2 run produced no values".to_string())?;
+        self.index = self.index.saturating_add(1);
+        Ok(value)
+    }
+
+    fn refill(&mut self) -> Result<(), String> {
+        let first = self.cursor.read_u8()?;
+        let encoding = (first >> 6) & 0x03;
+        match encoding {
+            0 => {
+                let width_bytes = usize::from((first >> 3) & 0x07) + 1;
+                let count = usize::from(first & 0x07) + 3;
+                let raw = self.cursor.read_be_uint(width_bytes)?;
+                let value = if self.signed {
+                    zigzag_decode(raw)
+                } else {
+                    raw as i64
+                };
+                for _ in 0..count {
+                    self.values.push(value);
+                }
+            }
+            1 => {
+                let second = self.cursor.read_u8()?;
+                let width_code = u32::from((first >> 1) & 0x1f);
+                let width = orc_decode_rle_v2_bit_width(width_code);
+                let count = ((usize::from(first & 0x01) << 8) | usize::from(second)) + 1;
+                let mut raw_values = Vec::with_capacity(count);
+                read_orc_bitpacked_ints(&mut self.cursor, count, width, &mut raw_values)?;
+                for raw in raw_values {
+                    let value = if self.signed {
+                        zigzag_decode(raw)
+                    } else {
+                        raw as i64
+                    };
+                    self.values.push(value);
+                }
+            }
+            2 => {
+                self.refill_patched_base(first)?;
+            }
+            _ => {
+                self.refill_delta(first)?;
+            }
+        }
+        if self.values.is_empty() {
+            return Err("RLEv2 run produced no values".to_string());
+        }
+        Ok(())
+    }
+
+    fn refill_patched_base(&mut self, first: u8) -> Result<(), String> {
+        let second = self.cursor.read_u8()?;
+        let width_code = u32::from((first >> 1) & 0x1f);
+        let width = orc_decode_rle_v2_bit_width(width_code);
+        let count = ((usize::from(first & 0x01) << 8) | usize::from(second)) + 1;
+        let third = self.cursor.read_u8()?;
+        let base_width = usize::from((third >> 5) & 0x07) + 1;
+        let patch_width = orc_decode_rle_v2_bit_width(u32::from(third & 0x1f));
+        let fourth = self.cursor.read_u8()?;
+        let patch_gap_width = usize::from((fourth >> 5) & 0x07) + 1;
+        let patch_list_length = usize::from(fourth & 0x1f);
+        let base_raw = self.cursor.read_be_uint(base_width)?;
+        let base_bits = base_width
+            .checked_mul(8)
+            .ok_or_else(|| "patched base width overflow".to_string())?;
+        let sign_mask = 1u64
+            .checked_shl(u32::try_from(base_bits.saturating_sub(1)).unwrap_or(63))
+            .unwrap_or(0);
+        let base = if base_bits > 0 && base_raw & sign_mask != 0 {
+            let magnitude = base_raw & !sign_mask;
+            -(magnitude as i64)
+        } else {
+            base_raw as i64
+        };
+        let mut unpacked = Vec::with_capacity(count);
+        read_orc_bitpacked_ints(&mut self.cursor, count, width, &mut unpacked)?;
+        let total_patch_bits = patch_width
+            .checked_add(patch_gap_width)
+            .ok_or_else(|| "patched base patch width overflow".to_string())?;
+        if total_patch_bits > 64 {
+            return Err("corrupt patched base patch width".to_string());
+        }
+        let patch_bit_size = orc_closest_fixed_bits(total_patch_bits);
+        let mut patches = Vec::with_capacity(patch_list_length);
+        read_orc_bitpacked_ints(
+            &mut self.cursor,
+            patch_list_length,
+            patch_bit_size,
+            &mut patches,
+        )?;
+        let patch_mask = orc_bit_mask(patch_width);
+        let mut has_patch = patch_list_length > 0;
+        let (mut patch_index, mut actual_gap, mut curr_patch) = if has_patch {
+            orc_load_patched_entry(&patches, patch_width, patch_mask, 0, patch_list_length)?
+        } else {
+            (0usize, 0usize, 0u64)
+        };
+        for index in 0..count {
+            let value = if has_patch && index == actual_gap {
+                let shifted_patch = if width >= 64 {
+                    if curr_patch != 0 {
+                        return Err("patched base patch exceeds value width".to_string());
+                    }
+                    0
+                } else {
+                    curr_patch.wrapping_shl(width as u32)
+                };
+                let base_value = *unpacked
+                    .get(index)
+                    .ok_or_else(|| "patched base value missing".to_string())?;
+                let patched_value = base_value | shifted_patch;
+                patch_index = patch_index
+                    .checked_add(1)
+                    .ok_or_else(|| "patched base patch index overflow".to_string())?;
+                if patch_index < patch_list_length {
+                    let (next_index, gap, patch) = orc_load_patched_entry(
+                        &patches,
+                        patch_width,
+                        patch_mask,
+                        patch_index,
+                        patch_list_length,
+                    )?;
+                    patch_index = next_index;
+                    actual_gap = gap
+                        .checked_add(index)
+                        .ok_or_else(|| "patched base gap overflow".to_string())?;
+                    curr_patch = patch;
+                } else {
+                    has_patch = false;
+                }
+                base.wrapping_add(patched_value as i64)
+            } else {
+                let base_value = *unpacked
+                    .get(index)
+                    .ok_or_else(|| "patched base value missing".to_string())?;
+                base.wrapping_add(base_value as i64)
+            };
+            self.values.push(value);
+        }
+        Ok(())
+    }
+
+    fn refill_delta(&mut self, first: u8) -> Result<(), String> {
+        let second = self.cursor.read_u8()?;
+        let width_code = u32::from((first >> 1) & 0x1f);
+        let width = if width_code == 0 {
+            0
+        } else {
+            orc_decode_rle_v2_bit_width(width_code)
+        };
+        let extra_count = (usize::from(first & 0x01) << 8) | usize::from(second);
+        let first_value = if self.signed {
+            self.cursor.read_signed_varint()?
+        } else {
+            self.cursor.read_varint()? as i64
+        };
+        if width == 0 {
+            let fixed_delta = self.cursor.read_signed_varint()?;
+            self.values.push(first_value);
+            let mut previous = first_value;
+            for _ in 0..extra_count {
+                let next = if fixed_delta == 0 {
+                    first_value
+                } else {
+                    previous.wrapping_add(fixed_delta)
+                };
+                self.values.push(next);
+                previous = next;
+            }
+        } else {
+            let delta_base = self.cursor.read_signed_varint()?;
+            self.values.push(first_value);
+            let second_value = first_value.wrapping_add(delta_base);
+            self.values.push(second_value);
+            if extra_count > 1 {
+                let remaining = extra_count - 1;
+                let mut deltas = Vec::with_capacity(remaining);
+                read_orc_bitpacked_ints(&mut self.cursor, remaining, width, &mut deltas)?;
+                let mut previous = second_value;
+                for delta in deltas {
+                    let delta = delta as i64;
+                    let next = if delta_base < 0 {
+                        previous.wrapping_sub(delta)
+                    } else {
+                        previous.wrapping_add(delta)
+                    };
+                    self.values.push(next);
+                    previous = next;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum OrcIntReader {
+    V1(Box<OrcRleV1Reader>),
+    V2(OrcRleV2Reader),
+}
+
+impl OrcIntReader {
+    fn next(&mut self) -> Result<i64, String> {
+        match self {
+            Self::V1(reader) => reader.next(),
+            Self::V2(reader) => reader.next(),
+        }
+    }
+}
+
+fn make_orc_int_reader(
+    bytes: Vec<u8>,
+    encoding_kind: u32,
+    signed: bool,
+) -> Result<OrcIntReader, String> {
+    match encoding_kind {
+        0 | 1 => Ok(OrcIntReader::V1(Box::new(OrcRleV1Reader::new(
+            bytes, signed,
+        )))),
+        2 | 3 => Ok(OrcIntReader::V2(OrcRleV2Reader::new(bytes, signed))),
+        other => Err(format!("unsupported ORC integer encoding {other}")),
+    }
+}
+
+fn orc_parse_nanos(serialized: i64) -> Result<u32, String> {
+    if serialized < 0 {
+        return Err("negative timestamp nanos".to_string());
+    }
+    let zeros = (serialized & 7) as u32;
+    let base = (serialized as u64) >> 3;
+    let mut result = u32::try_from(base).map_err(|_| "timestamp nanos overflow".to_string())?;
+    if zeros != 0 {
+        let scale = match zeros {
+            1 => 100u32,
+            2 => 1_000,
+            3 => 10_000,
+            4 => 100_000,
+            5 => 1_000_000,
+            6 => 10_000_000,
+            _ => 100_000_000,
+        };
+        result = result
+            .checked_mul(scale)
+            .ok_or_else(|| "timestamp nanos overflow".to_string())?;
+    }
+    if result > 999_999_999 {
+        return Err("timestamp nanos out of range".to_string());
+    }
+    Ok(result)
+}
+
+fn decode_orc_decimal_value(
+    cursor: &mut OrcDecodeCursor,
+    scale: i64,
+) -> Result<String, OrcDecodeError> {
+    if scale < 0 {
+        return Err(OrcDecodeError::Malformed(
+            "negative decimal scale".to_string(),
+        ));
+    }
+    let scale_usize = usize::try_from(scale)
+        .map_err(|_| OrcDecodeError::Malformed("decimal scale overflow".to_string()))?;
+    if scale_usize > MAX_ORC_DECIMAL_SCALE {
+        return Err(OrcDecodeError::Truncated(
+            "decimal scale exceeds decoded sample limit".to_string(),
+        ));
+    }
+    let mut magnitude_le = Vec::new();
+    let mut bit_offset = 0usize;
+    for _ in 0..MAX_ORC_BIGINT_VARINT_BYTES {
+        let byte = cursor.read_u8()?;
+        let data = byte & 0x7f;
+        for bit in 0..7u32 {
+            if (data >> bit) & 1 != 0 {
+                let target = bit_offset.saturating_add(bit as usize);
+                let byte_index = target / 8;
+                let bit_index = target % 8;
+                if byte_index >= magnitude_le.len() {
+                    magnitude_le.resize(byte_index.saturating_add(1), 0);
+                }
+                let slot = magnitude_le.get_mut(byte_index).ok_or_else(|| {
+                    OrcDecodeError::Malformed("decimal bit index overflow".to_string())
+                })?;
+                *slot |= 1u8 << bit_index;
+            }
+        }
+        bit_offset = bit_offset.saturating_add(7);
+        if byte & 0x80 == 0 {
+            let negative = magnitude_le
+                .first()
+                .map(|byte| byte & 1 != 0)
+                .unwrap_or(false);
+            if negative {
+                let mut carry = 1u16;
+                for byte in &mut magnitude_le {
+                    let sum = u16::from(*byte) + carry;
+                    *byte = sum as u8;
+                    carry = sum >> 8;
+                    if carry == 0 {
+                        break;
+                    }
+                }
+                if carry != 0 {
+                    magnitude_le.push(carry as u8);
+                }
+            }
+            let mut carry = 0u8;
+            for byte in magnitude_le.iter_mut().rev() {
+                let next_carry = *byte & 1;
+                *byte = (*byte >> 1) | (carry << 7);
+                carry = next_carry;
+            }
+            while magnitude_le.last() == Some(&0) {
+                magnitude_le.pop();
+            }
+            let magnitude_be: Vec<u8> = magnitude_le.iter().rev().copied().collect();
+            let twos_complement = if magnitude_be.is_empty() {
+                vec![0u8]
+            } else if negative {
+                let mut bytes: Vec<u8> = magnitude_be.iter().map(|byte| !*byte).collect();
+                let mut carry = 1u16;
+                for byte in bytes.iter_mut().rev() {
+                    let sum = u16::from(*byte) + carry;
+                    *byte = sum as u8;
+                    carry = sum >> 8;
+                    if carry == 0 {
+                        break;
+                    }
+                }
+                if carry != 0 {
+                    bytes.insert(0, carry as u8);
+                }
+                if bytes.first().is_none_or(|byte| byte & 0x80 == 0) {
+                    bytes.insert(0, 0xff);
+                }
+                bytes
+            } else {
+                let mut bytes = magnitude_be;
+                if bytes.first().is_some_and(|byte| byte & 0x80 != 0) {
+                    bytes.insert(0, 0);
+                }
+                bytes
+            };
+            return Ok(decimal_bytes_to_string(&twos_complement, scale_usize));
+        }
+    }
+    Err(OrcDecodeError::Truncated(
+        "decimal value exceeds varint limit".to_string(),
+    ))
+}
+
+enum OrcValueDecoder {
+    Boolean(OrcBitReader),
+    Byte(OrcByteRleReader),
+    Integer(OrcIntReader),
+    Float {
+        data: Vec<u8>,
+        pos: usize,
+    },
+    Double {
+        data: Vec<u8>,
+        pos: usize,
+    },
+    String {
+        data: Vec<u8>,
+        pos: usize,
+        lengths: OrcIntReader,
+        binary: bool,
+        char_type: bool,
+        max_length: Option<u64>,
+    },
+    Dictionary {
+        data: Vec<u8>,
+        offsets: Vec<usize>,
+        indices: OrcIntReader,
+        binary: bool,
+        char_type: bool,
+        max_length: Option<u64>,
+    },
+    Timestamp {
+        seconds: OrcIntReader,
+        nanos: OrcIntReader,
+    },
+    Date(OrcIntReader),
+    Decimal {
+        cursor: OrcDecodeCursor,
+        scales: Option<OrcIntReader>,
+        fallback_scale: i64,
+    },
+}
+
+fn orc_read_fixed_slice<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+    label: &str,
+) -> Result<&'a [u8], OrcDecodeError> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| OrcDecodeError::Malformed(format!("{label} offset overflow")))?;
+    let slice = data
+        .get(*pos..end)
+        .ok_or_else(|| OrcDecodeError::Malformed(format!("truncated {label} stream")))?;
+    *pos = end;
+    Ok(slice)
+}
+
+fn orc_bytes_to_json(
+    bytes: &[u8],
+    binary: bool,
+    char_type: bool,
+    max_length: Option<u64>,
+) -> Value {
+    if binary {
+        return json!({"$bytes": BASE64.encode(bytes)});
+    }
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if char_type {
+        text = text.trim_end_matches(' ').to_string();
+    }
+    if let Some(maximum) = max_length
+        .filter(|value| *value > 0)
+        .and_then(|value| usize::try_from(value).ok())
+        && text.chars().count() > maximum
+    {
+        text = text.chars().take(maximum).collect();
+    }
+    Value::String(text)
+}
+
+impl OrcValueDecoder {
+    fn next_value(&mut self) -> Result<Value, OrcDecodeError> {
+        match self {
+            Self::Boolean(reader) => Ok(Value::Bool(reader.next_bit()?)),
+            Self::Byte(reader) => Ok(json!(reader.next_byte()? as i8)),
+            Self::Integer(reader) => Ok(json!(reader.next()?)),
+            Self::Float { data, pos } => {
+                let slice = orc_read_fixed_slice(data, pos, 4, "float")?;
+                let raw: [u8; 4] = slice
+                    .try_into()
+                    .map_err(|_| OrcDecodeError::Malformed("truncated float value".to_string()))?;
+                Ok(float_to_json(f64::from(f32::from_le_bytes(raw))))
+            }
+            Self::Double { data, pos } => {
+                let slice = orc_read_fixed_slice(data, pos, 8, "double")?;
+                let raw: [u8; 8] = slice
+                    .try_into()
+                    .map_err(|_| OrcDecodeError::Malformed("truncated double value".to_string()))?;
+                Ok(float_to_json(f64::from_bits(u64::from_le_bytes(raw))))
+            }
+            Self::String {
+                data,
+                pos,
+                lengths,
+                binary,
+                char_type,
+                max_length,
+            } => {
+                let raw_length = lengths.next()?;
+                if raw_length < 0 {
+                    return Err(OrcDecodeError::Malformed(
+                        "negative string/binary length".to_string(),
+                    ));
+                }
+                let length = usize::try_from(raw_length)
+                    .map_err(|_| OrcDecodeError::Malformed("string length overflow".to_string()))?;
+                if length > MAX_ORC_SAMPLE_VALUE_BYTES {
+                    return Err(OrcDecodeError::Truncated(format!(
+                        "string/binary value length {length} exceeds sample cap"
+                    )));
+                }
+                let slice = orc_read_fixed_slice(data, pos, length, "string/binary")?;
+                Ok(orc_bytes_to_json(slice, *binary, *char_type, *max_length))
+            }
+            Self::Dictionary {
+                data,
+                offsets,
+                indices,
+                binary,
+                char_type,
+                max_length,
+            } => {
+                let raw_index = indices.next()?;
+                if raw_index < 0 {
+                    return Err(OrcDecodeError::Malformed(
+                        "negative dictionary index".to_string(),
+                    ));
+                }
+                let index = usize::try_from(raw_index).map_err(|_| {
+                    OrcDecodeError::Malformed("dictionary index overflow".to_string())
+                })?;
+                let start = *offsets.get(index).ok_or_else(|| {
+                    OrcDecodeError::Malformed(format!("dictionary index {index} out of range"))
+                })?;
+                let end = *offsets.get(index.saturating_add(1)).ok_or_else(|| {
+                    OrcDecodeError::Malformed(format!("dictionary index {index} out of range"))
+                })?;
+                if end < start {
+                    return Err(OrcDecodeError::Malformed(
+                        "dictionary offset order is invalid".to_string(),
+                    ));
+                }
+                let length = end - start;
+                if length > MAX_ORC_SAMPLE_VALUE_BYTES {
+                    return Err(OrcDecodeError::Truncated(format!(
+                        "dictionary value length {length} exceeds sample cap"
+                    )));
+                }
+                let slice = data.get(start..end).ok_or_else(|| {
+                    OrcDecodeError::Malformed("dictionary data out of range".to_string())
+                })?;
+                Ok(orc_bytes_to_json(slice, *binary, *char_type, *max_length))
+            }
+            Self::Timestamp { seconds, nanos } => {
+                let seconds_offset = seconds.next()?;
+                let nanos_encoded = nanos.next()?;
+                let nanos_value = orc_parse_nanos(nanos_encoded)?;
+                let unix_seconds = seconds_offset
+                    .checked_add(ORC_TIMESTAMP_BASE_SECONDS)
+                    .ok_or_else(|| {
+                        OrcDecodeError::Malformed("timestamp seconds overflow".to_string())
+                    })?;
+                let total_nanos = i128::from(unix_seconds)
+                    .checked_mul(1_000_000_000)
+                    .and_then(|value| value.checked_add(i128::from(nanos_value)))
+                    .ok_or_else(|| {
+                        OrcDecodeError::Malformed("timestamp nanos overflow".to_string())
+                    })?;
+                if let Ok(value) = i64::try_from(total_nanos) {
+                    Ok(json!({"$timestamp_nanos": value}))
+                } else {
+                    Ok(json!({
+                        "$timestamp_seconds": unix_seconds,
+                        "nanos": nanos_value,
+                    }))
+                }
+            }
+            Self::Date(reader) => Ok(json!({"$date_days": reader.next()?})),
+            Self::Decimal {
+                cursor,
+                scales,
+                fallback_scale,
+            } => {
+                let scale = match scales.as_mut() {
+                    Some(reader) => reader.next()?,
+                    None => *fallback_scale,
+                };
+                Ok(Value::String(decode_orc_decimal_value(cursor, scale)?))
+            }
+        }
+    }
+}
+
+struct OrcDecodedColumnSummary {
+    id: usize,
+    name: String,
+    path: Option<String>,
+    kind: String,
+    status: &'static str,
+    reason: Option<String>,
+    values: u64,
+}
+
+struct OrcDecodeState {
+    rows: Vec<Value>,
+    columns: Vec<OrcDecodedColumnSummary>,
+    row_budget: TabularRowBudget,
+    max_rows: usize,
+    truncated: bool,
+    data_bytes_remaining: usize,
+}
+
+impl OrcDecodeState {
+    fn new(
+        types: &[OrcTypeInfo],
+        column_paths: &[Option<String>],
+        max_rows: usize,
+        max_bytes: u64,
+        budget: Option<Arc<ResourceBudget>>,
+    ) -> Self {
+        let mut columns = Vec::new();
+        let mut truncated = false;
+        if let Some(root) = types.first()
+            && root.kind_id == 12
+        {
+            for (position, subtype) in root.subtypes.iter().enumerate() {
+                if columns.len() >= MAX_ORC_DECODED_COLUMNS {
+                    truncated = true;
+                    break;
+                }
+                let Ok(id) = usize::try_from(*subtype) else {
+                    continue;
+                };
+                let Some(ty) = types.get(id) else {
+                    continue;
+                };
+                let name = root
+                    .field_names
+                    .get(position)
+                    .cloned()
+                    .unwrap_or_else(|| format!("field{}", position + 1));
+                columns.push(OrcDecodedColumnSummary {
+                    id,
+                    name,
+                    path: column_paths.get(id).cloned().flatten(),
+                    kind: ty.kind.clone(),
+                    status: "decoded",
+                    reason: None,
+                    values: 0,
+                });
+            }
+        }
+        Self {
+            rows: Vec::new(),
+            columns,
+            row_budget: TabularRowBudget::new(budget, max_bytes),
+            max_rows,
+            truncated,
+            data_bytes_remaining: MAX_ORC_TOTAL_DECODED_DATA_BYTES,
+        }
+    }
+
+    fn mark_column(&mut self, summary_index: usize, status: &'static str, reason: String) {
+        if let Some(column) = self.columns.get_mut(summary_index)
+            && column.status == "decoded"
+        {
+            column.status = status;
+            column.reason = Some(reason);
+        }
+    }
+
+    fn columns_json(&self) -> Value {
+        Value::Array(
+            self.columns
+                .iter()
+                .map(|column| {
+                    let mut object = Map::new();
+                    object.insert("index".to_string(), json!(column.id));
+                    object.insert("name".to_string(), Value::String(column.name.clone()));
+                    object.insert(
+                        "path".to_string(),
+                        match &column.path {
+                            Some(path) => Value::String(path.clone()),
+                            None => Value::Null,
+                        },
+                    );
+                    object.insert("kind".to_string(), Value::String(column.kind.clone()));
+                    object.insert(
+                        "status".to_string(),
+                        Value::String(column.status.to_string()),
+                    );
+                    object.insert("values".to_string(), json!(column.values));
+                    if let Some(reason) = &column.reason {
+                        object.insert("reason".to_string(), Value::String(reason.clone()));
+                    }
+                    Value::Object(object)
+                })
+                .collect(),
+        )
+    }
+}
+
+fn orc_find_stream(streams: &[OrcStream], column: usize, kind_id: u32) -> Option<&OrcStream> {
+    let column = u64::try_from(column).ok()?;
+    streams.iter().find(|stream| {
+        stream.column == column && stream.kind_id == kind_id && stream.section == "data"
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn orc_read_data_stream(
+    bytes: &[u8],
+    streams: &[OrcStream],
+    column: usize,
+    kind_id: u32,
+    compression: u64,
+    stripe_index: usize,
+    state: &mut OrcDecodeState,
+) -> Result<Option<Vec<u8>>, OrcDecodeError> {
+    let Some(stream) = orc_find_stream(streams, column, kind_id) else {
+        return Ok(None);
+    };
+    let length = usize::try_from(stream.length).map_err(|_| {
+        OrcDecodeError::Malformed(format!(
+            "stripe {stripe_index} column {column} stream length exceeds address space"
+        ))
+    })?;
+    let end = stream.offset.checked_add(length).ok_or_else(|| {
+        OrcDecodeError::Malformed(format!(
+            "stripe {stripe_index} column {column} stream range overflow"
+        ))
+    })?;
+    let raw = bytes.get(stream.offset..end).ok_or_else(|| {
+        OrcDecodeError::Malformed(format!(
+            "stripe {stripe_index} column {column} stream exceeds file"
+        ))
+    })?;
+    if raw.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if state.data_bytes_remaining == 0 {
+        return Err(OrcDecodeError::Truncated(
+            "ORC decoded stream byte budget exhausted".to_string(),
+        ));
+    }
+    let limit = MAX_ORC_DECOMPRESSED_BYTES.min(state.data_bytes_remaining);
+    match decompress_orc_with_limit(raw, compression, limit) {
+        Ok(data) => {
+            state.data_bytes_remaining = state.data_bytes_remaining.saturating_sub(data.len());
+            Ok(Some(data))
+        }
+        Err(error) if error.contains("size limit") => Err(OrcDecodeError::Truncated(format!(
+            "stripe {stripe_index} column {column} decoded stream exceeds size limit: {error}"
+        ))),
+        Err(error) if error.contains("unsupported compression") => Err(
+            OrcDecodeError::Unsupported(format!("stripe {stripe_index} column {column}: {error}")),
+        ),
+        Err(error) => Err(OrcDecodeError::Malformed(format!(
+            "stripe {stripe_index} column {column}: {error}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn orc_read_data_stream_or_empty(
+    bytes: &[u8],
+    streams: &[OrcStream],
+    column: usize,
+    kind_id: u32,
+    compression: u64,
+    stripe_index: usize,
+    state: &mut OrcDecodeState,
+) -> Result<Vec<u8>, OrcDecodeError> {
+    Ok(orc_read_data_stream(
+        bytes,
+        streams,
+        column,
+        kind_id,
+        compression,
+        stripe_index,
+        state,
+    )?
+    .unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn orc_build_dictionary_decoder(
+    bytes: &[u8],
+    streams: &[OrcStream],
+    column: usize,
+    encoding_kind: u32,
+    dictionary_size: Option<u64>,
+    binary: bool,
+    char_type: bool,
+    max_length: Option<u64>,
+    compression: u64,
+    stripe_index: usize,
+    state: &mut OrcDecodeState,
+) -> Result<OrcValueDecoder, OrcDecodeError> {
+    let dictionary_data =
+        orc_read_data_stream_or_empty(bytes, streams, column, 3, compression, stripe_index, state)?;
+    let length_data =
+        orc_read_data_stream(bytes, streams, column, 2, compression, stripe_index, state)?;
+    let index_data =
+        orc_read_data_stream_or_empty(bytes, streams, column, 1, compression, stripe_index, state)?;
+    let dictionary_size = dictionary_size.unwrap_or(0);
+    let dictionary_size = usize::try_from(dictionary_size).map_err(|_| {
+        OrcDecodeError::Truncated("dictionary size exceeds decoded sample limit".to_string())
+    })?;
+    if dictionary_size > MAX_ORC_DICTIONARY_ENTRIES {
+        return Err(OrcDecodeError::Truncated(
+            "dictionary size exceeds decoded sample limit".to_string(),
+        ));
+    }
+    let mut offsets = Vec::with_capacity(dictionary_size.saturating_add(1));
+    if dictionary_size > 0 {
+        let length_bytes = length_data.ok_or_else(|| {
+            OrcDecodeError::Malformed("missing dictionary LENGTH stream".to_string())
+        })?;
+        let mut length_reader = make_orc_int_reader(length_bytes, encoding_kind, false)?;
+        let mut offset = 0usize;
+        for _ in 0..dictionary_size {
+            let length = length_reader.next()?;
+            if length < 0 {
+                return Err(OrcDecodeError::Malformed(
+                    "negative dictionary entry length".to_string(),
+                ));
+            }
+            let length = usize::try_from(length)
+                .map_err(|_| OrcDecodeError::Malformed("dictionary length overflow".to_string()))?;
+            offsets.push(offset);
+            offset = offset.checked_add(length).ok_or_else(|| {
+                OrcDecodeError::Malformed("dictionary length overflow".to_string())
+            })?;
+            if offset > dictionary_data.len() {
+                return Err(OrcDecodeError::Malformed(
+                    "dictionary lengths exceed DICTIONARY_DATA stream".to_string(),
+                ));
+            }
+        }
+        offsets.push(offset);
+    } else {
+        offsets.push(0);
+    }
+    let indices = make_orc_int_reader(index_data, encoding_kind, false)?;
+    Ok(OrcValueDecoder::Dictionary {
+        data: dictionary_data,
+        offsets,
+        indices,
+        binary,
+        char_type,
+        max_length,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_orc_value_decoder(
+    bytes: &[u8],
+    streams: &[OrcStream],
+    column: usize,
+    type_info: &OrcTypeInfo,
+    encoding_kind: u32,
+    dictionary_size: Option<u64>,
+    compression: u64,
+    stripe_index: usize,
+    state: &mut OrcDecodeState,
+) -> Result<OrcValueDecoder, OrcDecodeError> {
+    let reject_encoding = |allowed: &str| {
+        OrcDecodeError::Unsupported(format!(
+            "unsupported encoding {} for {} (expected {allowed})",
+            orc_encoding_kind_name(encoding_kind),
+            type_info.kind
+        ))
+    };
+    match type_info.kind_id {
+        0 => {
+            if encoding_kind != 0 {
+                return Err(reject_encoding("DIRECT"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            Ok(OrcValueDecoder::Boolean(OrcBitReader::new(data)))
+        }
+        1 => {
+            if encoding_kind != 0 {
+                return Err(reject_encoding("DIRECT"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            Ok(OrcValueDecoder::Byte(OrcByteRleReader::new(data)))
+        }
+        2..=4 => {
+            if encoding_kind != 0 && encoding_kind != 2 {
+                return Err(reject_encoding("DIRECT or DIRECT_V2"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            let reader = make_orc_int_reader(data, encoding_kind, true)?;
+            Ok(OrcValueDecoder::Integer(reader))
+        }
+        5 => {
+            if encoding_kind != 0 {
+                return Err(reject_encoding("DIRECT"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            Ok(OrcValueDecoder::Float { data, pos: 0 })
+        }
+        6 => {
+            if encoding_kind != 0 {
+                return Err(reject_encoding("DIRECT"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            Ok(OrcValueDecoder::Double { data, pos: 0 })
+        }
+        7 | 16 | 17 | 8 => {
+            let binary = type_info.kind_id == 8;
+            let char_type = type_info.kind_id == 17;
+            let max_length = if type_info.kind_id == 16 || type_info.kind_id == 17 {
+                type_info.maximum_length
+            } else {
+                None
+            };
+            match encoding_kind {
+                0 | 2 => {
+                    let data = orc_read_data_stream_or_empty(
+                        bytes,
+                        streams,
+                        column,
+                        1,
+                        compression,
+                        stripe_index,
+                        state,
+                    )?;
+                    let length_data = orc_read_data_stream_or_empty(
+                        bytes,
+                        streams,
+                        column,
+                        2,
+                        compression,
+                        stripe_index,
+                        state,
+                    )?;
+                    let lengths = make_orc_int_reader(length_data, encoding_kind, false)?;
+                    Ok(OrcValueDecoder::String {
+                        data,
+                        pos: 0,
+                        lengths,
+                        binary,
+                        char_type,
+                        max_length,
+                    })
+                }
+                1 | 3 => orc_build_dictionary_decoder(
+                    bytes,
+                    streams,
+                    column,
+                    encoding_kind,
+                    dictionary_size,
+                    binary,
+                    char_type,
+                    max_length,
+                    compression,
+                    stripe_index,
+                    state,
+                ),
+                _ => Err(reject_encoding(
+                    "DIRECT, DIRECT_V2, DICTIONARY or DICTIONARY_V2",
+                )),
+            }
+        }
+        9 | 18 => {
+            if encoding_kind != 0 && encoding_kind != 2 {
+                return Err(reject_encoding("DIRECT or DIRECT_V2"));
+            }
+            let seconds_data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            let nanos_data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                5,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            let seconds = make_orc_int_reader(seconds_data, encoding_kind, true)?;
+            let nanos = make_orc_int_reader(nanos_data, encoding_kind, false)?;
+            Ok(OrcValueDecoder::Timestamp { seconds, nanos })
+        }
+        14 => {
+            if encoding_kind != 0 && encoding_kind != 2 {
+                return Err(reject_encoding("DIRECT or DIRECT_V2"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            let scale_data =
+                orc_read_data_stream(bytes, streams, column, 5, compression, stripe_index, state)?;
+            let scales = match scale_data {
+                Some(bytes) => Some(make_orc_int_reader(bytes, encoding_kind, true)?),
+                None => None,
+            };
+            let fallback_scale = match type_info.scale {
+                Some(scale) => i64::try_from(scale)
+                    .map_err(|_| OrcDecodeError::Malformed("decimal scale overflow".to_string()))?,
+                None => 0,
+            };
+            Ok(OrcValueDecoder::Decimal {
+                cursor: OrcDecodeCursor::new(data),
+                scales,
+                fallback_scale,
+            })
+        }
+        15 => {
+            if encoding_kind != 0 && encoding_kind != 2 {
+                return Err(reject_encoding("DIRECT or DIRECT_V2"));
+            }
+            let data = orc_read_data_stream_or_empty(
+                bytes,
+                streams,
+                column,
+                1,
+                compression,
+                stripe_index,
+                state,
+            )?;
+            let reader = make_orc_int_reader(data, encoding_kind, true)?;
+            Ok(OrcValueDecoder::Date(reader))
+        }
+        _ => Err(OrcDecodeError::Unsupported(format!(
+            "nested or unsupported ORC type {}",
+            type_info.kind
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn orc_build_column_decoder(
+    bytes: &[u8],
+    streams: &[OrcStream],
+    column: usize,
+    type_info: &OrcTypeInfo,
+    encoding: OrcEncodingInfo,
+    compression: u64,
+    stripe_index: usize,
+    state: &mut OrcDecodeState,
+) -> Result<(Option<OrcBitReader>, OrcValueDecoder), OrcDecodeError> {
+    let present_data =
+        orc_read_data_stream(bytes, streams, column, 0, compression, stripe_index, state)?;
+    let present = present_data.map(OrcBitReader::new);
+    let (encoding_kind, dictionary_size) = encoding;
+    let value = build_orc_value_decoder(
+        bytes,
+        streams,
+        column,
+        type_info,
+        encoding_kind,
+        dictionary_size,
+        compression,
+        stripe_index,
+        state,
+    )?;
+    Ok((present, value))
+}
+
+struct OrcActiveColumn {
+    summary_index: usize,
+    column_id: usize,
+    name: String,
+    present: Option<OrcBitReader>,
+    value: OrcValueDecoder,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_orc_stripe_rows(
+    bytes: &[u8],
+    stripe_index: usize,
+    stripe: &OrcStripeInfo,
+    streams: &[OrcStream],
+    encodings: &[OrcEncodingInfo],
+    types: &[OrcTypeInfo],
+    compression: u64,
+    state: &mut OrcDecodeState,
+) -> Result<(), String> {
+    let stripe_rows = stripe.number_of_rows.unwrap_or(0);
+    if stripe_rows == 0 {
+        return Ok(());
+    }
+    let remaining_cap = state.max_rows.saturating_sub(state.rows.len());
+    let cap_u64 = u64::try_from(remaining_cap).unwrap_or(u64::MAX);
+    let rows_to_decode_u64 = stripe_rows.min(cap_u64);
+    let rows_to_decode = usize::try_from(rows_to_decode_u64).map_err(|_| {
+        format!("ORC: stripe {stripe_index} decoded row count exceeds address space")
+    })?;
+    if rows_to_decode == 0 {
+        state.truncated = true;
+        return Ok(());
+    }
+    if rows_to_decode_u64 < stripe_rows {
+        state.truncated = true;
+    }
+    let mut root_present =
+        match orc_read_data_stream(bytes, streams, 0, 0, compression, stripe_index, state) {
+            Ok(Some(data)) => Some(OrcBitReader::new(data)),
+            Ok(None) => None,
+            Err(OrcDecodeError::Malformed(message)) => {
+                return Err(format!(
+                    "ORC: stripe {stripe_index} root present: {message}"
+                ));
+            }
+            Err(OrcDecodeError::Truncated(message)) => {
+                for index in 0..state.columns.len() {
+                    state.mark_column(index, "truncated", message.clone());
+                }
+                state.truncated = true;
+                return Ok(());
+            }
+            Err(OrcDecodeError::Unsupported(message)) => {
+                for index in 0..state.columns.len() {
+                    state.mark_column(index, "unsupported", message.clone());
+                }
+                state.truncated = true;
+                return Ok(());
+            }
+        };
+    let root_columns: Vec<(usize, usize, String)> = state
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(summary_index, column)| (summary_index, column.id, column.name.clone()))
+        .collect();
+    let mut active_columns = Vec::new();
+    for (summary_index, column_id, name) in root_columns {
+        let Some(encoding) = encodings.get(column_id).copied() else {
+            state.mark_column(
+                summary_index,
+                "unsupported",
+                format!("missing encoding for column {column_id}"),
+            );
+            state.truncated = true;
+            continue;
+        };
+        let Some(type_info) = types.get(column_id) else {
+            state.mark_column(
+                summary_index,
+                "unsupported",
+                format!("missing type for column {column_id}"),
+            );
+            state.truncated = true;
+            continue;
+        };
+        match orc_build_column_decoder(
+            bytes,
+            streams,
+            column_id,
+            type_info,
+            encoding,
+            compression,
+            stripe_index,
+            state,
+        ) {
+            Ok((present, value)) => active_columns.push(OrcActiveColumn {
+                summary_index,
+                column_id,
+                name,
+                present,
+                value,
+            }),
+            Err(OrcDecodeError::Malformed(message)) => {
+                return Err(format!(
+                    "ORC: stripe {stripe_index} column {column_id}: {message}"
+                ));
+            }
+            Err(OrcDecodeError::Truncated(message)) => {
+                state.mark_column(summary_index, "truncated", message);
+                state.truncated = true;
+            }
+            Err(OrcDecodeError::Unsupported(message)) => {
+                state.mark_column(summary_index, "unsupported", message);
+                state.truncated = true;
+            }
+        }
+    }
+    if active_columns.is_empty() {
+        state.truncated = true;
+        return Ok(());
+    }
+    let mut processed = 0usize;
+    let mut aborted = false;
+    for _ in 0..rows_to_decode {
+        let root_is_present = match root_present.as_mut() {
+            Some(reader) => match reader.next_bit() {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(format!("ORC: stripe {stripe_index} root present: {error}"));
+                }
+            },
+            None => true,
+        };
+        let mut row = Map::new();
+        for column in &mut active_columns {
+            if !root_is_present {
+                row.insert(column.name.clone(), Value::Null);
+                continue;
+            }
+            let is_present = match column.present.as_mut() {
+                Some(reader) => match reader.next_bit() {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return Err(format!(
+                            "ORC: stripe {stripe_index} column {} present: {error}",
+                            column.column_id
+                        ));
+                    }
+                },
+                None => true,
+            };
+            if !is_present {
+                row.insert(column.name.clone(), Value::Null);
+                continue;
+            }
+            match column.value.next_value() {
+                Ok(value) => {
+                    row.insert(column.name.clone(), value);
+                    if let Some(summary) = state.columns.get_mut(column.summary_index) {
+                        summary.values = summary.values.saturating_add(1);
+                    }
+                }
+                Err(OrcDecodeError::Malformed(message)) => {
+                    return Err(format!(
+                        "ORC: stripe {stripe_index} column {}: {message}",
+                        column.column_id
+                    ));
+                }
+                Err(OrcDecodeError::Truncated(message)) => {
+                    state.mark_column(column.summary_index, "truncated", message);
+                    state.truncated = true;
+                    aborted = true;
+                    break;
+                }
+                Err(OrcDecodeError::Unsupported(message)) => {
+                    state.mark_column(column.summary_index, "unsupported", message);
+                    state.truncated = true;
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        if aborted {
+            break;
+        }
+        let row_value = Value::Object(row);
+        if !state.row_budget.charge(json_cost(&row_value)) {
+            state.truncated = true;
+            break;
+        }
+        state.rows.push(row_value);
+        processed = processed.saturating_add(1);
+    }
+    if aborted || u64::try_from(processed).unwrap_or(u64::MAX) < rows_to_decode_u64 {
+        state.truncated = true;
+    }
+    Ok(())
 }
 
 fn orc_u64(value: &Value, key: &str, label: &str) -> Result<Option<u64>, String> {
@@ -2142,6 +3888,12 @@ fn decompress_orc_with_limit(
                     .map_err(|error| format!("ORC snappy: {error}"))?;
                 extend_orc_output(&mut output, &decoded, limit)?;
             }
+            3 => return Err("ORC: unsupported compression kind 3 (LZO)".to_string()),
+            4 => {
+                let remaining = limit.saturating_sub(output.len());
+                let decoded = decompress_orc_lz4_block(block, remaining)?;
+                extend_orc_output(&mut output, &decoded, limit)?;
+            }
             5 => {
                 let remaining = limit.saturating_sub(output.len());
                 let decoder = zstd::stream::read::Decoder::with_buffer(block)
@@ -2164,6 +3916,36 @@ fn decompress_orc_with_limit(
         }
     }
     Ok(output)
+}
+
+fn decompress_orc_lz4_block(block: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    if limit == 0 {
+        if block.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err("ORC: decompressed metadata exceeds size limit".to_string());
+    }
+    let mut capacity = limit.clamp(1, 256 * 1024);
+    loop {
+        let mut decoded = vec![0u8; capacity];
+        match lz4_flex::block::decompress_into(block, &mut decoded) {
+            Ok(written) => {
+                decoded.truncate(written);
+                return Ok(decoded);
+            }
+            Err(lz4_flex::block::DecompressError::OutputTooSmall { expected, .. }) => {
+                if expected > limit {
+                    return Err("ORC: decompressed metadata exceeds size limit".to_string());
+                }
+                let next = expected.max(capacity.saturating_mul(2)).min(limit);
+                if next <= capacity {
+                    return Err("ORC: decompressed metadata exceeds size limit".to_string());
+                }
+                capacity = next;
+            }
+            Err(error) => return Err(format!("ORC lz4: {error}")),
+        }
+    }
 }
 
 fn rename_fields(value: Value, mapping: &[(&str, &str)]) -> Value {

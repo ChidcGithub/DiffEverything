@@ -11,13 +11,17 @@
 //!   header, bounded module info (names/object file names), file info source
 //!   list, and section contribution summary.
 //! - TPI (stream 2) and, when the info stream advertises an ID stream, IPI
-//!   (stream 4): header fields, type index range, record count/kind histogram
-//!   and SHA-256 over the raw record bytes. CodeView type records are not
-//!   semantically decoded (they are counted and hashed).
+//!   (stream 4): header fields, type index range, record count/kind histogram,
+//!   SHA-256 over the raw record bytes, and bounded CodeView type/ID record
+//!   summaries with per-record digests for common `LF_*` kinds. Summaries are
+//!   capped (records, fieldlist members, arglists, method lists, array
+//!   dimensions, build-info entries) and malformed records are reported without
+//!   aborting the whole container.
 //! - `/names` string table: header, string buffer, hash table bounds and
 //!   epilogue summary.
 //! - MSF 2.00 ("Small MSF") header and stream directory are validated and
-//!   summarized; legacy PDB 2.0 stream payloads are not decoded.
+//!   summarized with per-stream digests and bounded prefix/suffix payload
+//!   summaries; legacy PDB 2.0 stream payloads are not semantically decoded.
 //!
 //! Every offset, block index, length and substream size is checked before use.
 //! Malformed or truncated containers return `Err`, allowing the engine to fall
@@ -46,6 +50,14 @@ const MAX_SOURCE_FILES_OUTPUT: usize = 1024;
 const MAX_SECTIONS_OUTPUT: usize = 4096;
 const MAX_NAMES_STRINGS: usize = 256;
 const MAX_DEBUG_HEADER_ENTRIES: usize = 64;
+const MAX_TPI_RECORD_SUMMARIES: usize = 512;
+const MAX_TPI_ARGLIST_ENTRIES: usize = 256;
+const MAX_TPI_FIELDLIST_MEMBERS: usize = 128;
+const MAX_TPI_METHODLIST_ENTRIES: usize = 128;
+const MAX_TPI_ARRAY_DIMENSIONS: usize = 32;
+const MAX_TPI_BUILDINFO_ENTRIES: usize = 64;
+const MSF2_STREAM_PREFIX_BYTES: usize = 32;
+const MSF2_STREAM_SUFFIX_BYTES: usize = 16;
 
 const MIN_STREAM_DIGEST_BUDGET: u64 = 16 * 1024 * 1024;
 const MAX_STREAM_DIGEST_BUDGET: u64 = 1024 * 1024 * 1024;
@@ -240,6 +252,40 @@ impl<'a> Reader<'a> {
 
     fn read_i32(&mut self, what: &str) -> Result<i32, String> {
         Ok(self.read_u32(what)? as i32)
+    }
+
+    fn read_u8(&mut self, what: &str) -> Result<u8, String> {
+        let bytes = self.read_bytes(1, what)?;
+        bytes
+            .first()
+            .copied()
+            .ok_or_else(|| format!("PDB: {what}: truncated u8"))
+    }
+
+    fn read_i8(&mut self, what: &str) -> Result<i8, String> {
+        Ok(self.read_u8(what)? as i8)
+    }
+
+    fn read_i16(&mut self, what: &str) -> Result<i16, String> {
+        Ok(self.read_u16(what)? as i16)
+    }
+
+    fn read_u64(&mut self, what: &str) -> Result<u64, String> {
+        let bytes = self.read_bytes(8, what)?;
+        fixed_array::<8>(bytes)
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| format!("PDB: {what}: truncated u64"))
+    }
+
+    fn read_i64(&mut self, what: &str) -> Result<i64, String> {
+        Ok(self.read_u64(what)? as i64)
+    }
+
+    fn remaining_slice(&self) -> &'a [u8] {
+        match self.data.get(self.pos..) {
+            Some(slice) => slice,
+            None => &[],
+        }
     }
 
     fn read_cstr(&mut self, what: &str) -> Result<&'a [u8], String> {
@@ -1341,6 +1387,942 @@ fn tpi_version_label(version: u32) -> Option<&'static str> {
     }
 }
 
+fn cv_kind_name(kind: u16) -> Option<&'static str> {
+    match kind {
+        0x000e => Some("LF_LABEL"),
+        0x1001 => Some("LF_MODIFIER"),
+        0x1002 => Some("LF_POINTER"),
+        0x1008 => Some("LF_PROCEDURE"),
+        0x1009 => Some("LF_MFUNCTION"),
+        0x1201 => Some("LF_ARGLIST"),
+        0x1203 => Some("LF_FIELDLIST"),
+        0x1205 => Some("LF_BITFIELD"),
+        0x1206 => Some("LF_METHODLIST"),
+        0x1503 => Some("LF_ARRAY"),
+        0x1504 => Some("LF_CLASS"),
+        0x1505 => Some("LF_STRUCTURE"),
+        0x1506 => Some("LF_UNION"),
+        0x1507 => Some("LF_ENUM"),
+        0x1519 => Some("LF_INTERFACE"),
+        0x1601 => Some("LF_FUNC_ID"),
+        0x1602 => Some("LF_MFUNC_ID"),
+        0x1603 => Some("LF_BUILDINFO"),
+        0x1604 => Some("LF_SUBSTR_LIST"),
+        0x1605 => Some("LF_STRING_ID"),
+        0x1606 => Some("LF_UDT_SRC_LINE"),
+        0x1607 => Some("LF_UDT_MOD_SRC_LINE"),
+        _ => None,
+    }
+}
+
+fn cv_primitive_type_name(index: u32) -> Option<String> {
+    if index >= 0x1000 {
+        return None;
+    }
+    let base_name = match index & 0xff {
+        0x00 => "none",
+        0x01 => "abs",
+        0x02 => "segment",
+        0x03 => "void",
+        0x04 => "currency",
+        0x05 => "basic_string",
+        0x06 => "far_basic_string",
+        0x07 => "not_translated",
+        0x08 => "hresult",
+        0x10 => "int8",
+        0x11 => "int16",
+        0x12 => "int32",
+        0x13 => "int64",
+        0x14 => "int128",
+        0x20 => "uint8",
+        0x21 => "uint16",
+        0x22 => "uint32",
+        0x23 => "uint64",
+        0x24 => "uint128",
+        0x30 => "bool8",
+        0x31 => "bool16",
+        0x32 => "bool32",
+        0x33 => "bool64",
+        0x34 => "bool128",
+        0x40 => "float32",
+        0x41 => "float64",
+        0x42 => "float80",
+        0x43 => "float128",
+        0x44 => "float48",
+        0x45 => "float32pp",
+        0x46 => "float16",
+        0x50 => "complex32",
+        0x51 => "complex64",
+        0x52 => "complex80",
+        0x53 => "complex128",
+        0x60 => "bit",
+        0x61 => "pascal_char",
+        0x62 => "bool32ff",
+        0x68 => "int8",
+        0x69 => "uint8",
+        0x70 => "char",
+        0x71 => "wchar",
+        0x72 => "int16",
+        0x73 => "uint16",
+        0x74 => "int32",
+        0x75 => "uint32",
+        0x76 => "int64",
+        0x77 => "uint64",
+        0x78 => "int128",
+        0x79 => "uint128",
+        0x7a => "char16",
+        0x7b => "char32",
+        0x7c => "char8",
+        _ => return None,
+    };
+    let mode = (index >> 8) & 0x7;
+    if mode == 0 {
+        Some(base_name.to_string())
+    } else {
+        let mode_name = match mode {
+            1 => "near16_ptr",
+            2 => "far16_ptr",
+            3 => "huge16_ptr",
+            4 => "near32_ptr",
+            5 => "far32_ptr",
+            6 => "near64_ptr",
+            _ => "near128_ptr",
+        };
+        Some(format!("{mode_name}({base_name})"))
+    }
+}
+
+fn insert_cv_primitive_name(map: &mut Map<String, Value>, key: &str, type_index: u32) {
+    if let Some(name) = cv_primitive_type_name(type_index) {
+        map.insert(key.to_string(), Value::String(name));
+    }
+}
+
+fn consume_cv_padding(reader: &mut Reader<'_>, what: &str) -> Result<(), String> {
+    while let Some(&first) = reader.remaining_slice().first() {
+        if first < 0xf0 {
+            break;
+        }
+        let first = reader.read_u8(what)?;
+        let total = if first == 0xf0 {
+            1usize
+        } else {
+            usize::from(first & 0x0f)
+        };
+        if total == 0 {
+            return Err(format!("PDB: {what}: invalid CodeView padding"));
+        }
+        if total > 1 {
+            let extra = reader.read_bytes(total - 1, what)?;
+            if extra.iter().any(|byte| *byte < 0xf0) {
+                return Err(format!("PDB: {what}: invalid CodeView padding byte"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_cv_numeric(reader: &mut Reader<'_>, what: &str) -> Result<Value, String> {
+    let leaf = reader.read_u16(what)?;
+    if leaf < 0x8000 {
+        return Ok(Value::from(leaf));
+    }
+    match leaf {
+        0x8000 => {
+            let value = reader.read_i8(what)?;
+            Ok(Value::from(i64::from(value)))
+        }
+        0x8001 => {
+            let value = reader.read_i16(what)?;
+            Ok(Value::from(i64::from(value)))
+        }
+        0x8002 => Ok(Value::from(reader.read_u16(what)?)),
+        0x8003 => {
+            let value = reader.read_i32(what)?;
+            Ok(Value::from(i64::from(value)))
+        }
+        0x8004 => Ok(Value::from(reader.read_u32(what)?)),
+        0x8009 => Ok(Value::from(reader.read_i64(what)?)),
+        0x800a => Ok(Value::from(reader.read_u64(what)?)),
+        0x8005 | 0x8006 | 0x8007 | 0x8008 | 0x800b | 0x800c | 0x800d | 0x800e | 0x800f | 0x8017
+        | 0x8018 | 0x801c => {
+            let (name, length) = match leaf {
+                0x8005 => ("LF_REAL32", 4usize),
+                0x8006 => ("LF_REAL64", 8),
+                0x8007 => ("LF_REAL80", 10),
+                0x8008 => ("LF_REAL128", 16),
+                0x800b => ("LF_REAL48", 6),
+                0x800c => ("LF_COMPLEX32", 8),
+                0x800d => ("LF_COMPLEX64", 16),
+                0x800e => ("LF_COMPLEX80", 20),
+                0x800f => ("LF_COMPLEX128", 32),
+                0x8017 => ("LF_OCTWORD", 16),
+                0x8018 => ("LF_UOCTWORD", 16),
+                _ => ("LF_REAL16", 2),
+            };
+            let bytes = reader.read_bytes(length, what)?;
+            Ok(json!({
+                "numeric_kind": name,
+                "hex": hex_lower(bytes),
+            }))
+        }
+        0x8010 => {
+            let length = reader.read_u16(what)? as usize;
+            if length > 4096 {
+                return Err(format!("PDB: {what}: CodeView varstring too large"));
+            }
+            let bytes = reader.read_bytes(length, what)?;
+            Ok(json!({
+                "numeric_kind": "LF_VARSTRING",
+                "hex": hex_lower(bytes),
+            }))
+        }
+        other => Err(format!(
+            "PDB: {what}: unsupported CodeView numeric leaf 0x{other:04x}"
+        )),
+    }
+}
+
+fn cv_calling_convention_label(value: u8) -> &'static str {
+    match value {
+        0x00 => "near_c",
+        0x01 => "far_c",
+        0x02 => "near_pascal",
+        0x03 => "far_pascal",
+        0x04 => "near_fast",
+        0x05 => "far_fast",
+        0x07 => "near_stdcall",
+        0x08 => "far_stdcall",
+        0x09 => "near_syscall",
+        0x0a => "far_syscall",
+        0x0b => "thiscall",
+        0x0c => "mips_call",
+        0x0d => "generic",
+        0x0e => "alpha_call",
+        0x0f => "ppc_call",
+        0x10 => "sh_call",
+        0x11 => "arm_call",
+        0x12 => "am33_call",
+        0x13 => "tri_call",
+        0x14 => "sh5_call",
+        0x15 => "m32r_call",
+        0x16 => "clr_call",
+        0x17 => "inline",
+        0x18 => "near_vectorcall",
+        0x19 => "swift",
+        _ => "unknown",
+    }
+}
+
+fn cv_properties_json(properties: u16) -> Value {
+    json!({
+        "raw": properties,
+        "packed": properties & 0x0001 != 0,
+        "constructors": properties & 0x0002 != 0,
+        "overloaded_operators": properties & 0x0004 != 0,
+        "nested": properties & 0x0008 != 0,
+        "contains_nested_types": properties & 0x0010 != 0,
+        "overloaded_assignment": properties & 0x0020 != 0,
+        "overloaded_casting": properties & 0x0040 != 0,
+        "forward_reference": properties & 0x0080 != 0,
+        "scoped": properties & 0x0100 != 0,
+        "has_unique_name": properties & 0x0200 != 0,
+        "sealed": properties & 0x0400 != 0,
+        "hfa": (properties >> 11) & 0x3,
+        "intrinsic": properties & 0x2000 != 0,
+        "mocom": (properties >> 14) & 0x3,
+    })
+}
+
+fn cv_access_label(attributes: u16) -> &'static str {
+    match attributes & 0x0003 {
+        1 => "private",
+        2 => "protected",
+        3 => "public",
+        _ => "none",
+    }
+}
+
+fn cv_method_properties_label(attributes: u16) -> &'static str {
+    match (attributes >> 2) & 0x7 {
+        0 => "vanilla",
+        1 => "virtual",
+        2 => "static",
+        3 => "friend",
+        4 => "introducing_virtual",
+        5 => "pure_virtual",
+        6 => "pure_introducing_virtual",
+        _ => "unknown",
+    }
+}
+
+fn cv_is_intro_virtual(attributes: u16) -> bool {
+    matches!((attributes >> 2) & 0x7, 4 | 6)
+}
+
+fn cv_pointer_kind_label(kind: u32) -> &'static str {
+    match kind & 0x1f {
+        0x00 => "near16",
+        0x01 => "far16",
+        0x02 => "huge16",
+        0x03 => "based_on_segment",
+        0x04 => "based_on_value",
+        0x05 => "based_on_segment_value",
+        0x06 => "based_on_address",
+        0x07 => "based_on_segment_address",
+        0x08 => "based_on_type",
+        0x09 => "based_on_self",
+        0x0a => "near32",
+        0x0b => "far32",
+        0x0c => "near64",
+        _ => "unknown",
+    }
+}
+
+fn cv_pointer_mode_label(mode: u32) -> &'static str {
+    match mode & 0x7 {
+        0 => "pointer",
+        1 => "lvalue_reference",
+        2 => "pointer_to_data_member",
+        3 => "pointer_to_member_function",
+        4 => "rvalue_reference",
+        _ => "unknown",
+    }
+}
+
+fn cv_read_cstring(reader: &mut Reader<'_>, what: &str) -> Result<String, String> {
+    let bytes = reader.read_cstr(what)?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn decode_cv_modifier(reader: &mut Reader<'_>) -> Result<Value, String> {
+    let modified_type = reader.read_u32("CodeView modifier type")?;
+    let modifiers = reader.read_u16("CodeView modifier flags")?;
+    let mut map = Map::new();
+    map.insert("modified_type".to_string(), Value::from(modified_type));
+    insert_cv_primitive_name(&mut map, "modified_type_name", modified_type);
+    map.insert("modifiers".to_string(), Value::from(modifiers));
+    map.insert("constant".to_string(), Value::Bool(modifiers & 0x0001 != 0));
+    map.insert("volatile".to_string(), Value::Bool(modifiers & 0x0002 != 0));
+    map.insert(
+        "unaligned".to_string(),
+        Value::Bool(modifiers & 0x0004 != 0),
+    );
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_pointer(reader: &mut Reader<'_>) -> Result<Value, String> {
+    let referent_type = reader.read_u32("CodeView pointer referent")?;
+    let attributes = reader.read_u32("CodeView pointer attributes")?;
+    let pointer_kind = attributes & 0x1f;
+    let pointer_mode = (attributes >> 5) & 0x7;
+    let mut map = Map::new();
+    map.insert("referent_type".to_string(), Value::from(referent_type));
+    insert_cv_primitive_name(&mut map, "referent_type_name", referent_type);
+    map.insert("attributes".to_string(), Value::from(attributes));
+    map.insert(
+        "pointer_kind".to_string(),
+        Value::String(cv_pointer_kind_label(pointer_kind).to_string()),
+    );
+    map.insert(
+        "pointer_mode".to_string(),
+        Value::String(cv_pointer_mode_label(pointer_mode).to_string()),
+    );
+    map.insert(
+        "is_flat32".to_string(),
+        Value::Bool(attributes & 0x0100 != 0),
+    );
+    map.insert(
+        "volatile".to_string(),
+        Value::Bool(attributes & 0x0200 != 0),
+    );
+    map.insert(
+        "constant".to_string(),
+        Value::Bool(attributes & 0x0400 != 0),
+    );
+    map.insert(
+        "unaligned".to_string(),
+        Value::Bool(attributes & 0x0800 != 0),
+    );
+    map.insert(
+        "restrict".to_string(),
+        Value::Bool(attributes & 0x1000 != 0),
+    );
+    map.insert(
+        "size_bytes".to_string(),
+        Value::from((attributes >> 13) & 0x3f),
+    );
+    map.insert(
+        "mocom".to_string(),
+        Value::Bool(attributes & 0x0004_0000 != 0),
+    );
+    map.insert(
+        "lref".to_string(),
+        Value::Bool(attributes & 0x0008_0000 != 0),
+    );
+    map.insert(
+        "rref".to_string(),
+        Value::Bool(attributes & 0x0010_0000 != 0),
+    );
+    if matches!(pointer_mode, 2 | 3) {
+        let containing_class = reader.read_u32("CodeView pointer containing class")?;
+        let mut member = Map::new();
+        member.insert(
+            "containing_class".to_string(),
+            Value::from(containing_class),
+        );
+        insert_cv_primitive_name(&mut member, "containing_class_name", containing_class);
+        map.insert("member_pointer".to_string(), Value::Object(member));
+    }
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_procedure(reader: &mut Reader<'_>, is_member: bool) -> Result<Value, String> {
+    let return_type = reader.read_u32("CodeView procedure return type")?;
+    let class_type = if is_member {
+        Some(reader.read_u32("CodeView member function class type")?)
+    } else {
+        None
+    };
+    let this_type = if is_member {
+        Some(reader.read_u32("CodeView member function this type")?)
+    } else {
+        None
+    };
+    let combined_attributes = reader.read_u16("CodeView procedure attributes")?;
+    let parameter_count = reader.read_u16("CodeView procedure parameter count")?;
+    let argument_list = reader.read_u32("CodeView procedure argument list")?;
+    let this_adjustment = if is_member {
+        Some(reader.read_i32("CodeView member function this adjustment")?)
+    } else {
+        None
+    };
+    let calling_convention = (combined_attributes & 0xff) as u8;
+    let function_attributes = (combined_attributes >> 8) as u8;
+    let mut map = Map::new();
+    map.insert("return_type".to_string(), Value::from(return_type));
+    insert_cv_primitive_name(&mut map, "return_type_name", return_type);
+    if let Some(class_type) = class_type {
+        map.insert("class_type".to_string(), Value::from(class_type));
+    }
+    if let Some(this_type) = this_type {
+        map.insert("this_type".to_string(), Value::from(this_type));
+        insert_cv_primitive_name(&mut map, "this_type_name", this_type);
+    }
+    map.insert(
+        "calling_convention".to_string(),
+        Value::from(calling_convention),
+    );
+    map.insert(
+        "calling_convention_name".to_string(),
+        Value::String(cv_calling_convention_label(calling_convention).to_string()),
+    );
+    map.insert(
+        "function_attributes".to_string(),
+        Value::from(function_attributes),
+    );
+    map.insert(
+        "returns_udt_by_value".to_string(),
+        Value::Bool(function_attributes & 0x01 != 0),
+    );
+    map.insert(
+        "is_constructor".to_string(),
+        Value::Bool(function_attributes & 0x02 != 0),
+    );
+    map.insert(
+        "constructor_with_virtual_bases".to_string(),
+        Value::Bool(function_attributes & 0x04 != 0),
+    );
+    map.insert("parameter_count".to_string(), Value::from(parameter_count));
+    map.insert("argument_list".to_string(), Value::from(argument_list));
+    if let Some(this_adjustment) = this_adjustment {
+        map.insert("this_adjustment".to_string(), Value::from(this_adjustment));
+    }
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_array(reader: &mut Reader<'_>) -> Result<Value, String> {
+    let element_type = reader.read_u32("CodeView array element type")?;
+    let index_type = reader.read_u32("CodeView array index type")?;
+    let mut dimensions = Vec::new();
+    loop {
+        if dimensions.len() >= MAX_TPI_ARRAY_DIMENSIONS {
+            return Err("PDB: CodeView array dimension limit exceeded".to_string());
+        }
+        let dimension = parse_cv_numeric(reader, "CodeView array dimension")?;
+        dimensions.push(dimension);
+        let Some(&next) = reader.remaining_slice().first() else {
+            return Err("PDB: CodeView array dimensions are unterminated".to_string());
+        };
+        if next == 0 {
+            reader.read_u8("CodeView array dimensions terminator")?;
+            break;
+        }
+    }
+    let mut map = Map::new();
+    map.insert("element_type".to_string(), Value::from(element_type));
+    insert_cv_primitive_name(&mut map, "element_type_name", element_type);
+    map.insert("index_type".to_string(), Value::from(index_type));
+    insert_cv_primitive_name(&mut map, "index_type_name", index_type);
+    map.insert("dimensions".to_string(), Value::Array(dimensions));
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_bitfield(reader: &mut Reader<'_>) -> Result<Value, String> {
+    let underlying_type = reader.read_u32("CodeView bitfield type")?;
+    let bit_length = reader.read_u8("CodeView bitfield length")?;
+    let bit_position = reader.read_u8("CodeView bitfield position")?;
+    let mut map = Map::new();
+    map.insert("underlying_type".to_string(), Value::from(underlying_type));
+    insert_cv_primitive_name(&mut map, "underlying_type_name", underlying_type);
+    map.insert("bit_length".to_string(), Value::from(bit_length));
+    map.insert("bit_position".to_string(), Value::from(bit_position));
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_arglist(reader: &mut Reader<'_>, label: &str) -> Result<Value, String> {
+    let count = reader.read_u32(label)?;
+    let count_usize = usize::try_from(count)
+        .map_err(|_| "PDB: CodeView argument list count too large".to_string())?;
+    if count_usize > reader.remaining() / 4 {
+        return Err("PDB: CodeView argument list is truncated".to_string());
+    }
+    let stored = count_usize.min(MAX_TPI_ARGLIST_ENTRIES);
+    let mut arguments = Vec::with_capacity(stored);
+    for _ in 0..stored {
+        arguments.push(Value::from(reader.read_u32(label)?));
+    }
+    let skip_count = count_usize.saturating_sub(stored);
+    if skip_count > 0 {
+        reader.skip(skip_count * 4, label)?;
+    }
+    let truncated = count_usize > stored;
+    let mut map = Map::new();
+    map.insert("count".to_string(), Value::from(count));
+    map.insert("arguments".to_string(), Value::Array(arguments));
+    map.insert("truncated".to_string(), Value::Bool(truncated));
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_class_like(reader: &mut Reader<'_>, kind: u16) -> Result<Value, String> {
+    let member_count = reader.read_u16("CodeView class member count")?;
+    let properties = reader.read_u16("CodeView class properties")?;
+    let record_kind = match kind {
+        0x1504 => "class",
+        0x1505 => "structure",
+        0x1519 => "interface",
+        0x1506 => "union",
+        0x1507 => "enumeration",
+        _ => "unknown",
+    };
+    if kind == 0x1507 {
+        let underlying_type = reader.read_u32("CodeView enum underlying type")?;
+        let field_list = reader.read_u32("CodeView enum field list")?;
+        let name = cv_read_cstring(reader, "CodeView enum name")?;
+        let unique_name = if properties & 0x0200 != 0 {
+            Some(cv_read_cstring(reader, "CodeView enum unique name")?)
+        } else {
+            None
+        };
+        let mut map = Map::new();
+        map.insert(
+            "record_kind".to_string(),
+            Value::String(record_kind.to_string()),
+        );
+        map.insert("member_count".to_string(), Value::from(member_count));
+        map.insert("properties".to_string(), cv_properties_json(properties));
+        map.insert("underlying_type".to_string(), Value::from(underlying_type));
+        insert_cv_primitive_name(&mut map, "underlying_type_name", underlying_type);
+        map.insert("field_list".to_string(), Value::from(field_list));
+        map.insert("name".to_string(), Value::String(name));
+        map.insert(
+            "unique_name".to_string(),
+            unique_name.map(Value::String).unwrap_or(Value::Null),
+        );
+        return Ok(Value::Object(map));
+    }
+    let field_list = reader.read_u32("CodeView class field list")?;
+    let (derived_from, vshape) = if kind == 0x1506 {
+        (None, None)
+    } else {
+        (
+            Some(reader.read_u32("CodeView class derived from")?),
+            Some(reader.read_u32("CodeView class vshape")?),
+        )
+    };
+    let size = parse_cv_numeric(reader, "CodeView class size")?;
+    let name = cv_read_cstring(reader, "CodeView class name")?;
+    let unique_name = if properties & 0x0200 != 0 {
+        Some(cv_read_cstring(reader, "CodeView class unique name")?)
+    } else {
+        None
+    };
+    let mut map = Map::new();
+    map.insert(
+        "record_kind".to_string(),
+        Value::String(record_kind.to_string()),
+    );
+    map.insert("member_count".to_string(), Value::from(member_count));
+    map.insert("properties".to_string(), cv_properties_json(properties));
+    map.insert("field_list".to_string(), Value::from(field_list));
+    if let Some(derived_from) = derived_from {
+        map.insert("derived_from".to_string(), Value::from(derived_from));
+    }
+    if let Some(vshape) = vshape {
+        map.insert("vshape".to_string(), Value::from(vshape));
+    }
+    map.insert("size".to_string(), size);
+    map.insert("name".to_string(), Value::String(name));
+    map.insert(
+        "unique_name".to_string(),
+        unique_name.map(Value::String).unwrap_or(Value::Null),
+    );
+    Ok(Value::Object(map))
+}
+
+fn decode_cv_fieldlist_member(leaf: u16, reader: &mut Reader<'_>) -> Result<Value, String> {
+    match leaf {
+        0x1400 | 0x151a => {
+            let attributes = reader.read_u16("CodeView base class attributes")?;
+            let base_type = reader.read_u32("CodeView base class type")?;
+            let offset = parse_cv_numeric(reader, "CodeView base class offset")?;
+            Ok(json!({
+                "kind": if leaf == 0x1400 { "base_class" } else { "base_interface" },
+                "attributes": attributes,
+                "access": cv_access_label(attributes),
+                "type": base_type,
+                "offset": offset,
+            }))
+        }
+        0x1401 | 0x1402 => {
+            let attributes = reader.read_u16("CodeView virtual base attributes")?;
+            let base_type = reader.read_u32("CodeView virtual base type")?;
+            let vbptr_type = reader.read_u32("CodeView virtual base pointer type")?;
+            let vbpoff = parse_cv_numeric(reader, "CodeView virtual base pointer offset")?;
+            let vboff = parse_cv_numeric(reader, "CodeView virtual base offset")?;
+            Ok(json!({
+                "kind": if leaf == 0x1401 { "virtual_base_class" } else { "indirect_virtual_base_class" },
+                "attributes": attributes,
+                "access": cv_access_label(attributes),
+                "type": base_type,
+                "vbptr_type": vbptr_type,
+                "vbpoff": vbpoff,
+                "vboff": vboff,
+            }))
+        }
+        0x1404 | 0x1409 => {
+            let _padding = reader.read_u16("CodeView fieldlist padding")?;
+            let member_type = reader.read_u32("CodeView fieldlist type")?;
+            Ok(json!({
+                "kind": if leaf == 0x1404 { "index" } else { "vfunctab" },
+                "type": member_type,
+            }))
+        }
+        0x1502 => {
+            let attributes = reader.read_u16("CodeView enumerate attributes")?;
+            let value = parse_cv_numeric(reader, "CodeView enumerate value")?;
+            let name = cv_read_cstring(reader, "CodeView enumerate name")?;
+            Ok(json!({
+                "kind": "enumerate",
+                "attributes": attributes,
+                "access": cv_access_label(attributes),
+                "value": value,
+                "name": name,
+            }))
+        }
+        0x150d => {
+            let attributes = reader.read_u16("CodeView member attributes")?;
+            let member_type = reader.read_u32("CodeView member type")?;
+            let offset = parse_cv_numeric(reader, "CodeView member offset")?;
+            let name = cv_read_cstring(reader, "CodeView member name")?;
+            let mut map = Map::new();
+            map.insert("kind".to_string(), Value::String("member".to_string()));
+            map.insert("attributes".to_string(), Value::from(attributes));
+            map.insert(
+                "access".to_string(),
+                Value::String(cv_access_label(attributes).to_string()),
+            );
+            map.insert("type".to_string(), Value::from(member_type));
+            insert_cv_primitive_name(&mut map, "type_name", member_type);
+            map.insert("offset".to_string(), offset);
+            map.insert("name".to_string(), Value::String(name));
+            Ok(Value::Object(map))
+        }
+        0x150e => {
+            let attributes = reader.read_u16("CodeView static member attributes")?;
+            let member_type = reader.read_u32("CodeView static member type")?;
+            let name = cv_read_cstring(reader, "CodeView static member name")?;
+            let mut map = Map::new();
+            map.insert(
+                "kind".to_string(),
+                Value::String("static_member".to_string()),
+            );
+            map.insert("attributes".to_string(), Value::from(attributes));
+            map.insert(
+                "access".to_string(),
+                Value::String(cv_access_label(attributes).to_string()),
+            );
+            map.insert("type".to_string(), Value::from(member_type));
+            insert_cv_primitive_name(&mut map, "type_name", member_type);
+            map.insert("name".to_string(), Value::String(name));
+            Ok(Value::Object(map))
+        }
+        0x150f => {
+            let count = reader.read_u16("CodeView method overload count")?;
+            let method_list = reader.read_u32("CodeView method list")?;
+            let name = cv_read_cstring(reader, "CodeView method name")?;
+            Ok(json!({
+                "kind": "method",
+                "overload_count": count,
+                "method_list": method_list,
+                "name": name,
+            }))
+        }
+        0x1511 => {
+            let attributes = reader.read_u16("CodeView one method attributes")?;
+            let method_type = reader.read_u32("CodeView one method type")?;
+            let vtable_offset = if cv_is_intro_virtual(attributes) {
+                Some(reader.read_u32("CodeView one method vtable offset")?)
+            } else {
+                None
+            };
+            let name = cv_read_cstring(reader, "CodeView one method name")?;
+            let mut map = Map::new();
+            map.insert("kind".to_string(), Value::String("one_method".to_string()));
+            map.insert("attributes".to_string(), Value::from(attributes));
+            map.insert(
+                "access".to_string(),
+                Value::String(cv_access_label(attributes).to_string()),
+            );
+            map.insert(
+                "method_properties".to_string(),
+                Value::String(cv_method_properties_label(attributes).to_string()),
+            );
+            map.insert("method_type".to_string(), Value::from(method_type));
+            map.insert(
+                "vtable_offset".to_string(),
+                vtable_offset.map(Value::from).unwrap_or(Value::Null),
+            );
+            map.insert("name".to_string(), Value::String(name));
+            Ok(Value::Object(map))
+        }
+        0x1510 | 0x1512 => {
+            let (attributes, nested_type) = if leaf == 0x1512 {
+                (
+                    reader.read_u16("CodeView nested type attributes")?,
+                    reader.read_u32("CodeView nested type")?,
+                )
+            } else {
+                let _padding = reader.read_u16("CodeView nested type padding")?;
+                (0u16, reader.read_u32("CodeView nested type")?)
+            };
+            let name = cv_read_cstring(reader, "CodeView nested type name")?;
+            Ok(json!({
+                "kind": "nested_type",
+                "attributes": attributes,
+                "access": cv_access_label(attributes),
+                "type": nested_type,
+                "name": name,
+            }))
+        }
+        other => Err(format!(
+            "PDB: CodeView: unsupported fieldlist member 0x{other:04x}"
+        )),
+    }
+}
+
+fn decode_cv_fieldlist(payload: &[u8]) -> Result<Value, String> {
+    let mut reader = Reader::new(payload);
+    let mut members = Vec::new();
+    let mut continuation = None;
+    let mut truncated = false;
+    while !reader.is_empty() {
+        if members.len() >= MAX_TPI_FIELDLIST_MEMBERS {
+            truncated = true;
+            break;
+        }
+        let leaf = reader.read_u16("CodeView fieldlist member kind")?;
+        if leaf == 0x1404 {
+            let continuation_type = reader.read_u32("CodeView fieldlist continuation")?;
+            continuation = Some(continuation_type);
+        } else {
+            let member = decode_cv_fieldlist_member(leaf, &mut reader)?;
+            members.push(member);
+        }
+        consume_cv_padding(&mut reader, "CodeView fieldlist padding")?;
+    }
+    Ok(json!({
+        "members": members,
+        "members_truncated": truncated,
+        "continuation": continuation.map(Value::from).unwrap_or(Value::Null),
+    }))
+}
+
+fn decode_cv_methodlist(payload: &[u8]) -> Result<Value, String> {
+    let mut reader = Reader::new(payload);
+    let mut methods = Vec::new();
+    let mut truncated = false;
+    while !reader.is_empty() {
+        if methods.len() >= MAX_TPI_METHODLIST_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let attributes = reader.read_u16("CodeView methodlist attributes")?;
+        let _padding = reader.read_u16("CodeView methodlist padding")?;
+        let method_type = reader.read_u32("CodeView methodlist type")?;
+        let vtable_offset = if cv_is_intro_virtual(attributes) {
+            Some(reader.read_u32("CodeView methodlist vtable offset")?)
+        } else {
+            None
+        };
+        methods.push(json!({
+            "attributes": attributes,
+            "access": cv_access_label(attributes),
+            "method_properties": cv_method_properties_label(attributes),
+            "method_type": method_type,
+            "vtable_offset": vtable_offset.map(Value::from).unwrap_or(Value::Null),
+        }));
+        consume_cv_padding(&mut reader, "CodeView methodlist padding")?;
+    }
+    Ok(json!({
+        "method_count": methods.len() as u64,
+        "methods": methods,
+        "truncated": truncated,
+    }))
+}
+
+fn decode_cv_id_record(kind: u16, reader: &mut Reader<'_>) -> Option<Result<Value, String>> {
+    let result = match kind {
+        0x1601 => (|| -> Result<Value, String> {
+            let scope_id = reader.read_u32("CodeView func id scope")?;
+            let function_type = reader.read_u32("CodeView func id type")?;
+            let name = cv_read_cstring(reader, "CodeView func id name")?;
+            Ok(json!({
+                "scope_id": scope_id,
+                "function_type": function_type,
+                "name": name,
+            }))
+        })(),
+        0x1602 => (|| -> Result<Value, String> {
+            let parent_type = reader.read_u32("CodeView mfunc id parent")?;
+            let function_type = reader.read_u32("CodeView mfunc id type")?;
+            let name = cv_read_cstring(reader, "CodeView mfunc id name")?;
+            Ok(json!({
+                "parent_type": parent_type,
+                "function_type": function_type,
+                "name": name,
+            }))
+        })(),
+        0x1603 => (|| -> Result<Value, String> {
+            let count = reader.read_u16("CodeView buildinfo count")? as usize;
+            if count > reader.remaining() / 4 {
+                return Err("PDB: CodeView buildinfo is truncated".to_string());
+            }
+            let stored = count.min(MAX_TPI_BUILDINFO_ENTRIES);
+            let mut items = Vec::with_capacity(stored);
+            for _ in 0..stored {
+                items.push(Value::from(reader.read_u32("CodeView buildinfo item")?));
+            }
+            if count > stored {
+                reader.skip((count - stored) * 4, "CodeView buildinfo items")?;
+            }
+            Ok(json!({
+                "count": count as u64,
+                "items": items,
+                "truncated": count > stored,
+            }))
+        })(),
+        0x1604 => decode_cv_arglist(reader, "CodeView substring list"),
+        0x1605 => (|| -> Result<Value, String> {
+            let id = reader.read_u32("CodeView string id")?;
+            let text = cv_read_cstring(reader, "CodeView string id text")?;
+            Ok(json!({
+                "id": id,
+                "text": text,
+            }))
+        })(),
+        0x1606 => (|| -> Result<Value, String> {
+            let udt = reader.read_u32("CodeView udt src line type")?;
+            let source = reader.read_u32("CodeView udt src line source")?;
+            let line = reader.read_u32("CodeView udt src line")?;
+            Ok(json!({
+                "udt": udt,
+                "source": source,
+                "line": line,
+            }))
+        })(),
+        0x1607 => (|| -> Result<Value, String> {
+            let udt = reader.read_u32("CodeView udt mod src line type")?;
+            let source = reader.read_u32("CodeView udt mod src line source")?;
+            let line = reader.read_u32("CodeView udt mod src line")?;
+            let module = reader.read_u16("CodeView udt mod src line module")?;
+            Ok(json!({
+                "udt": udt,
+                "source": source,
+                "line": line,
+                "module": module,
+            }))
+        })(),
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn decode_codeview_record(kind: u16, payload: &[u8]) -> Result<Value, String> {
+    if kind == 0x1203 {
+        return decode_cv_fieldlist(payload);
+    }
+    if kind == 0x1206 {
+        return decode_cv_methodlist(payload);
+    }
+    let mut reader = Reader::new(payload);
+    let summary = match kind {
+        0x000e => {
+            let mode = reader.read_u16("CodeView label mode")?;
+            json!({"mode": mode})
+        }
+        0x1001 => decode_cv_modifier(&mut reader)?,
+        0x1002 => decode_cv_pointer(&mut reader)?,
+        0x1008 => decode_cv_procedure(&mut reader, false)?,
+        0x1009 => decode_cv_procedure(&mut reader, true)?,
+        0x1201 => decode_cv_arglist(&mut reader, "CodeView argument list")?,
+        0x1205 => decode_cv_bitfield(&mut reader)?,
+        0x1503 => decode_cv_array(&mut reader)?,
+        0x1504 | 0x1505 | 0x1506 | 0x1507 | 0x1519 => decode_cv_class_like(&mut reader, kind)?,
+        0x1601..=0x1607 => match decode_cv_id_record(kind, &mut reader) {
+            Some(result) => result?,
+            None => return Err(format!("PDB: CodeView: unsupported record 0x{kind:04x}")),
+        },
+        other => {
+            return Err(format!(
+                "PDB: CodeView: unsupported type record 0x{other:04x}"
+            ));
+        }
+    };
+    consume_cv_padding(&mut reader, "CodeView record padding")?;
+    if !reader.is_empty() {
+        return Err(format!(
+            "PDB: CodeView: {} record has {} trailing bytes",
+            cv_kind_name(kind).unwrap_or("unknown"),
+            reader.remaining()
+        ));
+    }
+    Ok(summary)
+}
+
+fn cv_summaries_digest(summaries: &[Value]) -> String {
+    let mut bytes = Vec::new();
+    for summary in summaries {
+        let serialized = match serde_json::to_string(summary) {
+            Ok(text) => text,
+            Err(_) => "null".to_string(),
+        };
+        bytes.extend_from_slice(&(serialized.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(serialized.as_bytes());
+    }
+    sha256_hex(&bytes)
+}
+
 fn parse_tpi_stream(
     data: &[u8],
     stream_index: usize,
@@ -1395,6 +2377,12 @@ fn parse_tpi_stream(
 
     let mut record_kinds: BTreeMap<u16, u64> = BTreeMap::new();
     let mut record_count = 0u64;
+    let mut decoded_record_count = 0u64;
+    let mut malformed_record_count = 0u64;
+    let mut unknown_record_count = 0u64;
+    let mut decode_skipped_count = 0u64;
+    let mut record_summaries = Vec::new();
+    let mut record_summaries_truncated = false;
     let mut cursor = 0usize;
     while cursor < record_data.len() {
         if record_data.len() - cursor < 4 {
@@ -1420,11 +2408,49 @@ fn parse_tpi_stream(
         let kind = slice_u16_at(record_data, cursor + 2)?;
         let count = record_kinds.entry(kind).or_insert(0);
         *count = count.saturating_add(1);
+        if let Some(kind_name) = cv_kind_name(kind) {
+            if record_summaries.len() < MAX_TPI_RECORD_SUMMARIES {
+                let payload = record_data
+                    .get(cursor + 4..cursor + total_len)
+                    .ok_or_else(|| format!("{prefix}: invalid record payload range"))?;
+                let record_sha256 = sha256_hex(payload);
+                let type_index = u64::from(type_index_begin).saturating_add(record_count);
+                match decode_codeview_record(kind, payload) {
+                    Ok(summary) => {
+                        decoded_record_count = decoded_record_count.saturating_add(1);
+                        record_summaries.push(json!({
+                            "type_index": type_index,
+                            "kind": format!("0x{kind:04x}"),
+                            "kind_name": kind_name,
+                            "record_sha256": record_sha256,
+                            "summary": summary,
+                        }));
+                    }
+                    Err(error) => {
+                        malformed_record_count = malformed_record_count.saturating_add(1);
+                        record_summaries.push(json!({
+                            "type_index": type_index,
+                            "kind": format!("0x{kind:04x}"),
+                            "kind_name": kind_name,
+                            "record_sha256": record_sha256,
+                            "malformed": true,
+                            "error": error,
+                        }));
+                    }
+                }
+            } else {
+                decode_skipped_count = decode_skipped_count.saturating_add(1);
+                record_summaries_truncated = true;
+            }
+        } else {
+            unknown_record_count = unknown_record_count.saturating_add(1);
+        }
         record_count = record_count.saturating_add(1);
         cursor += total_len;
     }
     let declared_type_count = u64::from(type_index_end - type_index_begin);
     let records_sha256 = sha256_hex(record_data);
+    let record_summaries_sha256 = cv_summaries_digest(&record_summaries);
 
     let hash_stream_present = hash_stream_index != INVALID_STREAM_INDEX;
     if hash_stream_present {
@@ -1499,6 +2525,13 @@ fn parse_tpi_stream(
         "record_count_matches_range": record_count == declared_type_count,
         "records_sha256": records_sha256,
         "record_kinds": Value::Object(record_kind_values),
+        "decoded_record_count": decoded_record_count,
+        "malformed_record_count": malformed_record_count,
+        "unknown_record_count": unknown_record_count,
+        "decode_skipped_count": decode_skipped_count,
+        "record_summaries_truncated": record_summaries_truncated,
+        "record_summaries_sha256": record_summaries_sha256,
+        "record_summaries": record_summaries,
         "hash_stream_index": hash_stream_index,
         "hash_aux_stream_index": hash_aux_stream_index,
         "hash_stream_present": hash_stream_present,
@@ -1822,7 +2855,8 @@ fn parse_msf7(bytes: &[u8]) -> Result<Value, String> {
         "link_info": link_info,
         "truncated": truncated,
         "scope": {
-            "codeview_type_records_decoded": false,
+            "codeview_type_records_decoded": tpi.is_some(),
+            "codeview_type_record_summary_limit": MAX_TPI_RECORD_SUMMARIES as u64,
             "module_symbol_records_decoded": false,
         },
     }))
@@ -1854,6 +2888,74 @@ fn msf2_page_slice(
     bytes
         .get(start..end)
         .ok_or_else(|| format!("PDB: MSF 2.00 truncated page {page}"))
+}
+
+fn msf2_stream_byte(
+    bytes: &[u8],
+    page_size: u32,
+    num_pages: u16,
+    stream: &Msf2Stream,
+    index: usize,
+    offset: usize,
+) -> Result<u8, String> {
+    let page_size_usize = page_size as usize;
+    let page_index = offset / page_size_usize;
+    let within = offset % page_size_usize;
+    let page = stream
+        .pages
+        .get(page_index)
+        .copied()
+        .ok_or_else(|| format!("PDB: MSF 2.00 stream {index} payload offset out of range"))?;
+    let slice = msf2_page_slice(bytes, page_size, page, num_pages)?;
+    slice
+        .get(within)
+        .copied()
+        .ok_or_else(|| format!("PDB: MSF 2.00 stream {index} payload byte out of range"))
+}
+
+fn msf2_stream_payload_summary(
+    bytes: &[u8],
+    page_size: u32,
+    num_pages: u16,
+    stream: &Msf2Stream,
+    index: usize,
+) -> Result<Value, String> {
+    let Some(size) = stream.size else {
+        return Ok(json!({
+            "sampled_prefix_bytes": 0,
+            "prefix_hex": "",
+            "prefix_nonzero_bytes": 0,
+            "sampled_suffix_bytes": 0,
+            "suffix_hex": "",
+        }));
+    };
+    let size = usize::try_from(size)
+        .map_err(|_| format!("PDB: MSF 2.00 stream {index} size does not fit in memory"))?;
+    let prefix_len = size.min(MSF2_STREAM_PREFIX_BYTES);
+    let suffix_len = size.min(MSF2_STREAM_SUFFIX_BYTES);
+    let mut prefix = Vec::with_capacity(prefix_len);
+    let mut prefix_nonzero = 0u64;
+    for offset in 0..prefix_len {
+        let byte = msf2_stream_byte(bytes, page_size, num_pages, stream, index, offset)?;
+        if byte != 0 {
+            prefix_nonzero = prefix_nonzero.saturating_add(1);
+        }
+        prefix.push(byte);
+    }
+    let suffix_start = size.saturating_sub(suffix_len);
+    let mut suffix = Vec::with_capacity(suffix_len);
+    for offset in suffix_start..size {
+        suffix.push(msf2_stream_byte(
+            bytes, page_size, num_pages, stream, index, offset,
+        )?);
+    }
+    Ok(json!({
+        "sampled_prefix_bytes": prefix_len as u64,
+        "prefix_hex": hex_lower(&prefix),
+        "prefix_nonzero_bytes": prefix_nonzero,
+        "sampled_suffix_bytes": suffix_len as u64,
+        "suffix_hex": hex_lower(&suffix),
+    }))
 }
 
 fn parse_msf2_stream_digest(
@@ -2078,6 +3180,8 @@ fn parse_msf2(bytes: &[u8]) -> Result<Value, String> {
         } else {
             None
         };
+        let payload_summary =
+            msf2_stream_payload_summary(bytes, page_size, num_pages, stream, index)?;
         stream_rows.push(json!({
             "index": index as u64,
             "name": name,
@@ -2085,6 +3189,7 @@ fn parse_msf2(bytes: &[u8]) -> Result<Value, String> {
             "block_count": stream.pages.len() as u64,
             "sha256": digest,
             "digest_truncated": digest_truncated,
+            "payload_summary": payload_summary,
         }));
     }
     let directory_blocks_truncated = root_page_numbers.len() > MAX_DIRECTORY_BLOCKS_OUTPUT;
@@ -2129,6 +3234,8 @@ fn parse_msf2(bytes: &[u8]) -> Result<Value, String> {
             "codeview_type_records_decoded": false,
             "module_symbol_records_decoded": false,
             "msf2_stream_contents_decoded": false,
+            "msf2_stream_summaries_decoded": true,
+            "msf2_payload_note": "legacy PDB 2.0 stream payloads are bounded to prefix/suffix summaries and digests",
         },
     }))
 }

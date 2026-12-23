@@ -268,6 +268,100 @@ fn build_sample_lnk() -> Vec<u8> {
     file
 }
 
+fn lpwstr_body(value: &str) -> Vec<u8> {
+    let bytes = utf16le(&format!("{value}\0"));
+    let mut body = (bytes.len() as u32 / 2).to_le_bytes().to_vec();
+    body.extend_from_slice(&bytes);
+    body
+}
+
+fn lpstr_body(value: &str) -> Vec<u8> {
+    let mut bytes = value.as_bytes().to_vec();
+    bytes.push(0);
+    let mut body = (bytes.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(&bytes);
+    body
+}
+
+fn blob_body(bytes: &[u8]) -> Vec<u8> {
+    let mut body = (bytes.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(bytes);
+    body
+}
+
+fn pad_property_record(mut record: Vec<u8>) -> Vec<u8> {
+    while !record.len().is_multiple_of(4) {
+        record.push(0);
+    }
+    let size = record.len() as u32;
+    record[0..4].copy_from_slice(&size.to_le_bytes());
+    record
+}
+
+fn property_record_numeric(id: u32, type_id: u16, body: &[u8]) -> Vec<u8> {
+    let mut record = Vec::new();
+    record.extend_from_slice(&0u32.to_le_bytes());
+    record.extend_from_slice(&id.to_le_bytes());
+    record.push(0);
+    record.extend_from_slice(&type_id.to_le_bytes());
+    record.extend_from_slice(&0u16.to_le_bytes());
+    record.extend_from_slice(body);
+    pad_property_record(record)
+}
+
+fn property_record_string(name: &str, type_id: u16, body: &[u8]) -> Vec<u8> {
+    let mut name_bytes = utf16le(name);
+    name_bytes.extend_from_slice(&0u16.to_le_bytes());
+    let mut record = Vec::new();
+    record.extend_from_slice(&0u32.to_le_bytes());
+    record.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+    record.push(0);
+    record.extend_from_slice(&name_bytes);
+    record.extend_from_slice(&type_id.to_le_bytes());
+    record.extend_from_slice(&0u16.to_le_bytes());
+    record.extend_from_slice(body);
+    pad_property_record(record)
+}
+
+fn build_property_storage(format_id: &[u8; 16], records: &[Vec<u8>]) -> Vec<u8> {
+    let mut storage = Vec::new();
+    storage.extend_from_slice(&0u32.to_le_bytes());
+    storage.extend_from_slice(&0x5350_5331u32.to_le_bytes());
+    storage.extend_from_slice(format_id);
+    for record in records {
+        storage.extend_from_slice(record);
+    }
+    storage.extend_from_slice(&0u32.to_le_bytes());
+    while storage.len() % 4 != 0 {
+        storage.push(0);
+    }
+    let size = storage.len() as u32;
+    storage[0..4].copy_from_slice(&size.to_le_bytes());
+    storage
+}
+
+fn build_property_store_payload(storages: &[Vec<u8>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    for storage in storages {
+        payload.extend_from_slice(storage);
+    }
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    let size = payload.len() as u32;
+    payload[0..4].copy_from_slice(&size.to_le_bytes());
+    payload
+}
+
+fn lnk_with_property_store(payload: &[u8]) -> Vec<u8> {
+    let mut file = vec![0u8; 0x4C];
+    put32(&mut file, 0, 0x4C);
+    file[4..20].copy_from_slice(&LNK_CLSID);
+    add_extra_block(&mut file, SIG_PROPERTY_STORE, 8 + payload.len(), |block| {
+        block[8..8 + payload.len()].copy_from_slice(payload);
+    });
+    file
+}
+
 fn block_by_name<'a>(value: &'a Value, name: &str) -> &'a Value {
     value["extra_data"]["blocks"]
         .as_array()
@@ -399,6 +493,202 @@ fn parses_shell_link_header_idlist_linkinfo_strings_and_extra_data() {
     let second =
         serde_json::to_string(&parse_lnk_file(&bytes).expect("valid lnk")).expect("serialize");
     assert_eq!(first, second);
+}
+
+#[test]
+fn decodes_serialized_property_store_blocks() {
+    const USER_FORMAT_ID: [u8; 16] = [
+        0x05, 0xD5, 0xCD, 0xD5, 0x9C, 0x2E, 0x1B, 0x10, 0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9,
+        0xAE,
+    ];
+    let mut vector_body = 2u32.to_le_bytes().to_vec();
+    vector_body.extend_from_slice(&1i32.to_le_bytes());
+    vector_body.extend_from_slice(&2i32.to_le_bytes());
+    let storage1 = build_property_storage(
+        &LNK_CLSID,
+        &[
+            property_record_numeric(10, 0x001F, &lpwstr_body("hello.lnk")),
+            property_record_numeric(2, 0x0013, &42u32.to_le_bytes()),
+            property_record_numeric(5, 0x000B, &0xFFFFu16.to_le_bytes()),
+            property_record_numeric(6, 0x0040, &116_444_736_000_000_000u64.to_le_bytes()),
+            property_record_numeric(7, 0x0048, &LNK_CLSID),
+            property_record_numeric(8, 0x0041, &blob_body(&[1, 2, 3])),
+            property_record_numeric(9, 0x001E, &lpstr_body("ansi")),
+        ],
+    );
+    let storage2 = build_property_storage(
+        &USER_FORMAT_ID,
+        &[
+            property_record_string("Pinned", 0x001F, &lpwstr_body("yes")),
+            property_record_string("Flags", 0x1003, &vector_body),
+        ],
+    );
+    let payload = build_property_store_payload(&[storage1, storage2]);
+    let file = lnk_with_property_store(&payload);
+    let value = parse_lnk_file(&file).expect("lnk with property store");
+    let block = block_by_name(&value, "PropertyStoreDataBlock");
+    assert_eq!(block["decoded"], true);
+    assert_eq!(block["store_count"], 2);
+    let stores = block["stores"].as_array().expect("stores");
+    assert_eq!(stores.len(), 2);
+    assert_eq!(
+        stores[0]["format_id"],
+        "{00021401-0000-0000-C000-000000000046}"
+    );
+    assert_eq!(stores[0]["property_count"], 7);
+    let properties = stores[0]["properties"].as_array().expect("properties");
+    let by_id = |id: u64| {
+        properties
+            .iter()
+            .find(|property| property["id"].as_u64() == Some(id))
+            .unwrap_or_else(|| panic!("missing property {id}"))
+    };
+    assert_eq!(by_id(10)["type_name"], "VT_LPWSTR");
+    assert_eq!(by_id(10)["value"], "hello.lnk");
+    assert_eq!(by_id(2)["type_name"], "VT_UI4");
+    assert_eq!(by_id(2)["value"], 42);
+    assert_eq!(by_id(5)["type_name"], "VT_BOOL");
+    assert_eq!(by_id(5)["value"], true);
+    assert_eq!(by_id(6)["type_name"], "VT_FILETIME");
+    assert_eq!(by_id(6)["value"], "1970-01-01T00:00:00Z");
+    assert_eq!(by_id(7)["type_name"], "VT_CLSID");
+    assert_eq!(by_id(7)["value"], "{00021401-0000-0000-C000-000000000046}");
+    assert_eq!(by_id(8)["type_name"], "VT_BLOB");
+    assert_eq!(by_id(8)["value"]["size"], 3);
+    assert_eq!(by_id(8)["value"]["sha256"], sha256_hex(&[1, 2, 3]));
+    assert_eq!(by_id(9)["type_name"], "VT_LPSTR");
+    assert_eq!(by_id(9)["value"], "ansi");
+
+    assert_eq!(
+        stores[1]["format_id"],
+        "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
+    );
+    let named = stores[1]["properties"]
+        .as_array()
+        .expect("named properties");
+    assert_eq!(named[0]["name"], "Pinned");
+    assert_eq!(named[0]["type_name"], "VT_LPWSTR");
+    assert_eq!(named[0]["value"], "yes");
+    assert_eq!(named[1]["name"], "Flags");
+    assert_eq!(named[1]["type_name"], "VT_VECTOR_I4");
+    assert_eq!(named[1]["value"], serde_json::json!([1, 2]));
+
+    let mut bad_record = property_record_numeric(1, 0x0013, &42u32.to_le_bytes());
+    put32(&mut bad_record, 0, 500);
+    let malformed_storage = build_property_storage(&LNK_CLSID, &[bad_record]);
+    let malformed_payload = build_property_store_payload(&[malformed_storage]);
+    let malformed_file = lnk_with_property_store(&malformed_payload);
+    let value = parse_lnk_file(&malformed_file).expect("malformed property store is marked");
+    let block = block_by_name(&value, "PropertyStoreDataBlock");
+    assert_eq!(block["decoded"], false);
+    assert!(
+        block["decode_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("property record exceeds")),
+        "{:?}",
+        block["decode_error"]
+    );
+
+    let mut huge_vector = 5000u32.to_le_bytes().to_vec();
+    huge_vector.extend_from_slice(&[0u8; 8]);
+    let cap_storage = build_property_storage(
+        &LNK_CLSID,
+        &[property_record_numeric(1, 0x1013, &huge_vector)],
+    );
+    let cap_payload = build_property_store_payload(&[cap_storage]);
+    let cap_file = lnk_with_property_store(&cap_payload);
+    let value = parse_lnk_file(&cap_file).expect("capped property store is marked");
+    let block = block_by_name(&value, "PropertyStoreDataBlock");
+    assert_eq!(block["decoded"], false);
+    assert!(
+        block["decode_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("vector count exceeds limit")),
+        "{:?}",
+        block["decode_error"]
+    );
+}
+
+#[test]
+fn decodes_extended_id_list_item_bodies() {
+    let dos_date = ((2020u32 - 1980) << 9) | (1 << 5) | 2;
+    let mut file_payload = Vec::new();
+    file_payload.push(0x1F);
+    file_payload.push(0);
+    file_payload.extend_from_slice(&100u32.to_le_bytes());
+    file_payload.extend_from_slice(&dos_date.to_le_bytes());
+    file_payload.extend_from_slice(&0x20u16.to_le_bytes());
+    file_payload.extend_from_slice(b"SHORT~1.TXT\0");
+    let long_name = utf16le("Long Name.txt\0");
+    let extension_size = (20 + long_name.len()) as u16;
+    let mut extension = Vec::new();
+    extension.extend_from_slice(&extension_size.to_le_bytes());
+    extension.extend_from_slice(&3u16.to_le_bytes());
+    extension.extend_from_slice(&0xBEEF_0004u32.to_le_bytes());
+    extension.extend_from_slice(&dos_date.to_le_bytes());
+    extension.extend_from_slice(&dos_date.to_le_bytes());
+    extension.extend_from_slice(&20u16.to_le_bytes());
+    extension.extend_from_slice(&0u16.to_le_bytes());
+    extension.extend_from_slice(&long_name);
+    file_payload.extend_from_slice(&extension);
+
+    let mut volume_payload = vec![0u8; 39];
+    volume_payload[0] = 0x23;
+    volume_payload[1..4].copy_from_slice(b"C:\\");
+    volume_payload[23..39].copy_from_slice(&LNK_CLSID);
+
+    let mut network_payload = vec![0x43, 0x01, 0xC0];
+    network_payload.extend_from_slice(b"\\\\server\\share\0Desc\0Comment\0");
+
+    let mut directory_payload = vec![0x35, 0];
+    directory_payload.extend_from_slice(&0u32.to_le_bytes());
+    directory_payload.extend_from_slice(&0u32.to_le_bytes());
+    directory_payload.extend_from_slice(&0x10u16.to_le_bytes());
+    directory_payload.extend_from_slice(&utf16le("Dir\0"));
+
+    let mut list = Vec::new();
+    list.extend_from_slice(&id_item(&file_payload));
+    list.extend_from_slice(&id_item(&volume_payload));
+    list.extend_from_slice(&id_item(&network_payload));
+    list.extend_from_slice(&id_item(&directory_payload));
+    list.extend_from_slice(&[0, 0]);
+
+    let mut file = vec![0u8; 0x4C];
+    put32(&mut file, 0, 0x4C);
+    file[4..20].copy_from_slice(&LNK_CLSID);
+    put32(&mut file, 0x14, FLAG_HAS_LINK_TARGET_ID_LIST);
+    file.extend_from_slice(&(list.len() as u16).to_le_bytes());
+    file.extend_from_slice(&list);
+    let value = parse_lnk_file(&file).expect("lnk with extended id list");
+    let items = value["target_id_list"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["kind"], "file-entry");
+    assert_eq!(items[0]["name"], "SHORT~1.TXT");
+    assert_eq!(items[0]["file_size"], 100);
+    assert_eq!(items[0]["file_attributes"], 0x20);
+    assert_eq!(items[0]["modified_date"], "2020-01-02T00:00:00Z");
+    assert_eq!(items[0]["extension"]["version"], 3);
+    assert_eq!(items[0]["extension"]["long_name"], "Long Name.txt");
+    assert_eq!(
+        items[0]["extension"]["creation_date"],
+        "2020-01-02T00:00:00Z"
+    );
+    assert_eq!(items[1]["kind"], "volume");
+    assert_eq!(items[1]["volume_name"], "C:\\");
+    assert_eq!(
+        items[1]["volume_guid"],
+        "{00021401-0000-0000-C000-000000000046}"
+    );
+    assert_eq!(items[2]["kind"], "network-location");
+    assert_eq!(items[2]["network_type"], 3);
+    assert_eq!(items[2]["network_type_label"], "share");
+    assert_eq!(items[2]["location"], "\\\\server\\share");
+    assert_eq!(items[2]["description"], "Desc");
+    assert_eq!(items[2]["comments"], "Comment");
+    assert_eq!(items[3]["kind"], "file-entry");
+    assert_eq!(items[3]["entry_kind"], "directory");
+    assert_eq!(items[3]["name_encoding"], "unicode");
+    assert_eq!(items[3]["name"], "Dir");
 }
 
 #[test]

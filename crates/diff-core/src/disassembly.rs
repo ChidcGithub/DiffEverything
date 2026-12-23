@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use yaxpeax_arch::{DecodeError as _, Decoder, Reader, U8Reader};
+use yaxpeax_arch::{DecodeError as _, Decoder, ReadError, Reader};
 use zip::ZipArchive;
 
 mod powerpc;
 mod riscv;
 
 const DEFAULT_MAX_LINES: usize = 20_000;
+const MAX_SECTION_INSTRUCTIONS: usize = 250_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DecodeStep {
@@ -178,11 +179,132 @@ fn disassemble_external(tool: &Path, path: &Path) -> Result<String, String> {
 enum ArmMode {
     Arm,
     Thumb,
+    Data,
 }
 
-fn emit_unknown(output: &mut String, address: u64, bytes: &[u8]) {
-    emit_unknown_endian(output, address, bytes, true);
+fn arm_mapping_symbol_mode(name: &str) -> Option<ArmMode> {
+    let prefix = match name.split_once('.') {
+        Some((prefix, _)) => prefix,
+        None => name,
+    };
+    match prefix {
+        "$a" => Some(ArmMode::Arm),
+        "$t" => Some(ArmMode::Thumb),
+        "$d" => Some(ArmMode::Data),
+        _ => None,
+    }
 }
+
+/// Bounded byte reader for embedded decoders. For big-endian ARM/AArch64
+/// instruction streams it byte-swaps fixed-size words (or 16-bit Thumb
+/// parcels) while feeding yaxpeax decoders, which expect little-endian input.
+struct EndianReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    mark: usize,
+    swap: bool,
+    unit: usize,
+}
+
+impl<'a> EndianReader<'a> {
+    fn new(data: &'a [u8], little_endian: bool, unit: usize) -> Self {
+        Self {
+            data,
+            pos: 0,
+            mark: 0,
+            swap: !little_endian,
+            unit: unit.max(1),
+        }
+    }
+
+    fn read_next(&mut self) -> Result<u8, ReadError> {
+        let byte = self
+            .data
+            .get(self.pos)
+            .copied()
+            .ok_or(ReadError::ExhaustedInput)?;
+        self.pos = self.pos.saturating_add(1);
+        Ok(byte)
+    }
+
+    fn read_next_n(&mut self, buf: &mut [u8]) -> Result<(), ReadError> {
+        let end = self
+            .pos
+            .checked_add(buf.len())
+            .ok_or(ReadError::ExhaustedInput)?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(ReadError::ExhaustedInput)?;
+        if self.swap {
+            let mut index = 0usize;
+            while index < slice.len() {
+                let chunk_len = self.unit.min(slice.len().saturating_sub(index));
+                if chunk_len == 0 {
+                    break;
+                }
+                let chunk_end = index
+                    .checked_add(chunk_len)
+                    .ok_or(ReadError::ExhaustedInput)?;
+                let chunk = slice
+                    .get(index..chunk_end)
+                    .ok_or(ReadError::ExhaustedInput)?;
+                for (offset, byte) in chunk.iter().rev().enumerate() {
+                    let target_index =
+                        index.checked_add(offset).ok_or(ReadError::ExhaustedInput)?;
+                    let target = buf.get_mut(target_index).ok_or(ReadError::ExhaustedInput)?;
+                    *target = *byte;
+                }
+                index = chunk_end;
+            }
+        } else {
+            buf.copy_from_slice(slice);
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    fn mark_offset(&mut self) {
+        self.mark = self.pos;
+    }
+
+    fn relative_offset(&mut self) -> u64 {
+        self.pos.saturating_sub(self.mark) as u64
+    }
+
+    fn absolute_offset(&mut self) -> u64 {
+        self.pos as u64
+    }
+}
+
+macro_rules! impl_endian_reader {
+    ($address:ty) => {
+        impl Reader<$address, u8> for EndianReader<'_> {
+            fn next(&mut self) -> Result<u8, ReadError> {
+                self.read_next()
+            }
+
+            fn next_n(&mut self, buf: &mut [u8]) -> Result<(), ReadError> {
+                self.read_next_n(buf)
+            }
+
+            fn mark(&mut self) {
+                self.mark_offset();
+            }
+
+            fn offset(&mut self) -> $address {
+                self.relative_offset() as $address
+            }
+
+            fn total_offset(&mut self) -> $address {
+                self.absolute_offset() as $address
+            }
+        }
+    };
+}
+
+impl_endian_reader!(u32);
+impl_endian_reader!(u64);
 
 fn emit_unknown_endian(output: &mut String, address: u64, bytes: &[u8], little_endian: bool) {
     match bytes {
@@ -226,7 +348,12 @@ fn decode_custom_section(
     decode: impl Fn(&[u8], u64) -> DecodeStep,
 ) {
     let mut offset = 0usize;
+    let mut instruction_count = 0usize;
     while offset < data.len() {
+        if instruction_count >= MAX_SECTION_INSTRUCTIONS {
+            let _ = writeln!(output, "// ... decoded instruction limit reached");
+            break;
+        }
         let address = address.saturating_add(offset as u64);
         if let Some(name) = symbols.get(&address) {
             let _ = writeln!(output, "<{name}>:");
@@ -250,6 +377,7 @@ fn decode_custom_section(
                 offset += skip;
             }
         }
+        instruction_count = instruction_count.saturating_add(1);
     }
 }
 
@@ -261,21 +389,26 @@ fn catch_embedded_decode_panic<T>(decode: impl FnOnce() -> T) -> Option<T> {
 }
 
 macro_rules! decode_section {
-    ($decoder:expr, $data:expr, $address:expr, $symbols:expr, $output:expr, $step:expr) => {{
+    ($decoder:expr, $data:expr, $address:expr, $symbols:expr, $output:expr, $step:expr, $little_endian:expr, $swap_unit:expr) => {{
         let decoder = $decoder;
         let data: &[u8] = $data;
         let mut offset = 0usize;
+        let mut instruction_count = 0usize;
         while offset < data.len() {
+            if instruction_count >= MAX_SECTION_INSTRUCTIONS {
+                let _ = writeln!($output, "// ... decoded instruction limit reached");
+                break;
+            }
             let address = $address.saturating_add(offset as u64);
             if let Some(name) = $symbols.get(&address) {
                 let _ = writeln!($output, "<{name}>:");
             }
             let decoded = catch_embedded_decode_panic(|| {
-                let mut reader = U8Reader::new(&data[offset..]);
+                let mut reader = EndianReader::new(&data[offset..], $little_endian, $swap_unit);
                 match decoder.decode(&mut reader) {
                     Ok(instruction) => {
                         let consumed =
-                            <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
+                            <EndianReader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
                         if consumed == 0 {
                             Ok(None)
                         } else {
@@ -293,16 +426,22 @@ macro_rules! decode_section {
                 Some(Ok(None)) | Some(Err(true)) => break,
                 Some(Err(false)) | None => {
                     let skip = ($step).min(data.len() - offset);
-                    emit_unknown(&mut $output, address, &data[offset..offset + skip]);
+                    emit_unknown_endian(
+                        &mut $output,
+                        address,
+                        &data[offset..offset + skip],
+                        $little_endian,
+                    );
                     offset += skip;
                 }
             }
+            instruction_count = instruction_count.saturating_add(1);
         }
     }};
 }
 
 macro_rules! decode_arm_section {
-    ($data:expr, $address:expr, $symbols:expr, $modes:expr, $output:expr) => {{
+    ($data:expr, $address:expr, $symbols:expr, $modes:expr, $output:expr, $little_endian:expr) => {{
         let mut decoder = <yaxpeax_arm::armv7::ARMv7 as yaxpeax_arch::Arch>::Decoder::default();
         // Default ARMv7 decoding allows nonconforming encodings that can reach
         // invalid register operands inside yaxpeax-arm (e.g. LDRD with Rt=15
@@ -311,20 +450,45 @@ macro_rules! decode_arm_section {
         decoder.set_allow_nonconforming(false);
         let data: &[u8] = $data;
         let mut offset = 0usize;
+        let mut instruction_count = 0usize;
+        let mut current_mode = ArmMode::Arm;
         while offset < data.len() {
+            if instruction_count >= MAX_SECTION_INSTRUCTIONS {
+                let _ = writeln!($output, "// ... decoded instruction limit reached");
+                break;
+            }
             let address = $address.saturating_add(offset as u64);
             if let Some(mode) = $modes.get(&address) {
-                decoder.set_thumb_mode(*mode == ArmMode::Thumb);
+                current_mode = *mode;
+                if current_mode != ArmMode::Data {
+                    decoder.set_thumb_mode(current_mode == ArmMode::Thumb);
+                }
             }
             if let Some(name) = $symbols.get(&address) {
                 let _ = writeln!($output, "<{name}>:");
             }
+            if current_mode == ArmMode::Data {
+                let skip = 4.min(data.len().saturating_sub(offset));
+                if skip == 0 {
+                    break;
+                }
+                emit_unknown_endian(
+                    &mut $output,
+                    address,
+                    &data[offset..offset + skip],
+                    $little_endian,
+                );
+                offset += skip;
+                instruction_count = instruction_count.saturating_add(1);
+                continue;
+            }
+            let unit = if decoder.in_thumb_mode() { 2 } else { 4 };
             let decoded = catch_embedded_decode_panic(|| {
-                let mut reader = U8Reader::new(&data[offset..]);
+                let mut reader = EndianReader::new(&data[offset..], $little_endian, unit);
                 match decoder.decode(&mut reader) {
                     Ok(instruction) => {
                         let consumed =
-                            <U8Reader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
+                            <EndianReader as Reader<u64, u8>>::total_offset(&mut reader) as usize;
                         if consumed == 0 {
                             Ok(None)
                         } else {
@@ -343,10 +507,16 @@ macro_rules! decode_arm_section {
                 Some(Err(false)) | None => {
                     let step = if decoder.in_thumb_mode() { 2 } else { 4 };
                     let skip = step.min(data.len() - offset);
-                    emit_unknown(&mut $output, address, &data[offset..offset + skip]);
+                    emit_unknown_endian(
+                        &mut $output,
+                        address,
+                        &data[offset..offset + skip],
+                        $little_endian,
+                    );
                     offset += skip;
                 }
             }
+            instruction_count = instruction_count.saturating_add(1);
         }
     }};
 }
@@ -514,13 +684,8 @@ fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
         let Some(section_index) = symbol.section_index() else {
             continue;
         };
-        if arm && matches!(name, "$a" | "$t") {
+        if arm && let Some(mode) = arm_mapping_symbol_mode(name) {
             let address = symbol.address() & !1;
-            let mode = if name == "$t" {
-                ArmMode::Thumb
-            } else {
-                ArmMode::Arm
-            };
             arm_modes
                 .entry(section_index.0)
                 .or_default()
@@ -572,6 +737,7 @@ fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
         let symbols = symbols_by_section
             .get(&section_index)
             .unwrap_or(&empty_symbols);
+        let little_endian = file.is_little_endian();
         match architecture {
             object::Architecture::X86_64 => {
                 decode_section!(
@@ -580,6 +746,8 @@ fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
                     address,
                     symbols,
                     output,
+                    1,
+                    true,
                     1
                 );
             }
@@ -590,6 +758,8 @@ fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
                     address,
                     symbols,
                     output,
+                    1,
+                    true,
                     1
                 );
             }
@@ -600,12 +770,14 @@ fn disassemble_thin(bytes: &[u8]) -> Result<String, String> {
                     address,
                     symbols,
                     output,
+                    4,
+                    little_endian,
                     4
                 );
             }
             object::Architecture::Arm => {
                 let modes = arm_modes.get(&section_index).unwrap_or(&empty_modes);
-                decode_arm_section!(data, address, symbols, modes, output);
+                decode_arm_section!(data, address, symbols, modes, output, little_endian);
             }
             object::Architecture::Riscv32 | object::Architecture::Riscv64 => {
                 let is_64 = architecture == object::Architecture::Riscv64;

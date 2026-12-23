@@ -386,7 +386,7 @@ impl FileKind {
     pub fn is_document(self) -> bool {
         matches!(
             self,
-            Self::Pdf | Self::Ofd | Self::Docx | Self::Pptx | Self::Odt | Self::Odp
+            Self::Pdf | Self::Ofd | Self::Docx | Self::Pptx | Self::Odt | Self::Odp | Self::Epub
         )
     }
 

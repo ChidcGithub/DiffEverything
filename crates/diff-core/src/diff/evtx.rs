@@ -6,14 +6,17 @@
 //! name strings, common value/substitution types and the standard event
 //! elements. Provider/EventID/Level/Task/Opcode/Keywords/TimeCreated/Computer/
 //! Channel fields plus EventData and UserData name/value pairs are extracted
-//! into deterministic JSON. Nested BinXML substitutions and full XML
-//! namespace/text rendering are intentionally not reproduced; array values are
-//! flattened to text. Malformed or truncated structural data returns an error
-//! so the engine can fall back to a binary comparison.
+//! into deterministic JSON. Nested BinXML substitutions are decoded
+//! recursively with explicit depth/token budgets, namespace declarations are
+//! exposed as structured prefix mappings, and array substitutions keep their
+//! flattened text alongside structured array values. Malformed or truncated
+//! structural data returns an error so the engine can fall back to a binary
+//! comparison.
 
 use crate::diff::cfb::filetime_to_iso;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const FILE_HEADER_SIZE: usize = 4096;
@@ -29,6 +32,8 @@ const MAX_XML_DEPTH: usize = 64;
 const MAX_NAME_CHARS: usize = 1024;
 const MAX_STRING_CHARS: usize = 8192;
 const MAX_TEXT_CHARS: usize = 65_536;
+const MAX_NESTED_BINXML_DEPTH: usize = 8;
+const MAX_ARRAY_ELEMENTS: usize = 4096;
 
 /// Detection helper: EVTX file header signature.
 pub(crate) fn is_evtx_header(bytes: &[u8]) -> bool {
@@ -226,7 +231,7 @@ fn array_element_width(type_id: u8) -> Option<usize> {
     }
 }
 
-fn decode_wstring_array(slice: &[u8]) -> String {
+fn split_wstring_array(slice: &[u8]) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = Vec::new();
     for pair in slice.as_chunks::<2>().0 {
@@ -243,126 +248,261 @@ fn decode_wstring_array(slice: &[u8]) -> String {
     if !current.is_empty() {
         parts.push(String::from_utf16_lossy(&current));
     }
-    parts.join("\n")
+    parts
 }
 
-fn decode_ansi_array(slice: &[u8]) -> String {
-    let parts: Vec<String> = slice
+fn split_ansi_array(slice: &[u8]) -> Vec<String> {
+    slice
         .split(|&byte| byte == 0)
         .filter(|part| !part.is_empty())
         .map(|part| part.iter().map(|&byte| char::from(byte)).collect())
-        .collect();
-    parts.join("\n")
+        .collect()
 }
 
-fn decode_value_slice(slice: &[u8], type_id: u8) -> Result<(String, bool), String> {
+struct DecodedValue {
+    display: String,
+    is_null: bool,
+    structured: Option<Value>,
+    truncated: bool,
+}
+
+fn json_float32_value(bits: u32) -> Value {
+    let value = f32::from_bits(bits);
+    if value.is_finite() {
+        serde_json::Number::from_f64(f64::from(value))
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(format_float_32(bits)))
+    } else {
+        Value::String(format_float_32(bits))
+    }
+}
+
+fn json_float64_value(bits: u64) -> Value {
+    let value = f64::from_bits(bits);
+    if value.is_finite() {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(format_float_64(bits)))
+    } else {
+        Value::String(format_float_64(bits))
+    }
+}
+
+fn decode_value_slice(slice: &[u8], type_id: u8) -> Result<DecodedValue, String> {
     if type_id & 0x80 != 0 {
         let element = type_id & 0x7F;
         if element == 0x01 {
-            return Ok((decode_wstring_array(slice), false));
+            let mut parts = split_wstring_array(slice);
+            let truncated = parts.len() > MAX_ARRAY_ELEMENTS;
+            if truncated {
+                parts.truncate(MAX_ARRAY_ELEMENTS);
+            }
+            let display = parts.join("\n");
+            let structured = Value::Array(parts.into_iter().map(Value::String).collect());
+            return Ok(DecodedValue {
+                display,
+                is_null: false,
+                structured: Some(structured),
+                truncated,
+            });
         }
         if element == 0x02 {
-            return Ok((decode_ansi_array(slice), false));
+            let mut parts = split_ansi_array(slice);
+            let truncated = parts.len() > MAX_ARRAY_ELEMENTS;
+            if truncated {
+                parts.truncate(MAX_ARRAY_ELEMENTS);
+            }
+            let display = parts.join("\n");
+            let structured = Value::Array(parts.into_iter().map(Value::String).collect());
+            return Ok(DecodedValue {
+                display,
+                is_null: false,
+                structured: Some(structured),
+                truncated,
+            });
         }
         let Some(width) = array_element_width(element) else {
-            return Ok((binary_display(slice), false));
+            return Ok(DecodedValue {
+                display: binary_display(slice),
+                is_null: false,
+                structured: None,
+                truncated: false,
+            });
         };
         let mut parts = Vec::new();
+        let mut values = Vec::new();
+        let mut truncated = false;
         for chunk in slice.chunks_exact(width) {
-            let (value, _) = decode_value_slice(chunk, element)?;
-            parts.push(value);
+            if values.len() >= MAX_ARRAY_ELEMENTS {
+                truncated = true;
+                break;
+            }
+            let decoded = decode_value_slice(chunk, element)?;
+            if decoded.truncated {
+                truncated = true;
+            }
+            let structured = decoded
+                .structured
+                .unwrap_or_else(|| Value::String(decoded.display.clone()));
+            values.push(structured);
+            parts.push(decoded.display);
         }
-        return Ok((parts.join(";"), false));
+        return Ok(DecodedValue {
+            display: parts.join(";"),
+            is_null: false,
+            structured: Some(Value::Array(values)),
+            truncated,
+        });
     }
     match type_id {
-        0x00 => Ok((String::new(), true)),
-        0x01 => Ok((decode_wstring(slice), false)),
-        0x02 => Ok((decode_ansi(slice), false)),
+        0x00 => Ok(DecodedValue {
+            display: String::new(),
+            is_null: true,
+            structured: Some(Value::Null),
+            truncated: false,
+        }),
+        0x01 => {
+            let display = decode_wstring(slice);
+            Ok(DecodedValue {
+                display: display.clone(),
+                is_null: false,
+                structured: Some(Value::String(display)),
+                truncated: false,
+            })
+        }
+        0x02 => {
+            let display = decode_ansi(slice);
+            Ok(DecodedValue {
+                display: display.clone(),
+                is_null: false,
+                structured: Some(Value::String(display)),
+                truncated: false,
+            })
+        }
         0x03 => {
             let byte = *slice
                 .first()
                 .ok_or_else(|| "evtx: truncated Int8 value".to_string())?;
-            Ok(((byte as i8).to_string(), false))
+            let value = byte as i8;
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(i64::from(value))),
+                truncated: false,
+            })
         }
         0x04 => {
             let byte = *slice
                 .first()
                 .ok_or_else(|| "evtx: truncated UInt8 value".to_string())?;
-            Ok((byte.to_string(), false))
+            Ok(DecodedValue {
+                display: byte.to_string(),
+                is_null: false,
+                structured: Some(Value::from(u64::from(byte))),
+                truncated: false,
+            })
         }
         0x05 => {
             let raw = slice
                 .get(..2)
                 .ok_or_else(|| "evtx: truncated Int16 value".to_string())?;
-            Ok((i16::from_le_bytes([raw[0], raw[1]]).to_string(), false))
+            let value = i16::from_le_bytes([raw[0], raw[1]]);
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(i64::from(value))),
+                truncated: false,
+            })
         }
         0x06 => {
             let raw = slice
                 .get(..2)
                 .ok_or_else(|| "evtx: truncated UInt16 value".to_string())?;
-            Ok((u16::from_le_bytes([raw[0], raw[1]]).to_string(), false))
+            let value = u16::from_le_bytes([raw[0], raw[1]]);
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(u64::from(value))),
+                truncated: false,
+            })
         }
         0x07 => {
             let raw = slice
                 .get(..4)
                 .ok_or_else(|| "evtx: truncated Int32 value".to_string())?;
-            Ok((
-                i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
-                false,
-            ))
+            let value = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(i64::from(value))),
+                truncated: false,
+            })
         }
         0x08 => {
             let raw = slice
                 .get(..4)
                 .ok_or_else(|| "evtx: truncated UInt32 value".to_string())?;
-            Ok((
-                u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
-                false,
-            ))
+            let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(u64::from(value))),
+                truncated: false,
+            })
         }
         0x09 => {
             let raw = slice
                 .get(..8)
                 .ok_or_else(|| "evtx: truncated Int64 value".to_string())?;
-            Ok((
-                i64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ])
-                .to_string(),
-                false,
-            ))
+            let value = i64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(value)),
+                truncated: false,
+            })
         }
         0x0a => {
             let raw = slice
                 .get(..8)
                 .ok_or_else(|| "evtx: truncated UInt64 value".to_string())?;
-            Ok((
-                u64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ])
-                .to_string(),
-                false,
-            ))
+            let value = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            Ok(DecodedValue {
+                display: value.to_string(),
+                is_null: false,
+                structured: Some(Value::from(value)),
+                truncated: false,
+            })
         }
         0x0b => {
             let raw = slice
                 .get(..4)
                 .ok_or_else(|| "evtx: truncated Real32 value".to_string())?;
-            Ok((
-                format_float_32(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])),
-                false,
-            ))
+            let bits = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            Ok(DecodedValue {
+                display: format_float_32(bits),
+                is_null: false,
+                structured: Some(json_float32_value(bits)),
+                truncated: false,
+            })
         }
         0x0c => {
             let raw = slice
                 .get(..8)
                 .ok_or_else(|| "evtx: truncated Real64 value".to_string())?;
-            Ok((
-                format_float_64(u64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ])),
-                false,
-            ))
+            let bits = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            Ok(DecodedValue {
+                display: format_float_64(bits),
+                is_null: false,
+                structured: Some(json_float64_value(bits)),
+                truncated: false,
+            })
         }
         0x0d => {
             let value = if let Some(raw) = slice.get(..4) {
@@ -372,27 +512,47 @@ fn decode_value_slice(slice: &[u8], type_id: u8) -> Result<(String, bool), Strin
             } else {
                 return Err("evtx: truncated Boolean value".to_string());
             };
-            Ok((if value { "true" } else { "false" }.to_string(), false))
+            Ok(DecodedValue {
+                display: if value { "true" } else { "false" }.to_string(),
+                is_null: false,
+                structured: Some(Value::Bool(value)),
+                truncated: false,
+            })
         }
-        0x0e => Ok((binary_display(slice), false)),
-        0x0f => Ok((
-            format_guid(slice).unwrap_or_else(|| binary_display(slice)),
-            false,
-        )),
+        0x0e => Ok(DecodedValue {
+            display: binary_display(slice),
+            is_null: false,
+            structured: None,
+            truncated: false,
+        }),
+        0x0f => {
+            let display = format_guid(slice).unwrap_or_else(|| binary_display(slice));
+            Ok(DecodedValue {
+                display: display.clone(),
+                is_null: false,
+                structured: Some(Value::String(display)),
+                truncated: false,
+            })
+        }
         0x10 => {
             if let Some(raw) = slice.get(..8) {
-                Ok((
-                    u64::from_le_bytes([
-                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                    ])
-                    .to_string(),
-                    false,
-                ))
+                let value = u64::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ]);
+                Ok(DecodedValue {
+                    display: value.to_string(),
+                    is_null: false,
+                    structured: Some(Value::from(value)),
+                    truncated: false,
+                })
             } else if let Some(raw) = slice.get(..4) {
-                Ok((
-                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string(),
-                    false,
-                ))
+                let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                Ok(DecodedValue {
+                    display: value.to_string(),
+                    is_null: false,
+                    structured: Some(Value::from(u64::from(value))),
+                    truncated: false,
+                })
             } else {
                 Err("evtx: truncated Size value".to_string())
             }
@@ -404,16 +564,43 @@ fn decode_value_slice(slice: &[u8], type_id: u8) -> Result<(String, bool), Strin
             let filetime = u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]);
-            Ok((filetime_to_iso(filetime).unwrap_or_default(), false))
+            let display = filetime_to_iso(filetime).unwrap_or_default();
+            Ok(DecodedValue {
+                display: display.clone(),
+                is_null: false,
+                structured: Some(Value::String(display)),
+                truncated: false,
+            })
         }
-        0x12 => Ok((format_systemtime(slice).unwrap_or_default(), false)),
-        0x13 => Ok((format_sid(slice)?, false)),
+        0x12 => {
+            let display = format_systemtime(slice).unwrap_or_default();
+            Ok(DecodedValue {
+                display: display.clone(),
+                is_null: false,
+                structured: Some(Value::String(display)),
+                truncated: false,
+            })
+        }
+        0x13 => {
+            let display = format_sid(slice)?;
+            Ok(DecodedValue {
+                display: display.clone(),
+                is_null: false,
+                structured: Some(Value::String(display)),
+                truncated: false,
+            })
+        }
         0x14 => {
             let raw = slice
                 .get(..4)
                 .ok_or_else(|| "evtx: truncated HexInt32 value".to_string())?;
             let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            Ok((format!("0x{value:08x}"), false))
+            Ok(DecodedValue {
+                display: format!("0x{value:08x}"),
+                is_null: false,
+                structured: Some(Value::from(u64::from(value))),
+                truncated: false,
+            })
         }
         0x15 => {
             let raw = slice
@@ -422,10 +609,25 @@ fn decode_value_slice(slice: &[u8], type_id: u8) -> Result<(String, bool), Strin
             let value = u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]);
-            Ok((format!("0x{value:016x}"), false))
+            Ok(DecodedValue {
+                display: format!("0x{value:016x}"),
+                is_null: false,
+                structured: Some(Value::from(value)),
+                truncated: false,
+            })
         }
-        0x21 => Ok((String::new(), false)),
-        _ => Ok((binary_display(slice), false)),
+        0x21 => Ok(DecodedValue {
+            display: String::new(),
+            is_null: false,
+            structured: None,
+            truncated: false,
+        }),
+        _ => Ok(DecodedValue {
+            display: binary_display(slice),
+            is_null: false,
+            structured: None,
+            truncated: false,
+        }),
     }
 }
 
@@ -435,7 +637,7 @@ fn decode_variant(
     limit: usize,
     type_id: u8,
     size: Option<usize>,
-) -> Result<(String, usize, bool), String> {
+) -> Result<(DecodedValue, usize), String> {
     if let Some(length) = size {
         let end = pos
             .checked_add(length)
@@ -446,8 +648,8 @@ fn decode_variant(
         let slice = data
             .get(pos..end)
             .ok_or_else(|| "evtx: truncated variant".to_string())?;
-        let (display, is_null) = decode_value_slice(slice, type_id)?;
-        return Ok((display, length, is_null));
+        let decoded = decode_value_slice(slice, type_id)?;
+        return Ok((decoded, length));
     }
     match type_id {
         0x01 => {
@@ -469,7 +671,16 @@ fn decode_variant(
             let slice = data
                 .get(start..end)
                 .ok_or_else(|| "evtx: truncated WSTRING value".to_string())?;
-            Ok((decode_wstring(slice), 2 + byte_len, false))
+            let display = decode_wstring(slice);
+            Ok((
+                DecodedValue {
+                    display: display.clone(),
+                    is_null: false,
+                    structured: Some(Value::String(display)),
+                    truncated: false,
+                },
+                2 + byte_len,
+            ))
         }
         0x02 => {
             let count = usize::from(
@@ -487,7 +698,16 @@ fn decode_variant(
             let slice = data
                 .get(start..end)
                 .ok_or_else(|| "evtx: truncated STRING value".to_string())?;
-            Ok((decode_ansi(slice), 2 + count, false))
+            let display = decode_ansi(slice);
+            Ok((
+                DecodedValue {
+                    display: display.clone(),
+                    is_null: false,
+                    structured: Some(Value::String(display)),
+                    truncated: false,
+                },
+                2 + count,
+            ))
         }
         0x0e => {
             let count = read_u32(data, pos)
@@ -505,7 +725,15 @@ fn decode_variant(
             let slice = data
                 .get(start..end)
                 .ok_or_else(|| "evtx: truncated BINARY value".to_string())?;
-            Ok((binary_display(slice), 4 + count, false))
+            Ok((
+                DecodedValue {
+                    display: binary_display(slice),
+                    is_null: false,
+                    structured: None,
+                    truncated: false,
+                },
+                4 + count,
+            ))
         }
         0x13 => {
             let header = data
@@ -525,7 +753,16 @@ fn decode_variant(
             let slice = data
                 .get(pos..end)
                 .ok_or_else(|| "evtx: truncated SID value".to_string())?;
-            Ok((format_sid(slice)?, total, false))
+            let display = format_sid(slice)?;
+            Ok((
+                DecodedValue {
+                    display: display.clone(),
+                    is_null: false,
+                    structured: Some(Value::String(display)),
+                    truncated: false,
+                },
+                total,
+            ))
         }
         0x21 => Err("evtx: nested BinXML literal is not decoded".to_string()),
         other if other & 0x80 != 0 => Err("evtx: array literal requires a size".to_string()),
@@ -541,15 +778,18 @@ fn decode_variant(
             let slice = data
                 .get(pos..end)
                 .ok_or_else(|| "evtx: truncated BinXML value".to_string())?;
-            let (display, is_null) = decode_value_slice(slice, other)?;
-            Ok((display, width, is_null))
+            let decoded = decode_value_slice(slice, other)?;
+            Ok((decoded, width))
         }
     }
 }
 
+#[derive(Debug)]
 struct SubValue {
     display: String,
     is_null: bool,
+    structured: Option<Value>,
+    kind: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -558,6 +798,23 @@ struct XmlNode {
     attrs: Vec<(String, String)>,
     text: String,
     children: Vec<XmlNode>,
+    structured: Vec<(String, Value)>,
+}
+
+impl XmlNode {
+    fn structured_value(&self, kind: &str) -> Option<&Value> {
+        self.structured
+            .iter()
+            .find(|(name, _)| name == kind)
+            .map(|(_, value)| value)
+    }
+}
+
+#[derive(Default)]
+struct BinXmlBudget {
+    tokens: usize,
+    nodes: usize,
+    substitutions: usize,
 }
 
 fn parse_name_at(chunk: &[u8], offset: usize) -> Result<String, String> {
@@ -593,25 +850,37 @@ struct TokenDecoder<'a> {
     subs: &'a [SubValue],
     pos: usize,
     end: usize,
-    tokens: usize,
-    nodes: usize,
+    budget: &'a mut BinXmlBudget,
     strings_truncated: bool,
     stack: Vec<XmlNode>,
     roots: Vec<XmlNode>,
 }
 
 impl<'a> TokenDecoder<'a> {
-    fn new(chunk: &'a [u8], start: usize, end: usize, subs: &'a [SubValue]) -> Self {
+    fn new(
+        chunk: &'a [u8],
+        start: usize,
+        end: usize,
+        subs: &'a [SubValue],
+        budget: &'a mut BinXmlBudget,
+    ) -> Self {
         Self {
             chunk,
             subs,
             pos: start,
             end,
-            tokens: 0,
-            nodes: 0,
+            budget,
             strings_truncated: false,
             stack: Vec::new(),
             roots: Vec::new(),
+        }
+    }
+
+    fn record_structured(&mut self, kind: &str, value: Value) {
+        if let Some(node) = self.stack.last_mut()
+            && !node.structured.iter().any(|(name, _)| name == kind)
+        {
+            node.structured.push((kind.to_string(), value));
         }
     }
 
@@ -708,16 +977,17 @@ impl<'a> TokenDecoder<'a> {
         if self.stack.len() >= MAX_XML_DEPTH {
             return Err("evtx: BinXML nesting exceeds limit".to_string());
         }
-        if self.nodes >= MAX_XML_NODES {
+        if self.budget.nodes >= MAX_XML_NODES {
             return Err("evtx: BinXML node count exceeds limit".to_string());
         }
-        self.nodes += 1;
+        self.budget.nodes += 1;
         self.pos = new_pos;
         self.stack.push(XmlNode {
             name,
             attrs: Vec::new(),
             text: String::new(),
             children: Vec::new(),
+            structured: Vec::new(),
         });
         Ok(())
     }
@@ -735,13 +1005,16 @@ impl<'a> TokenDecoder<'a> {
                     .chunk
                     .get(token_pos + 1)
                     .ok_or_else(|| "evtx: truncated BinXML value type".to_string())?;
-                let (display, consumed, _) =
+                let (decoded, consumed) =
                     decode_variant(self.chunk, token_pos + 2, self.end, type_id, None)?;
                 self.pos = token_pos
                     .checked_add(2)
                     .and_then(|value| value.checked_add(consumed))
                     .ok_or_else(|| "evtx: BinXML value offset overflow".to_string())?;
-                let (text, truncated) = truncate_string(display, MAX_STRING_CHARS);
+                if decoded.truncated {
+                    self.strings_truncated = true;
+                }
+                let (text, truncated) = truncate_string(decoded.display, MAX_STRING_CHARS);
                 if truncated {
                     self.strings_truncated = true;
                 }
@@ -847,8 +1120,8 @@ impl<'a> TokenDecoder<'a> {
 
     fn decode(mut self) -> Result<(Option<XmlNode>, bool), String> {
         while self.pos < self.end {
-            self.tokens += 1;
-            if self.tokens > MAX_BINXML_TOKENS {
+            self.budget.tokens += 1;
+            if self.budget.tokens > MAX_BINXML_TOKENS {
                 return Err("evtx: BinXML token count exceeds limit".to_string());
             }
             let token = *self
@@ -881,7 +1154,7 @@ impl<'a> TokenDecoder<'a> {
                         .chunk
                         .get(self.pos + 1)
                         .ok_or_else(|| "evtx: truncated BinXML value type".to_string())?;
-                    let (display, consumed, _) =
+                    let (decoded, consumed) =
                         decode_variant(self.chunk, self.pos + 2, self.end, type_id, None)?;
                     self.pos = self
                         .pos
@@ -889,7 +1162,15 @@ impl<'a> TokenDecoder<'a> {
                         .and_then(|value| value.checked_add(consumed))
                         .filter(|&end| end <= self.end)
                         .ok_or_else(|| "evtx: BinXML value exceeds template".to_string())?;
-                    let (text, truncated) = truncate_string(display, MAX_STRING_CHARS);
+                    if decoded.truncated {
+                        self.strings_truncated = true;
+                    }
+                    if type_id & 0x80 != 0
+                        && let Some(structured) = decoded.structured.clone()
+                    {
+                        self.record_structured("array", structured);
+                    }
+                    let (text, truncated) = truncate_string(decoded.display, MAX_STRING_CHARS);
                     if truncated {
                         self.strings_truncated = true;
                     }
@@ -948,6 +1229,11 @@ impl<'a> TokenDecoder<'a> {
                     {
                         let display = sub.display.clone();
                         self.append_text(&display);
+                        if let Some(kind) = sub.kind
+                            && let Some(structured) = sub.structured.clone()
+                        {
+                            self.record_structured(kind, structured);
+                        }
                     }
                 }
                 _ => {
@@ -966,6 +1252,7 @@ impl<'a> TokenDecoder<'a> {
                 attrs: Vec::new(),
                 text: String::new(),
                 children: std::mem::take(&mut self.roots),
+                structured: Vec::new(),
             }),
         };
         Ok((root, self.strings_truncated))
@@ -983,12 +1270,139 @@ fn entity_text(name: &str) -> &'static str {
     }
 }
 
+fn collect_namespaces(node: &XmlNode, out: &mut BTreeMap<String, String>) {
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        for (key, value) in &current.attrs {
+            if key.eq_ignore_ascii_case("xmlns") {
+                out.entry(String::new()).or_insert_with(|| value.clone());
+            } else if key
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xmlns:"))
+                && key.len() > 6
+            {
+                let prefix = &key[6..];
+                out.entry(prefix.to_string())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        for child in &current.children {
+            stack.push(child);
+        }
+    }
+}
+
+fn namespace_json(root: &XmlNode) -> (Value, Value) {
+    let mut declarations = BTreeMap::new();
+    collect_namespaces(root, &mut declarations);
+    let mut namespaces = Map::new();
+    let mut declaration_list = Vec::new();
+    for (prefix, uri) in &declarations {
+        let attribute = if prefix.is_empty() {
+            "xmlns".to_string()
+        } else {
+            format!("xmlns:{prefix}")
+        };
+        namespaces.insert(attribute, Value::String(uri.clone()));
+        declaration_list.push(json!({
+            "prefix": prefix,
+            "uri": uri,
+        }));
+    }
+    (Value::Object(namespaces), Value::Array(declaration_list))
+}
+
+fn push_xml_limited(out: &mut String, text: &str, remaining: &mut usize, truncated: &mut bool) {
+    for ch in text.chars() {
+        if *remaining == 0 {
+            *truncated = true;
+            break;
+        }
+        out.push(ch);
+        *remaining -= 1;
+    }
+}
+
+fn push_xml_escaped(
+    out: &mut String,
+    text: &str,
+    remaining: &mut usize,
+    truncated: &mut bool,
+    attribute: bool,
+) {
+    for ch in text.chars() {
+        if *remaining == 0 {
+            *truncated = true;
+            break;
+        }
+        match ch {
+            '&' => push_xml_limited(out, "&amp;", remaining, truncated),
+            '<' => push_xml_limited(out, "&lt;", remaining, truncated),
+            '>' => push_xml_limited(out, "&gt;", remaining, truncated),
+            '"' if attribute => push_xml_limited(out, "&quot;", remaining, truncated),
+            '\'' if attribute => push_xml_limited(out, "&apos;", remaining, truncated),
+            other => push_xml_limited(out, &other.to_string(), remaining, truncated),
+        }
+        if *remaining == 0 {
+            *truncated = true;
+            break;
+        }
+    }
+}
+
+fn render_xml_into(node: &XmlNode, out: &mut String, remaining: &mut usize, truncated: &mut bool) {
+    if node.name == "#document" {
+        for child in &node.children {
+            render_xml_into(child, out, remaining, truncated);
+            if *remaining == 0 {
+                *truncated = true;
+                break;
+            }
+        }
+        return;
+    }
+    push_xml_limited(out, "<", remaining, truncated);
+    push_xml_limited(out, &node.name, remaining, truncated);
+    for (key, value) in &node.attrs {
+        push_xml_limited(out, " ", remaining, truncated);
+        push_xml_limited(out, key, remaining, truncated);
+        push_xml_limited(out, "=\"", remaining, truncated);
+        push_xml_escaped(out, value, remaining, truncated, true);
+        push_xml_limited(out, "\"", remaining, truncated);
+    }
+    if node.children.is_empty() && node.text.is_empty() {
+        push_xml_limited(out, "/>", remaining, truncated);
+        return;
+    }
+    push_xml_limited(out, ">", remaining, truncated);
+    push_xml_escaped(out, &node.text, remaining, truncated, false);
+    for child in &node.children {
+        render_xml_into(child, out, remaining, truncated);
+    }
+    push_xml_limited(out, "</", remaining, truncated);
+    push_xml_limited(out, &node.name, remaining, truncated);
+    push_xml_limited(out, ">", remaining, truncated);
+}
+
+fn render_xml_node(node: &XmlNode, max_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    let mut truncated = false;
+    render_xml_into(node, &mut out, &mut remaining, &mut truncated);
+    (out, truncated)
+}
+
 fn parse_substitutions(
     chunk: &[u8],
     start: usize,
     end: usize,
+    depth: usize,
+    budget: &mut BinXmlBudget,
     strings_truncated: &mut bool,
 ) -> Result<Vec<SubValue>, String> {
+    if depth > MAX_NESTED_BINXML_DEPTH {
+        return Err("evtx: nested BinXML depth exceeds limit".to_string());
+    }
     let header_end = start
         .checked_add(4)
         .filter(|&value| value <= end)
@@ -996,6 +1410,13 @@ fn parse_substitutions(
     let count = read_u32(chunk, start)
         .ok_or_else(|| "evtx: truncated substitution count".to_string())? as usize;
     if count > MAX_SUBSTITUTIONS {
+        return Err("evtx: substitution count exceeds limit".to_string());
+    }
+    budget.substitutions = budget
+        .substitutions
+        .checked_add(count)
+        .ok_or_else(|| "evtx: substitution count overflow".to_string())?;
+    if budget.substitutions > MAX_SUBSTITUTIONS {
         return Err("evtx: substitution count exceeds limit".to_string());
     }
     let descriptors_end = header_end
@@ -1020,15 +1441,55 @@ fn parse_substitutions(
             .checked_add(size)
             .filter(|&value| value <= end)
             .ok_or_else(|| "evtx: substitution value exceeds record".to_string())?;
-        let slice = chunk
-            .get(position..value_end)
-            .ok_or_else(|| "evtx: truncated substitution value".to_string())?;
-        let (display, is_null) = decode_value_slice(slice, type_id)?;
-        let (display, truncated) = truncate_string(display, MAX_STRING_CHARS);
-        if truncated {
-            *strings_truncated = true;
+        if type_id == 0x21 {
+            let (nested_root, nested_template_guid) = decode_binxml_fragment(
+                chunk,
+                position,
+                value_end,
+                depth + 1,
+                budget,
+                strings_truncated,
+            )?;
+            let (xml, render_truncated) = render_xml_node(&nested_root, MAX_STRING_CHARS);
+            if render_truncated {
+                *strings_truncated = true;
+            }
+            let (namespaces, declarations) = namespace_json(&nested_root);
+            let structured = json!({
+                "kind": "binxml",
+                "xml": xml.clone(),
+                "namespaces": namespaces,
+                "namespace_declarations": declarations,
+                "template_guid": nested_template_guid.map(Value::String).unwrap_or(Value::Null),
+            });
+            substitutions.push(SubValue {
+                display: xml,
+                is_null: false,
+                structured: Some(structured),
+                kind: Some("binxml"),
+            });
+        } else {
+            let slice = chunk
+                .get(position..value_end)
+                .ok_or_else(|| "evtx: truncated substitution value".to_string())?;
+            let decoded = decode_value_slice(slice, type_id)?;
+            if decoded.truncated {
+                *strings_truncated = true;
+            }
+            let (display, truncated) = truncate_string(decoded.display, MAX_STRING_CHARS);
+            if truncated {
+                *strings_truncated = true;
+            }
+            let is_array = type_id & 0x80 != 0;
+            let structured = if is_array { decoded.structured } else { None };
+            let kind = if is_array { Some("array") } else { None };
+            substitutions.push(SubValue {
+                display,
+                is_null: decoded.is_null,
+                structured,
+                kind,
+            });
         }
-        substitutions.push(SubValue { display, is_null });
         position = value_end;
     }
     Ok(substitutions)
@@ -1208,6 +1669,16 @@ fn extra_attributes(node: &XmlNode, exclude: &str) -> Option<Map<String, Value>>
     if attrs.is_empty() { None } else { Some(attrs) }
 }
 
+fn insert_structured_node_fields(item: &mut Map<String, Value>, node: &XmlNode) {
+    if let Some(array) = node.structured_value("array") {
+        item.insert("value_array".to_string(), array.clone());
+        item.insert("is_array".to_string(), Value::Bool(true));
+    }
+    if let Some(binxml) = node.structured_value("binxml") {
+        item.insert("nested_binxml".to_string(), binxml.clone());
+    }
+}
+
 fn extract_event_data(event: &XmlNode, strings_truncated: &mut bool) -> Vec<Value> {
     let mut items = Vec::new();
     let Some(container) = child_ci(event, "EventData") else {
@@ -1234,6 +1705,7 @@ fn extract_event_data(event: &XmlNode, strings_truncated: &mut bool) -> Vec<Valu
         let mut item = Map::new();
         item.insert("name".to_string(), Value::String(name));
         item.insert("value".to_string(), Value::String(value));
+        insert_structured_node_fields(&mut item, child);
         if let Some(attrs) = extra_attributes(child, "Name") {
             item.insert("attributes".to_string(), Value::Object(attrs));
         }
@@ -1270,6 +1742,7 @@ fn extract_user_data(event: &XmlNode, strings_truncated: &mut bool) -> Vec<Value
             let mut item = Map::new();
             item.insert("name".to_string(), Value::String(name));
             item.insert("value".to_string(), Value::String(value));
+            insert_structured_node_fields(&mut item, node);
             if let Some(attrs) = extra_attributes(node, "") {
                 item.insert("attributes".to_string(), Value::Object(attrs));
             }
@@ -1289,45 +1762,45 @@ struct RecordExtract {
     event_data: Vec<Value>,
     user_data: Vec<Value>,
     template_guid: Option<String>,
+    namespaces: Map<String, Value>,
+    namespace_declarations: Vec<Value>,
     strings_truncated: bool,
 }
 
-fn extract_record(
+fn decode_binxml_fragment(
     chunk: &[u8],
-    record_offset: usize,
-    record_size: usize,
-) -> Result<RecordExtract, String> {
-    let binxml_start = record_offset
-        .checked_add(24)
-        .ok_or_else(|| "evtx: record offset overflow".to_string())?;
-    let binxml_end = record_offset
-        .checked_add(record_size)
-        .and_then(|value| value.checked_sub(4))
-        .ok_or_else(|| "evtx: record size overflow".to_string())?;
-    if binxml_start >= binxml_end || binxml_end > chunk.len() {
+    start: usize,
+    end: usize,
+    depth: usize,
+    budget: &mut BinXmlBudget,
+    strings_truncated: &mut bool,
+) -> Result<(XmlNode, Option<String>), String> {
+    if depth > MAX_NESTED_BINXML_DEPTH {
+        return Err("evtx: nested BinXML depth exceeds limit".to_string());
+    }
+    if start >= end || end > chunk.len() {
         return Err("evtx: empty or truncated BinXML payload".to_string());
     }
-    let mut strings_truncated = false;
     let mut template_guid = None;
     let mut substitutions = Vec::new();
-    let mut token_start = binxml_start;
-    let mut token_end = binxml_end;
-    let mut header_pos = binxml_start;
+    let mut token_start = start;
+    let mut token_end = end;
+    let mut header_pos = start;
     if chunk.get(header_pos).map(|byte| byte & 0x0F) == Some(0x0F) {
         header_pos = header_pos
             .checked_add(4)
-            .filter(|&value| value <= binxml_end)
+            .filter(|&value| value <= end)
             .ok_or_else(|| "evtx: truncated BinXML fragment header".to_string())?;
+    }
+    if header_pos >= end {
+        return Err("evtx: truncated BinXML token".to_string());
     }
     let first_token = *chunk
         .get(header_pos)
         .ok_or_else(|| "evtx: truncated BinXML token".to_string())?;
     if first_token & 0x0F == 0x0C {
         let instance_pos = header_pos;
-        if instance_pos
-            .checked_add(10)
-            .is_none_or(|end| end > binxml_end)
-        {
+        if instance_pos.checked_add(10).is_none_or(|value| value > end) {
             return Err("evtx: truncated template instance".to_string());
         }
         let template_offset = read_u32(chunk, instance_pos + 6)
@@ -1357,35 +1830,80 @@ fn extract_record(
                 .checked_add(10)
                 .and_then(|value| value.checked_add(24))
                 .and_then(|value| value.checked_add(data_length))
-                .filter(|&value| value <= binxml_end)
+                .filter(|&value| value <= end)
                 .ok_or_else(|| "evtx: resident template exceeds record".to_string())?
         } else {
             instance_pos
                 .checked_add(10)
                 .ok_or_else(|| "evtx: template instance offset overflow".to_string())?
         };
-        substitutions =
-            parse_substitutions(chunk, substitutions_pos, binxml_end, &mut strings_truncated)?;
+        substitutions = parse_substitutions(
+            chunk,
+            substitutions_pos,
+            end,
+            depth,
+            budget,
+            strings_truncated,
+        )?;
         token_start = template_start;
         token_end = template_end;
     }
-    let decoder = TokenDecoder::new(chunk, token_start, token_end, &substitutions);
-    let (root, decoded_truncated) = decoder.decode()?;
-    if decoded_truncated {
-        strings_truncated = true;
-    }
-    let Some(root) = root else {
-        return Err("evtx: empty BinXML document".to_string());
+    let (root, decoded_truncated) = {
+        let decoder = TokenDecoder::new(chunk, token_start, token_end, &substitutions, budget);
+        decoder.decode()?
     };
+    if decoded_truncated {
+        *strings_truncated = true;
+    }
+    let root = root.ok_or_else(|| "evtx: empty BinXML document".to_string())?;
+    Ok((root, template_guid))
+}
+
+fn extract_record(
+    chunk: &[u8],
+    record_offset: usize,
+    record_size: usize,
+) -> Result<RecordExtract, String> {
+    let binxml_start = record_offset
+        .checked_add(24)
+        .ok_or_else(|| "evtx: record offset overflow".to_string())?;
+    let binxml_end = record_offset
+        .checked_add(record_size)
+        .and_then(|value| value.checked_sub(4))
+        .ok_or_else(|| "evtx: record size overflow".to_string())?;
+    if binxml_start >= binxml_end || binxml_end > chunk.len() {
+        return Err("evtx: empty or truncated BinXML payload".to_string());
+    }
+    let mut strings_truncated = false;
+    let mut budget = BinXmlBudget::default();
+    let (root, template_guid) = decode_binxml_fragment(
+        chunk,
+        binxml_start,
+        binxml_end,
+        0,
+        &mut budget,
+        &mut strings_truncated,
+    )?;
     let event = find_event(&root).unwrap_or(&root);
     let system = extract_system(event, &mut strings_truncated);
     let event_data = extract_event_data(event, &mut strings_truncated);
     let user_data = extract_user_data(event, &mut strings_truncated);
+    let (namespaces_value, declarations_value) = namespace_json(&root);
+    let namespaces = match namespaces_value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let namespace_declarations = match declarations_value {
+        Value::Array(list) => list,
+        _ => Vec::new(),
+    };
     Ok(RecordExtract {
         system,
         event_data,
         user_data,
         template_guid,
+        namespaces,
+        namespace_declarations,
         strings_truncated,
     })
 }
@@ -1569,6 +2087,14 @@ fn parse_evtx(bytes: &[u8]) -> Result<Value, String> {
                         event.insert("event_data".to_string(), Value::Array(extracted.event_data));
                         event.insert("user_data".to_string(), Value::Array(extracted.user_data));
                         event.insert(
+                            "namespaces".to_string(),
+                            Value::Object(extracted.namespaces),
+                        );
+                        event.insert(
+                            "namespace_declarations".to_string(),
+                            Value::Array(extracted.namespace_declarations),
+                        );
+                        event.insert(
                             "template_guid".to_string(),
                             extracted
                                 .template_guid
@@ -1591,6 +2117,11 @@ fn parse_evtx(bytes: &[u8]) -> Result<Value, String> {
                         event.insert("system".to_string(), Value::Object(Map::new()));
                         event.insert("event_data".to_string(), Value::Array(Vec::new()));
                         event.insert("user_data".to_string(), Value::Array(Vec::new()));
+                        event.insert("namespaces".to_string(), Value::Object(Map::new()));
+                        event.insert(
+                            "namespace_declarations".to_string(),
+                            Value::Array(Vec::new()),
+                        );
                         event.insert("template_guid".to_string(), Value::Null);
                         event.insert("binxml_sha256".to_string(), Value::String(digest));
                         event.insert("decode_error".to_string(), Value::String(error));
@@ -1659,8 +2190,8 @@ fn parse_evtx(bytes: &[u8]) -> Result<Value, String> {
             "truncated": truncated || events_truncated,
         },
         "limitations": {
-            "binxml": "common template/fragment BinXML tokens and substitutions are decoded; nested BinXML substitutions, namespaces and full XML text are not reproduced",
-            "arrays": "array substitutions are flattened into newline/semicolon separated text",
+            "binxml": "common template/fragment BinXML tokens, nested BinXML substitutions and namespace declarations are decoded with bounded depth/token caps",
+            "arrays": "array substitutions keep flattened text and expose structured value_array fields",
             "property_rendering": "message/provider metadata are not decoded; only event record fields are compared",
         },
     }))

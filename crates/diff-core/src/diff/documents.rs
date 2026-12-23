@@ -1212,8 +1212,18 @@ fn relationship_id(event: &BytesStart<'_>) -> std::result::Result<Option<String>
     Ok(None)
 }
 
-/// Parses an OPC relationships part into `(id, type, target)` tuples.
-fn relationships(xml: &str) -> std::result::Result<Vec<(String, String, String)>, String> {
+const MAX_RELATIONSHIPS: usize = 16_384;
+
+#[derive(Debug, Clone)]
+struct Relationship {
+    id: String,
+    kind: String,
+    target: String,
+    external: bool,
+}
+
+/// Parses an OPC relationships part including external hyperlink targets.
+fn relationships_full(xml: &str) -> std::result::Result<Vec<Relationship>, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut rels = Vec::new();
@@ -1222,6 +1232,9 @@ fn relationships(xml: &str) -> std::result::Result<Vec<(String, String, String)>
             Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
                 if event.local_name().as_ref() != "Relationship" {
                     continue;
+                }
+                if rels.len() >= MAX_RELATIONSHIPS {
+                    break;
                 }
                 let mut id = String::new();
                 let mut kind = String::new();
@@ -1241,8 +1254,13 @@ fn relationships(xml: &str) -> std::result::Result<Vec<(String, String, String)>
                         _ => {}
                     }
                 }
-                if !id.is_empty() && !target.is_empty() && !external {
-                    rels.push((id, kind, target));
+                if !id.is_empty() && !target.is_empty() {
+                    rels.push(Relationship {
+                        id,
+                        kind,
+                        target,
+                        external,
+                    });
                 }
             }
             Ok(Event::Eof) => break,
@@ -1251,6 +1269,16 @@ fn relationships(xml: &str) -> std::result::Result<Vec<(String, String, String)>
         }
     }
     Ok(rels)
+}
+
+/// Parses an OPC relationships part into `(id, type, target)` tuples, keeping
+/// the historical internal-only behavior.
+fn relationships(xml: &str) -> std::result::Result<Vec<(String, String, String)>, String> {
+    Ok(relationships_full(xml)?
+        .into_iter()
+        .filter(|relationship| !relationship.external)
+        .map(|relationship| (relationship.id, relationship.kind, relationship.target))
+        .collect())
 }
 
 #[derive(Debug, Default)]
@@ -1493,6 +1521,13 @@ const PDF_MAX_FORM_DEPTH: usize = 8;
 const PDF_MAX_PAGE_OPERATIONS: usize = 2_000_000;
 const PDF_MAX_PAGES: usize = 10_000;
 const PDF_MAX_OPERAND_DEPTH: usize = 32;
+const PDF_MAX_XMP_BYTES: usize = 512 * 1024;
+const PDF_MAX_XMP_FIELDS: usize = 512;
+const PDF_MAX_XMP_DEPTH: usize = 64;
+const PDF_MAX_METADATA_VALUE_CHARS: usize = 4096;
+const PDF_MAX_DESCRIPTOR_CHARS: usize = 2048;
+const PDF_MAX_FONTS: usize = 1024;
+const PDF_MAX_FONT_XOBJECTS: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 struct PdfMatrix {
@@ -2481,6 +2516,567 @@ impl<'a> PdfPageWalker<'a> {
     }
 }
 
+fn pdf_xmp_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return encoding_rs::UTF_16BE.decode(rest).0.into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return encoding_rs::UTF_16LE.decode(rest).0.into_owned();
+    }
+    String::from_utf8_lossy(bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string()
+}
+
+fn append_xmp_value(
+    values: &mut BTreeMap<String, String>,
+    key: &str,
+    value: &str,
+    truncated: &mut bool,
+) {
+    let value = value.trim();
+    if value.is_empty() || key.is_empty() {
+        return;
+    }
+    if values.len() >= PDF_MAX_XMP_FIELDS && !values.contains_key(key) {
+        *truncated = true;
+        return;
+    }
+    let entry = values.entry(key.to_string()).or_default();
+    if !entry.is_empty() && bounded_push_chars(entry, " | ", PDF_MAX_METADATA_VALUE_CHARS) {
+        *truncated = true;
+    }
+    if bounded_push_chars(entry, value, PDF_MAX_METADATA_VALUE_CHARS) {
+        *truncated = true;
+    }
+}
+
+fn flush_xmp_pending(
+    values: &mut BTreeMap<String, String>,
+    pending: &mut Option<(String, String, usize)>,
+    truncated: &mut bool,
+) {
+    let Some((key, text, _)) = pending.take() else {
+        return;
+    };
+    let text = text.trim();
+    if text.is_empty() || key.is_empty() {
+        return;
+    }
+    if values.len() >= PDF_MAX_XMP_FIELDS && !values.contains_key(&key) {
+        *truncated = true;
+        return;
+    }
+    let entry = values.entry(key).or_default();
+    if !entry.is_empty() && bounded_push_chars(entry, " | ", PDF_MAX_METADATA_VALUE_CHARS) {
+        *truncated = true;
+    }
+    if bounded_push_chars(entry, text, PDF_MAX_METADATA_VALUE_CHARS) {
+        *truncated = true;
+    }
+}
+
+fn append_xmp_pending_text(
+    stack: &[String],
+    pending: &mut Option<(String, String, usize)>,
+    values: &mut BTreeMap<String, String>,
+    value: &str,
+    truncated: &mut bool,
+) {
+    let Some((stack_index, key)) = stack
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, name)| !is_xmp_structural(name))
+    else {
+        return;
+    };
+    if pending
+        .as_ref()
+        .is_some_and(|(pending_key, _, _)| pending_key != key)
+    {
+        flush_xmp_pending(values, pending, truncated);
+    }
+    if pending.is_none() {
+        *pending = Some((key.clone(), String::new(), stack_index + 1));
+    }
+    if let Some((_, buffer, _)) = pending.as_mut()
+        && bounded_push_chars(buffer, value, PDF_MAX_METADATA_VALUE_CHARS)
+    {
+        *truncated = true;
+    }
+}
+
+fn is_xmp_structural(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "xmpmeta" | "rdf" | "description" | "alt" | "seq" | "bag" | "li" | "order" | "langalt"
+    )
+}
+
+fn parse_pdf_xmp_xml(xml: &str) -> std::result::Result<(BTreeMap<String, String>, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<String> = Vec::new();
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut pending: Option<(String, String, usize)> = None;
+    let mut truncated = false;
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
+                }
+                if depth > PDF_MAX_XMP_DEPTH {
+                    truncated = true;
+                    skip_until = Some(depth);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref().to_string();
+                if local.eq_ignore_ascii_case("Description") {
+                    for attribute in event.attributes().with_checks(false) {
+                        let attribute = attribute.map_err(|error| error.to_string())?;
+                        let raw_key = attribute.key.as_ref().to_string();
+                        if raw_key.starts_with("xmlns") || raw_key.starts_with("xml:") {
+                            continue;
+                        }
+                        let key = attribute.key.local_name().as_ref().to_string();
+                        if key.is_empty()
+                            || key.eq_ignore_ascii_case("about")
+                            || key.eq_ignore_ascii_case("parseType")
+                            || key.eq_ignore_ascii_case("lang")
+                            || key.eq_ignore_ascii_case("base")
+                            || key.eq_ignore_ascii_case("space")
+                        {
+                            continue;
+                        }
+                        let value = attribute
+                            .normalized_value(XmlVersion::Implicit1_0)
+                            .map_err(|error| error.to_string())?;
+                        append_xmp_value(&mut values, &key, &value, &mut truncated);
+                    }
+                }
+                if stack.len() < PDF_MAX_XMP_DEPTH {
+                    stack.push(local);
+                } else {
+                    truncated = true;
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref().to_string();
+                if local.eq_ignore_ascii_case("Description") {
+                    for attribute in event.attributes().with_checks(false) {
+                        let attribute = attribute.map_err(|error| error.to_string())?;
+                        let raw_key = attribute.key.as_ref().to_string();
+                        if raw_key.starts_with("xmlns") || raw_key.starts_with("xml:") {
+                            continue;
+                        }
+                        let key = attribute.key.local_name().as_ref().to_string();
+                        if key.is_empty()
+                            || key.eq_ignore_ascii_case("about")
+                            || key.eq_ignore_ascii_case("parseType")
+                            || key.eq_ignore_ascii_case("lang")
+                            || key.eq_ignore_ascii_case("base")
+                            || key.eq_ignore_ascii_case("space")
+                        {
+                            continue;
+                        }
+                        let value = attribute
+                            .normalized_value(XmlVersion::Implicit1_0)
+                            .map_err(|error| error.to_string())?;
+                        append_xmp_value(&mut values, &key, &value, &mut truncated);
+                    }
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if skip_until.is_none() {
+                    let value = event.xml_content(XmlVersion::Implicit1_0);
+                    append_xmp_pending_text(
+                        &stack,
+                        &mut pending,
+                        &mut values,
+                        &value,
+                        &mut truncated,
+                    );
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if skip_until.is_none() {
+                    append_xmp_pending_text(
+                        &stack,
+                        &mut pending,
+                        &mut values,
+                        event.as_ref(),
+                        &mut truncated,
+                    );
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if skip_until.is_none() {
+                    let value = ofd_reference_text(&event);
+                    append_xmp_pending_text(
+                        &stack,
+                        &mut pending,
+                        &mut values,
+                        &value,
+                        &mut truncated,
+                    );
+                }
+            }
+            Ok(Event::End(event)) => {
+                if let Some(at) = skip_until {
+                    if at == depth {
+                        skip_until = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if stack.len() >= depth {
+                    stack.pop();
+                }
+                if local == "li"
+                    || pending
+                        .as_ref()
+                        .is_some_and(|(_, _, key_depth)| stack.len() < *key_depth)
+                {
+                    flush_xmp_pending(&mut values, &mut pending, &mut truncated);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    flush_xmp_pending(&mut values, &mut pending, &mut truncated);
+    Ok((values, truncated))
+}
+
+fn pdf_xmp_metadata(
+    document: &lopdf::Document,
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let Some(root) = document.trailer.get(b"Root").ok() else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok((_, root_object)) = document.dereference(root) else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok(catalog) = root_object.as_dict() else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok(metadata) = catalog.get(b"Metadata") else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok((_, metadata_object)) = document.dereference(metadata) else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok(stream) = metadata_object.as_stream() else {
+        return Ok(BTreeMap::new());
+    };
+    let Ok(bytes) = stream.get_plain_content_with_limit(PDF_MAX_XMP_BYTES) else {
+        return Ok(BTreeMap::new());
+    };
+    let text = pdf_xmp_text(&bytes);
+    let (values, truncated) =
+        parse_pdf_xmp_xml(&text).map_err(|error| format!("PDF XMP metadata: {error}"))?;
+    let mut metadata = BTreeMap::new();
+    for (key, value) in values {
+        metadata.insert(format!("xmp/{key}"), value);
+    }
+    if truncated {
+        metadata.insert("xmp/truncated".to_string(), "true".to_string());
+    }
+    Ok(metadata)
+}
+
+fn pdf_object_display(document: &lopdf::Document, object: &lopdf::Object) -> Option<String> {
+    let (_, resolved) = document.dereference(object).ok()?;
+    if let Ok(bytes) = resolved.as_str() {
+        return Some(decode_pdf_string(bytes));
+    }
+    if let Ok(name) = resolved.as_name() {
+        return Some(String::from_utf8_lossy(name).into_owned());
+    }
+    if let Ok(value) = resolved.as_i64() {
+        return Some(value.to_string());
+    }
+    if let Ok(value) = resolved.as_float() {
+        return Some(format_ppt_measure(value as f64));
+    }
+    None
+}
+
+fn pdf_dict_display(
+    document: &lopdf::Document,
+    dictionary: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<String> {
+    let object = dictionary.get(key).ok()?;
+    pdf_object_display(document, object)
+}
+
+fn pdf_dict_name(
+    document: &lopdf::Document,
+    dictionary: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<String> {
+    let object = dictionary.get_deref(key, document).ok()?;
+    let name = object.as_name().ok()?;
+    Some(bounded_string(&String::from_utf8_lossy(name), 256))
+}
+
+fn pdf_font_encoding(document: &lopdf::Document, font: &lopdf::Dictionary) -> Option<String> {
+    let object = font.get_deref(b"Encoding", document).ok()?;
+    if let Ok(name) = object.as_name() {
+        return Some(bounded_string(&String::from_utf8_lossy(name), 128));
+    }
+    if let Ok(dictionary) = object.as_dict() {
+        if let Some(base) = pdf_dict_name(document, dictionary, b"BaseEncoding") {
+            return Some(base);
+        }
+        return Some("custom".to_string());
+    }
+    None
+}
+
+fn pdf_font_descriptor<'a>(
+    document: &'a lopdf::Document,
+    font: &'a lopdf::Dictionary,
+) -> Option<&'a lopdf::Dictionary> {
+    let is_type0 = font
+        .get(b"Subtype")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .is_some_and(|name| name == b"Type0");
+    if is_type0
+        && let Ok(descendants) = font.get_deref(b"DescendantFonts", document)
+        && let Ok(array) = descendants.as_array()
+        && let Some(first) = array.first()
+        && let Some(descendant) = pdf_resolve_dict(document, first)
+        && let Ok(descriptor) = descendant.get(b"FontDescriptor")
+        && let Some(dictionary) = pdf_resolve_dict(document, descriptor)
+    {
+        return Some(dictionary);
+    }
+    font.get(b"FontDescriptor")
+        .ok()
+        .and_then(|object| pdf_resolve_dict(document, object))
+}
+
+struct PdfFontDescriptorInfo {
+    summary: String,
+    embedded: bool,
+}
+
+fn pdf_font_descriptor_info(
+    document: &lopdf::Document,
+    descriptor: &lopdf::Dictionary,
+    font: &lopdf::Dictionary,
+) -> PdfFontDescriptorInfo {
+    let mut parts = Vec::new();
+    for (key, label) in [
+        (b"FontName".as_slice(), "name"),
+        (b"FontFamily".as_slice(), "family"),
+        (b"FontStretch".as_slice(), "stretch"),
+        (b"FontWeight".as_slice(), "weight"),
+        (b"Flags".as_slice(), "flags"),
+        (b"ItalicAngle".as_slice(), "italic-angle"),
+        (b"Ascent".as_slice(), "ascent"),
+        (b"Descent".as_slice(), "descent"),
+        (b"CapHeight".as_slice(), "cap-height"),
+        (b"XHeight".as_slice(), "x-height"),
+        (b"StemV".as_slice(), "stem-v"),
+    ] {
+        if let Some(value) = pdf_dict_display(document, descriptor, key) {
+            parts.push(format!("{label}:{}", bounded_string(&value, 128)));
+        }
+    }
+    let font_file = ["FontFile", "FontFile2", "FontFile3"]
+        .into_iter()
+        .find(|key| descriptor.get(key.as_bytes()).is_ok());
+    if let Some(key) = font_file {
+        parts.push(format!("embedded:{key}"));
+    }
+    let type3_embedded = font.get(b"CharProcs").is_ok();
+    if type3_embedded {
+        parts.push("embedded:CharProcs".to_string());
+    }
+    PdfFontDescriptorInfo {
+        summary: bounded_string(&parts.join(";"), PDF_MAX_DESCRIPTOR_CHARS),
+        embedded: font_file.is_some() || type3_embedded,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PdfFontInfo {
+    name: String,
+    subtype: Option<String>,
+    encoding: Option<String>,
+    descriptor: Option<String>,
+    embedded: bool,
+    has_to_unicode: bool,
+}
+
+fn pdf_font_info(
+    document: &lopdf::Document,
+    font: &lopdf::Dictionary,
+    resource_name: &str,
+) -> PdfFontInfo {
+    let descriptor = pdf_font_descriptor(document, font);
+    let descriptor_info =
+        descriptor.map(|descriptor| pdf_font_descriptor_info(document, descriptor, font));
+    let name = pdf_dict_name(document, font, b"BaseFont")
+        .or_else(|| {
+            descriptor.and_then(|descriptor| pdf_dict_name(document, descriptor, b"FontName"))
+        })
+        .unwrap_or_else(|| resource_name.to_string());
+    let embedded = descriptor_info.as_ref().is_some_and(|info| info.embedded)
+        || font.get(b"CharProcs").is_ok();
+    PdfFontInfo {
+        name: bounded_string(&name, 256),
+        subtype: pdf_dict_name(document, font, b"Subtype"),
+        encoding: pdf_font_encoding(document, font),
+        descriptor: descriptor_info
+            .map(|info| info.summary)
+            .filter(|summary| !summary.is_empty()),
+        embedded,
+        has_to_unicode: font.get(b"ToUnicode").is_ok(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_pdf_fonts_from_resources<'a>(
+    document: &'a lopdf::Document,
+    resources: &[&'a lopdf::Dictionary],
+    depth: usize,
+    visited_xobjects: &mut BTreeSet<lopdf::ObjectId>,
+    fonts: &mut BTreeSet<PdfFontInfo>,
+    font_count: &mut usize,
+    truncated: &mut bool,
+) {
+    for resource in resources {
+        if let Ok(font_entry) = resource.get(b"Font")
+            && let Some(font_dictionary) = pdf_resolve_dict(document, font_entry)
+        {
+            for (name, value) in font_dictionary.iter() {
+                if *font_count >= PDF_MAX_FONTS {
+                    *truncated = true;
+                    break;
+                }
+                let Some(font) = pdf_resolve_dict(document, value) else {
+                    continue;
+                };
+                *font_count += 1;
+                let resource_name = String::from_utf8_lossy(name);
+                fonts.insert(pdf_font_info(document, font, &resource_name));
+            }
+        }
+        if depth >= PDF_MAX_FORM_DEPTH {
+            continue;
+        }
+        if let Ok(xobject_entry) = resource.get(b"XObject")
+            && let Some(xobject_dictionary) = pdf_resolve_dict(document, xobject_entry)
+        {
+            for (_, value) in xobject_dictionary.iter() {
+                if visited_xobjects.len() >= PDF_MAX_FONT_XOBJECTS {
+                    *truncated = true;
+                    break;
+                }
+                let Ok((Some(id), _)) = document.dereference(value) else {
+                    continue;
+                };
+                if !visited_xobjects.insert(id) {
+                    continue;
+                }
+                let Ok(stream_object) = document.get_object(id) else {
+                    continue;
+                };
+                let Ok(stream) = stream_object.as_stream() else {
+                    continue;
+                };
+                let is_form = stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|object| object.as_name().ok())
+                    .is_some_and(|name| name == b"Form");
+                if !is_form {
+                    continue;
+                }
+                if let Ok(resources_entry) = stream.dict.get(b"Resources")
+                    && let Some(form_resources) = pdf_resolve_dict(document, resources_entry)
+                {
+                    collect_pdf_fonts_from_resources(
+                        document,
+                        &[form_resources],
+                        depth + 1,
+                        visited_xobjects,
+                        fonts,
+                        font_count,
+                        truncated,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn pdf_font_metadata(
+    document: &lopdf::Document,
+    pages: &BTreeMap<u32, lopdf::ObjectId>,
+) -> BTreeMap<String, String> {
+    let mut fonts = BTreeSet::new();
+    let mut visited_xobjects = BTreeSet::new();
+    let mut font_count = 0usize;
+    let mut truncated = false;
+    for page_id in pages.values() {
+        let resources = page_resource_dicts(document, *page_id);
+        collect_pdf_fonts_from_resources(
+            document,
+            &resources,
+            0,
+            &mut visited_xobjects,
+            &mut fonts,
+            &mut font_count,
+            &mut truncated,
+        );
+    }
+    let mut metadata = BTreeMap::new();
+    for (index, font) in fonts.iter().enumerate() {
+        let prefix = format!("font[{}]", index + 1);
+        metadata.insert(format!("{prefix}/name"), font.name.clone());
+        if let Some(subtype) = &font.subtype {
+            metadata.insert(format!("{prefix}/subtype"), subtype.clone());
+        }
+        if let Some(encoding) = &font.encoding {
+            metadata.insert(format!("{prefix}/encoding"), encoding.clone());
+        }
+        if let Some(descriptor) = &font.descriptor {
+            metadata.insert(format!("{prefix}/descriptor"), descriptor.clone());
+        }
+        metadata.insert(format!("{prefix}/embedded"), font.embedded.to_string());
+        metadata.insert(
+            format!("{prefix}/to-unicode"),
+            font.has_to_unicode.to_string(),
+        );
+    }
+    if truncated {
+        metadata.insert("font/truncated".to_string(), "true".to_string());
+    }
+    metadata
+}
+
 fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     let document = lopdf::Document::load_mem(bytes).map_err(|error| error.to_string())?;
     let page_map = document.get_pages();
@@ -2493,6 +3089,8 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     let mut pages = Vec::new();
     let mut blocks = Vec::new();
     let mut metadata = pdf_info_metadata(&document);
+    metadata.extend(pdf_xmp_metadata(&document)?);
+    metadata.extend(pdf_font_metadata(&document, &page_map));
     let mut page_geometry = Vec::new();
     let mut page_numbers = Vec::new();
 
@@ -2724,7 +3322,7 @@ fn parse_mixed_side(
             Ok(MixedDocument {
                 blocks: parsed.blocks,
                 tables: parsed.tables,
-                metadata: BTreeMap::new(),
+                metadata: parsed.metadata,
                 truncated: parsed.truncated,
             })
         }
@@ -2772,10 +3370,10 @@ fn parse_mixed_side(
         }
         crate::model::FileKind::Pptx => {
             let package = Package::with_limits(bytes, Some(budget.clone()), max_entry_bytes)?;
-            let (slides, truncated, input_truncated) = parse_pptx_slides(&package, max_blocks)?;
+            let parsed = parse_pptx_slides(&package, max_blocks)?;
             let mut blocks = Vec::new();
             let mut tables = Vec::new();
-            for (index, slide) in slides.iter().enumerate() {
+            for (index, slide) in parsed.slides.iter().enumerate() {
                 let mut paragraph_index = 0usize;
                 let mut table_index = 0usize;
                 for shape in &slide.shapes {
@@ -2784,7 +3382,7 @@ fn parse_mixed_side(
                             return Ok(MixedDocument {
                                 blocks,
                                 tables,
-                                metadata: BTreeMap::new(),
+                                metadata: parsed.metadata.values,
                                 truncated: true,
                             });
                         }
@@ -2811,8 +3409,8 @@ fn parse_mixed_side(
             Ok(MixedDocument {
                 blocks,
                 tables,
-                metadata: BTreeMap::new(),
-                truncated: truncated || input_truncated,
+                metadata: parsed.metadata.values,
+                truncated: parsed.truncated || parsed.input_truncated,
             })
         }
         crate::model::FileKind::Odp => {
@@ -2821,6 +3419,28 @@ fn parse_mixed_side(
             Ok(MixedDocument {
                 blocks: parsed.blocks,
                 tables: parsed.tables,
+                metadata: parsed.metadata,
+                truncated: parsed.truncated,
+            })
+        }
+        crate::model::FileKind::Epub => {
+            let package = Package::with_limits(bytes, Some(budget.clone()), max_entry_bytes)?;
+            let parsed =
+                crate::diff::documents_extra::parse_epub_document_blocks(&package, max_blocks)?;
+            let blocks = parsed
+                .blocks
+                .into_iter()
+                .map(|block| ParsedBlock {
+                    path: block.path,
+                    kind: block.kind,
+                    text: block.text,
+                    style: None,
+                    position: None,
+                })
+                .collect();
+            Ok(MixedDocument {
+                blocks,
+                tables: Vec::new(),
                 metadata: parsed.metadata,
                 truncated: parsed.truncated,
             })
@@ -2917,143 +3537,193 @@ fn parse_odf_content(
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
+    // Match the structured ODT/ODP extractor: annotations and tracked-change
+    // history are not part of the visible block content.
+    let mut skipped_depth = 0usize;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(event)) => match event.local_name().as_ref() {
-                "page" if format == "odp" => {
-                    slide_index += 1;
-                    paragraph_index = 0;
+            Ok(Event::Start(event)) => {
+                if skipped_depth > 0 {
+                    skipped_depth += 1;
+                    continue;
                 }
-                "p" | "h" if !in_table => {
-                    in_paragraph = true;
-                    in_heading = event.local_name().as_ref() == "h";
-                    current_text.clear();
-                    current_style.clear();
-                    if let Some(style) = attribute_value(&event, "style-name") {
-                        current_style = style;
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if matches!(local, "annotation" | "tracked-changes") {
+                    skipped_depth = 1;
+                    continue;
+                }
+                match local {
+                    "page" if format == "odp" => {
+                        slide_index += 1;
+                        paragraph_index = 0;
                     }
+                    "p" | "h" if !in_table => {
+                        in_paragraph = true;
+                        in_heading = local == "h";
+                        current_text.clear();
+                        current_style.clear();
+                        if let Some(style) = attribute_value(&event, "style-name") {
+                            current_style = style;
+                        }
+                    }
+                    "table" if !in_table => {
+                        in_table = true;
+                        table_rows.clear();
+                    }
+                    "table-row" if in_table => row.clear(),
+                    "table-cell" if in_table => {
+                        cell.clear();
+                        in_cell = true;
+                    }
+                    "tab" if in_cell => cell.push('\t'),
+                    "line-break" if in_cell => cell.push('\n'),
+                    "s" if in_cell => {
+                        crate::diff::documents_extra::append_odf_spaces(&event, &mut cell)
+                    }
+                    "tab" if in_paragraph => current_text.push('\t'),
+                    "line-break" if in_paragraph => current_text.push('\n'),
+                    "s" if in_paragraph => {
+                        crate::diff::documents_extra::append_odf_spaces(&event, &mut current_text)
+                    }
+                    _ => {}
                 }
-                "table" if !in_table => {
-                    in_table = true;
-                    table_rows.clear();
+            }
+            Ok(Event::Empty(event)) => {
+                if skipped_depth > 0 {
+                    continue;
                 }
-                "table-row" if in_table => row.clear(),
-                "table-cell" if in_table => {
-                    cell.clear();
-                    in_cell = true;
+                match event.local_name().as_ref() {
+                    "tab" if in_cell => cell.push('\t'),
+                    "tab" if in_paragraph => current_text.push('\t'),
+                    "line-break" if in_cell => cell.push('\n'),
+                    "line-break" if in_paragraph => current_text.push('\n'),
+                    "s" if in_cell => {
+                        crate::diff::documents_extra::append_odf_spaces(&event, &mut cell)
+                    }
+                    "s" if in_paragraph => {
+                        crate::diff::documents_extra::append_odf_spaces(&event, &mut current_text)
+                    }
+                    _ => {}
                 }
-                "tab" if in_cell => cell.push('\t'),
-                "line-break" if in_cell => cell.push('\n'),
-                "s" if in_cell => cell.push(' '),
-                "tab" if in_paragraph => current_text.push('\t'),
-                "line-break" if in_paragraph => current_text.push('\n'),
-                "s" if in_paragraph => current_text.push(' '),
-                _ => {}
-            },
-            Ok(Event::Empty(event)) => match event.local_name().as_ref() {
-                "tab" if in_cell => cell.push('\t'),
-                "tab" if in_paragraph => current_text.push('\t'),
-                "line-break" if in_cell => cell.push('\n'),
-                "line-break" if in_paragraph => current_text.push('\n'),
-                "s" if in_cell => cell.push(' '),
-                "s" if in_paragraph => current_text.push(' '),
-                _ => {}
-            },
+            }
             Ok(Event::Text(event)) => {
-                let value = event.xml_content(XmlVersion::Implicit1_0);
-                if in_table {
-                    if in_cell {
-                        cell.push_str(&value);
+                if skipped_depth == 0 {
+                    let value = event.xml_content(XmlVersion::Implicit1_0);
+                    if in_table {
+                        if in_cell {
+                            cell.push_str(&value);
+                        }
+                    } else if in_paragraph {
+                        current_text.push_str(&value);
                     }
-                } else if in_paragraph {
-                    current_text.push_str(&value);
                 }
             }
             Ok(Event::CData(event)) => {
-                if in_table {
-                    if in_cell {
-                        cell.push_str(event.as_ref());
+                if skipped_depth == 0 {
+                    if in_table {
+                        if in_cell {
+                            cell.push_str(event.as_ref());
+                        }
+                    } else if in_paragraph {
+                        current_text.push_str(event.as_ref());
                     }
-                } else if in_paragraph {
-                    current_text.push_str(event.as_ref());
                 }
             }
-            Ok(Event::End(event)) => match event.local_name().as_ref() {
-                "p" | "h" if !in_table => {
-                    let text = current_text.trim().to_string();
-                    if !text.is_empty() {
-                        paragraph_index += 1;
-                        if parsed.blocks.len() < max_blocks {
-                            let path = if format == "odp" {
-                                format!("slide[{slide_index}]/p[{paragraph_index}]")
-                            } else {
-                                format!("body/p[{paragraph_index}]")
-                            };
-                            let mut style = current_style.clone();
-                            if in_heading {
-                                style = format!("heading {style}").trim().to_string();
-                            }
-                            parsed.blocks.push(ParsedBlock {
-                                path,
-                                kind: if in_heading {
-                                    "heading".to_string()
+            Ok(Event::GeneralRef(event)) => {
+                if skipped_depth == 0 {
+                    let value = crate::diff::documents_extra::xml_reference_text(&event)?;
+                    if in_table {
+                        if in_cell {
+                            cell.push_str(&value);
+                        }
+                    } else if in_paragraph {
+                        current_text.push_str(&value);
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                if skipped_depth > 0 {
+                    skipped_depth -= 1;
+                    continue;
+                }
+                match event.local_name().as_ref() {
+                    "p" | "h" if !in_table => {
+                        let text = current_text.trim().to_string();
+                        if !text.is_empty() {
+                            paragraph_index += 1;
+                            if parsed.blocks.len() < max_blocks {
+                                let path = if format == "odp" {
+                                    format!("slide[{slide_index}]/p[{paragraph_index}]")
                                 } else {
-                                    "paragraph".to_string()
-                                },
-                                text,
-                                style: (!style.is_empty()).then_some(style),
-                                position: None,
-                            });
-                        } else {
-                            parsed.truncated = true;
+                                    format!("body/p[{paragraph_index}]")
+                                };
+                                let mut style = current_style.clone();
+                                if in_heading {
+                                    style = format!("heading {style}").trim().to_string();
+                                }
+                                parsed.blocks.push(ParsedBlock {
+                                    path,
+                                    kind: if in_heading {
+                                        "heading".to_string()
+                                    } else {
+                                        "paragraph".to_string()
+                                    },
+                                    text,
+                                    style: (!style.is_empty()).then_some(style),
+                                    position: None,
+                                });
+                            } else {
+                                parsed.truncated = true;
+                            }
+                        }
+                        in_paragraph = false;
+                        in_heading = false;
+                    }
+                    "p" if in_table && in_cell && !cell.ends_with('\n') => cell.push('\n'),
+                    "table-cell" if in_table => {
+                        row.push(cell.trim().to_string());
+                        in_cell = false;
+                    }
+                    "table-row" if in_table => {
+                        if !row.is_empty() {
+                            table_rows.push(std::mem::take(&mut row));
                         }
                     }
-                    in_paragraph = false;
-                    in_heading = false;
-                }
-                "p" if in_table && in_cell && !cell.ends_with('\n') => cell.push('\n'),
-                "table-cell" if in_table => {
-                    row.push(cell.trim().to_string());
-                    in_cell = false;
-                }
-                "table-row" if in_table => {
-                    if !row.is_empty() {
-                        table_rows.push(std::mem::take(&mut row));
-                    }
-                }
-                "table" if in_table => {
-                    in_table = false;
-                    table_index += 1;
-                    let path = if format == "odp" {
-                        format!("slide[{slide_index}]/tbl[{table_index}]")
-                    } else {
-                        format!("body/tbl[{table_index}]")
-                    };
-                    if !table_rows.is_empty() {
-                        let columns = table_rows.iter().map(Vec::len).max().unwrap_or(0);
-                        if parsed.blocks.len() < max_blocks {
-                            parsed.blocks.push(ParsedBlock {
-                                path: path.clone(),
-                                kind: "table".to_string(),
-                                text: format!(
-                                    "table {} row(s) x {columns} column(s)",
-                                    table_rows.len()
-                                ),
-                                style: None,
-                                position: None,
-                            });
+                    "table" if in_table => {
+                        in_table = false;
+                        table_index += 1;
+                        let path = if format == "odp" {
+                            format!("slide[{slide_index}]/tbl[{table_index}]")
                         } else {
-                            parsed.truncated = true;
+                            format!("body/tbl[{table_index}]")
+                        };
+                        if !table_rows.is_empty() {
+                            let columns = table_rows.iter().map(Vec::len).max().unwrap_or(0);
+                            if parsed.blocks.len() < max_blocks {
+                                parsed.blocks.push(ParsedBlock {
+                                    path: path.clone(),
+                                    kind: "table".to_string(),
+                                    text: format!(
+                                        "table {} row(s) x {columns} column(s)",
+                                        table_rows.len()
+                                    ),
+                                    style: None,
+                                    position: None,
+                                });
+                            } else {
+                                parsed.truncated = true;
+                            }
+                            parsed.tables.push(ParsedTableRows {
+                                path,
+                                rows: std::mem::take(&mut table_rows),
+                            });
                         }
-                        parsed.tables.push(ParsedTableRows {
-                            path,
-                            rows: std::mem::take(&mut table_rows),
-                        });
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Ok(Event::Eof) => break,
             Ok(_) => {}
             Err(error) => return Err(error.to_string()),
@@ -3252,10 +3922,17 @@ struct ParsedTableRows {
     rows: Vec<Vec<String>>,
 }
 
+#[derive(Debug, Clone)]
+struct WordLink {
+    target: String,
+    text: String,
+}
+
 #[derive(Debug, Default)]
 struct ParsedPart {
     blocks: Vec<ParsedBlock>,
     tables: Vec<ParsedTableRows>,
+    links: Vec<WordLink>,
     truncated: bool,
 }
 
@@ -3263,7 +3940,1220 @@ struct ParsedPart {
 struct ParsedDocx {
     blocks: Vec<ParsedBlock>,
     tables: Vec<ParsedTableRows>,
+    metadata: BTreeMap<String, String>,
     truncated: bool,
+}
+
+const WORD_MAX_STYLES: usize = 4096;
+const WORD_MAX_STYLE_DEPTH: usize = 16;
+const WORD_MAX_THEME_ENTRIES: usize = 64;
+const WORD_MAX_THEME_VALUE_CHARS: usize = 256;
+const WORD_MAX_NUMBERING_DEFS: usize = 4096;
+const WORD_MAX_NUMBERING_LEVELS: usize = 9;
+const WORD_MAX_NUMBERING_RESOLVED: usize = 8192;
+const WORD_MAX_SECTIONS: usize = 1024;
+const WORD_MAX_SECTION_REFS: usize = 8;
+const WORD_MAX_HYPERLINKS: usize = 4096;
+const WORD_MAX_HYPERLINK_TAG_CHARS: usize = 512;
+const WORD_MAX_METADATA_VALUE_CHARS: usize = 2048;
+
+fn bounded_push_chars(target: &mut String, value: &str, max_chars: usize) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let count = target.chars().count();
+    if count >= max_chars {
+        return true;
+    }
+    let remaining = max_chars.saturating_sub(count);
+    let mut chars = value.chars();
+    for character in chars.by_ref().take(remaining) {
+        target.push(character);
+    }
+    chars.next().is_some()
+}
+
+fn bounded_string(value: &str, max_chars: usize) -> String {
+    let mut output = String::new();
+    let _ = bounded_push_chars(&mut output, value, max_chars);
+    output
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordTheme {
+    fonts: BTreeMap<String, String>,
+    colors: BTreeMap<String, String>,
+}
+
+impl WordTheme {
+    fn font_for(&self, value: &str) -> Option<&str> {
+        let key = match value.trim() {
+            "major" | "majorAscii" | "majorHAnsi" => "major",
+            "minor" | "minorAscii" | "minorHAnsi" => "minor",
+            "majorEastAsia" => "majorEastAsia",
+            "minorEastAsia" => "minorEastAsia",
+            "majorBidi" => "majorBidi",
+            "minorBidi" => "minorBidi",
+            _ => return None,
+        };
+        self.fonts.get(key).map(String::as_str)
+    }
+
+    fn color_for(&self, value: &str) -> Option<&str> {
+        let lower = value.trim().to_ascii_lowercase();
+        let key = match lower.as_str() {
+            "dark1" | "text1" => "dark1",
+            "light1" | "background1" => "light1",
+            "dark2" | "text2" => "dark2",
+            "light2" | "background2" => "light2",
+            "accent1" => "accent1",
+            "accent2" => "accent2",
+            "accent3" => "accent3",
+            "accent4" => "accent4",
+            "accent5" => "accent5",
+            "accent6" => "accent6",
+            "hyperlink" => "hyperlink",
+            "followedhyperlink" => "followedHyperlink",
+            _ => return None,
+        };
+        self.colors.get(key).map(String::as_str)
+    }
+}
+
+fn word_theme_color_slot(local: &str) -> Option<&'static str> {
+    match local {
+        "dk1" => Some("dark1"),
+        "lt1" => Some("light1"),
+        "dk2" => Some("dark2"),
+        "lt2" => Some("light2"),
+        "accent1" => Some("accent1"),
+        "accent2" => Some("accent2"),
+        "accent3" => Some("accent3"),
+        "accent4" => Some("accent4"),
+        "accent5" => Some("accent5"),
+        "accent6" => Some("accent6"),
+        "hlink" => Some("hyperlink"),
+        "folHlink" => Some("followedHyperlink"),
+        _ => None,
+    }
+}
+
+fn parse_word_theme(xml: &str) -> std::result::Result<(WordTheme, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut theme = WordTheme::default();
+    let mut truncated = false;
+    let mut depth = 0usize;
+    let mut major_depth: Option<usize> = None;
+    let mut minor_depth: Option<usize> = None;
+    let mut color_slot: Option<(String, usize)> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "majorFont" => {
+                        major_depth = Some(depth);
+                        minor_depth = None;
+                    }
+                    "minorFont" => {
+                        minor_depth = Some(depth);
+                        major_depth = None;
+                    }
+                    "latin" | "ea" | "cs" if major_depth.is_some() || minor_depth.is_some() => {
+                        let prefix = if major_depth.is_some() {
+                            "major"
+                        } else {
+                            "minor"
+                        };
+                        let key = match local {
+                            "latin" => prefix.to_string(),
+                            "ea" => format!("{prefix}EastAsia"),
+                            _ => format!("{prefix}Bidi"),
+                        };
+                        if let Some(typeface) = attribute_value(&event, "typeface") {
+                            let typeface = typeface.trim();
+                            if !typeface.is_empty()
+                                && (theme.fonts.len() < WORD_MAX_THEME_ENTRIES
+                                    || theme.fonts.contains_key(&key))
+                            {
+                                theme.fonts.insert(
+                                    key,
+                                    bounded_string(typeface, WORD_MAX_THEME_VALUE_CHARS),
+                                );
+                            } else if !typeface.is_empty() {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    local if word_theme_color_slot(local).is_some() && color_slot.is_none() => {
+                        if let Some(slot) = word_theme_color_slot(local) {
+                            color_slot = Some((slot.to_string(), depth));
+                        }
+                    }
+                    "srgbClr" | "sysClr" => {
+                        if let Some((slot, _)) = &color_slot {
+                            let value = if local == "srgbClr" {
+                                attribute_value(&event, "val")
+                            } else {
+                                attribute_value(&event, "lastClr")
+                                    .or_else(|| attribute_value(&event, "val"))
+                            };
+                            if let Some(value) = value {
+                                let value = value.trim();
+                                if !value.is_empty()
+                                    && (theme.colors.len() < WORD_MAX_THEME_ENTRIES
+                                        || theme.colors.contains_key(slot))
+                                {
+                                    theme.colors.insert(
+                                        slot.clone(),
+                                        bounded_string(value, WORD_MAX_THEME_VALUE_CHARS),
+                                    );
+                                } else if !value.is_empty() {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "latin" | "ea" | "cs" if major_depth.is_some() || minor_depth.is_some() => {
+                        let prefix = if major_depth.is_some() {
+                            "major"
+                        } else {
+                            "minor"
+                        };
+                        let key = match local {
+                            "latin" => prefix.to_string(),
+                            "ea" => format!("{prefix}EastAsia"),
+                            _ => format!("{prefix}Bidi"),
+                        };
+                        if let Some(typeface) = attribute_value(&event, "typeface") {
+                            let typeface = typeface.trim();
+                            if !typeface.is_empty()
+                                && (theme.fonts.len() < WORD_MAX_THEME_ENTRIES
+                                    || theme.fonts.contains_key(&key))
+                            {
+                                theme.fonts.insert(
+                                    key,
+                                    bounded_string(typeface, WORD_MAX_THEME_VALUE_CHARS),
+                                );
+                            } else if !typeface.is_empty() {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    "srgbClr" | "sysClr" => {
+                        if let Some((slot, _)) = &color_slot {
+                            let value = if local == "srgbClr" {
+                                attribute_value(&event, "val")
+                            } else {
+                                attribute_value(&event, "lastClr")
+                                    .or_else(|| attribute_value(&event, "val"))
+                            };
+                            if let Some(value) = value {
+                                let value = value.trim();
+                                if !value.is_empty()
+                                    && (theme.colors.len() < WORD_MAX_THEME_ENTRIES
+                                        || theme.colors.contains_key(slot))
+                                {
+                                    theme.colors.insert(
+                                        slot.clone(),
+                                        bounded_string(value, WORD_MAX_THEME_VALUE_CHARS),
+                                    );
+                                } else if !value.is_empty() {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => {
+                if major_depth == Some(depth) {
+                    major_depth = None;
+                }
+                if minor_depth == Some(depth) {
+                    minor_depth = None;
+                }
+                if color_slot.as_ref().is_some_and(|(_, at)| *at == depth) {
+                    color_slot = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok((theme, truncated))
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordStyleRaw {
+    name: String,
+    kind: Option<String>,
+    based_on: Option<String>,
+    outline_level: Option<String>,
+    paragraph_tags: BTreeSet<String>,
+    run_tags: BTreeSet<String>,
+    num_id: Option<String>,
+    ilvl: Option<String>,
+}
+
+impl WordStyleRaw {
+    fn numbering_tuple(&self) -> Option<(String, String)> {
+        let num_id = self.num_id.as_deref()?;
+        if num_id.is_empty() || num_id == "0" {
+            return None;
+        }
+        Some((
+            num_id.to_string(),
+            self.ilvl.clone().unwrap_or_else(|| "0".to_string()),
+        ))
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordStyleResolved {
+    name: String,
+    kind: Option<String>,
+    based_on: Option<String>,
+    outline_level: Option<String>,
+    paragraph_tags: BTreeSet<String>,
+    run_tags: BTreeSet<String>,
+    numbering: Option<(String, String)>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordStyles {
+    styles: BTreeMap<String, WordStyleResolved>,
+}
+
+fn parse_word_styles(
+    xml: &str,
+    theme: &WordTheme,
+) -> std::result::Result<(WordStyles, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut raw_styles: BTreeMap<String, WordStyleRaw> = BTreeMap::new();
+    let mut truncated = false;
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+    let mut current: Option<WordStyleRaw> = None;
+    let mut current_id = String::new();
+    let mut style_depth: Option<usize> = None;
+    let mut in_paragraph_props = false;
+    let mut in_run_props = false;
+    let mut in_numbering_props = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "style" && current.is_none() {
+                    let style_id = attribute_value(&event, "styleId").unwrap_or_default();
+                    if style_id.trim().is_empty()
+                        || (raw_styles.len() >= WORD_MAX_STYLES
+                            && !raw_styles.contains_key(&style_id))
+                    {
+                        if !style_id.trim().is_empty() {
+                            truncated = true;
+                        }
+                        skip_until = Some(depth);
+                        continue;
+                    }
+                    let mut style = WordStyleRaw::default();
+                    if let Some(kind) = attribute_value(&event, "type") {
+                        style.kind = Some(kind);
+                    }
+                    current = Some(style);
+                    current_id = style_id;
+                    style_depth = Some(depth);
+                    in_paragraph_props = false;
+                    in_run_props = false;
+                    in_numbering_props = false;
+                    continue;
+                }
+                let Some(style) = current.as_mut() else {
+                    continue;
+                };
+                match local {
+                    "name" => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.name = bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS);
+                        }
+                    }
+                    "basedOn" => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.based_on =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    "pPr" => in_paragraph_props = true,
+                    "rPr" if !in_paragraph_props => in_run_props = true,
+                    "numPr" if in_paragraph_props => in_numbering_props = true,
+                    "outlineLvl" if in_paragraph_props => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && value.parse::<u32>().is_ok_and(|level| level <= 8)
+                        {
+                            style.outline_level = Some(value);
+                        }
+                    }
+                    "numId" if in_numbering_props => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.num_id = Some(value);
+                        }
+                    }
+                    "ilvl" if in_numbering_props => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.ilvl = Some(value);
+                        }
+                    }
+                    local if in_paragraph_props && !in_run_props => {
+                        apply_paragraph_property(local, &event, &mut style.paragraph_tags);
+                    }
+                    local if in_run_props => {
+                        apply_run_property(local, &event, &mut style.run_tags, Some(theme));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "style" && current.is_none() {
+                    let style_id = attribute_value(&event, "styleId").unwrap_or_default();
+                    if !style_id.trim().is_empty()
+                        && (raw_styles.len() < WORD_MAX_STYLES
+                            || raw_styles.contains_key(&style_id))
+                    {
+                        let mut style = WordStyleRaw::default();
+                        if let Some(kind) = attribute_value(&event, "type") {
+                            style.kind = Some(kind);
+                        }
+                        raw_styles.insert(style_id, style);
+                    } else if !style_id.trim().is_empty() {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                let Some(style) = current.as_mut() else {
+                    continue;
+                };
+                match local {
+                    "name" => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.name = bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS);
+                        }
+                    }
+                    "basedOn" => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.based_on =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    "outlineLvl" if in_paragraph_props => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && value.parse::<u32>().is_ok_and(|level| level <= 8)
+                        {
+                            style.outline_level = Some(value);
+                        }
+                    }
+                    "numId" if in_numbering_props => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.num_id = Some(value);
+                        }
+                    }
+                    "ilvl" if in_numbering_props => {
+                        if let Some(value) = attribute_value(&event, "val") {
+                            style.ilvl = Some(value);
+                        }
+                    }
+                    local if in_paragraph_props && !in_run_props => {
+                        apply_paragraph_property(local, &event, &mut style.paragraph_tags);
+                    }
+                    local if in_run_props => {
+                        apply_run_property(local, &event, &mut style.run_tags, Some(theme));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(event)) => {
+                if let Some(at) = skip_until {
+                    if at == depth {
+                        skip_until = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "style" if style_depth == Some(depth) => {
+                        if let Some(style) = current.take()
+                            && !current_id.is_empty()
+                        {
+                            raw_styles.insert(current_id.clone(), style);
+                        }
+                        style_depth = None;
+                        in_paragraph_props = false;
+                        in_run_props = false;
+                        in_numbering_props = false;
+                    }
+                    "pPr" => in_paragraph_props = false,
+                    "rPr" => in_run_props = false,
+                    "numPr" => in_numbering_props = false,
+                    _ => {}
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    let mut styles = WordStyles::default();
+    for style_id in raw_styles.keys() {
+        let mut chain: Vec<&WordStyleRaw> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut probe = style_id.clone();
+        while let Some(style) = raw_styles.get(&probe) {
+            if chain.len() >= WORD_MAX_STYLE_DEPTH || !seen.insert(probe.clone()) {
+                break;
+            }
+            chain.push(style);
+            match style.based_on.as_deref() {
+                Some(parent) if !parent.is_empty() => probe = parent.to_string(),
+                _ => break,
+            }
+        }
+        let Some(own) = chain.first() else {
+            continue;
+        };
+        let mut resolved = WordStyleResolved {
+            name: String::new(),
+            kind: own.kind.clone(),
+            based_on: own.based_on.clone(),
+            outline_level: None,
+            paragraph_tags: BTreeSet::new(),
+            run_tags: BTreeSet::new(),
+            numbering: None,
+        };
+        for style in chain.iter().rev() {
+            if !style.name.is_empty() {
+                resolved.name = style.name.clone();
+            }
+            if style.kind.is_some() {
+                resolved.kind = style.kind.clone();
+            }
+            if style.outline_level.is_some() {
+                resolved.outline_level = style.outline_level.clone();
+            }
+            resolved
+                .paragraph_tags
+                .extend(style.paragraph_tags.iter().cloned());
+            resolved.run_tags.extend(style.run_tags.iter().cloned());
+            if let Some(numbering) = style.numbering_tuple() {
+                resolved.numbering = Some(numbering);
+            }
+        }
+        if resolved.name.is_empty() {
+            resolved.name = style_id.clone();
+        }
+        styles.styles.insert(style_id.clone(), resolved);
+    }
+    Ok((styles, truncated))
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordNumberingLevel {
+    num_format: Option<String>,
+    level_text: Option<String>,
+    start: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordNumbering {
+    levels: BTreeMap<String, WordNumberingLevel>,
+}
+
+impl WordNumbering {
+    fn level(&self, num_id: &str, ilvl: &str) -> Option<&WordNumberingLevel> {
+        self.levels.get(&format!("{num_id}/{ilvl}"))
+    }
+}
+
+fn word_numbering_level_key(num_id: &str, ilvl: &str) -> String {
+    format!("{num_id}/{ilvl}")
+}
+
+fn parse_word_numbering(xml: &str) -> std::result::Result<(WordNumbering, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut abstract_levels: BTreeMap<String, BTreeMap<String, WordNumberingLevel>> =
+        BTreeMap::new();
+    let mut num_defs: BTreeMap<String, (Option<String>, BTreeMap<String, WordNumberingLevel>)> =
+        BTreeMap::new();
+    let mut truncated = false;
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+    let mut current_abstract: Option<String> = None;
+    let mut current_num: Option<String> = None;
+    let mut current_level: Option<(String, WordNumberingLevel)> = None;
+
+    let valid_ilvl = |event: &BytesStart<'_>| -> String {
+        attribute_value(event, "ilvl")
+            .filter(|value| value.parse::<u32>().is_ok_and(|level| level <= 8))
+            .unwrap_or_else(|| "0".to_string())
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "abstractNum" => {
+                        let id = attribute_value(&event, "abstractNumId").unwrap_or_default();
+                        if id.is_empty()
+                            || (abstract_levels.len() >= WORD_MAX_NUMBERING_DEFS
+                                && !abstract_levels.contains_key(&id))
+                        {
+                            if !id.is_empty() {
+                                truncated = true;
+                            }
+                            skip_until = Some(depth);
+                            continue;
+                        }
+                        abstract_levels.entry(id.clone()).or_default();
+                        current_abstract = Some(id);
+                        current_num = None;
+                        current_level = None;
+                    }
+                    "num" => {
+                        let id = attribute_value(&event, "numId").unwrap_or_default();
+                        if id.is_empty() || id == "0" {
+                            skip_until = Some(depth);
+                            continue;
+                        }
+                        if num_defs.len() >= WORD_MAX_NUMBERING_DEFS && !num_defs.contains_key(&id)
+                        {
+                            truncated = true;
+                            skip_until = Some(depth);
+                            continue;
+                        }
+                        num_defs
+                            .entry(id.clone())
+                            .or_insert((None, BTreeMap::new()));
+                        current_num = Some(id);
+                        current_abstract = None;
+                        current_level = None;
+                    }
+                    "abstractNumId" if current_num.is_some() => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && let Some(num_id) = &current_num
+                            && let Some(definition) = num_defs.get_mut(num_id)
+                        {
+                            definition.0 = Some(value);
+                        }
+                    }
+                    "lvl" if current_abstract.is_some() || current_num.is_some() => {
+                        let ilvl = valid_ilvl(&event);
+                        current_level = Some((ilvl, WordNumberingLevel::default()));
+                    }
+                    "numFmt" if current_level.is_some() => {
+                        if let Some((_, level)) = current_level.as_mut()
+                            && let Some(value) = attribute_value(&event, "val")
+                        {
+                            level.num_format =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    "lvlText" if current_level.is_some() => {
+                        if let Some((_, level)) = current_level.as_mut()
+                            && let Some(value) = attribute_value(&event, "val")
+                        {
+                            level.level_text =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    "start" if current_level.is_some() => {
+                        if let Some((_, level)) = current_level.as_mut()
+                            && let Some(value) = attribute_value(&event, "val")
+                        {
+                            level.start =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "abstractNum" => {
+                        let id = attribute_value(&event, "abstractNumId").unwrap_or_default();
+                        if !id.is_empty()
+                            && (abstract_levels.len() < WORD_MAX_NUMBERING_DEFS
+                                || abstract_levels.contains_key(&id))
+                        {
+                            abstract_levels.entry(id).or_default();
+                        } else if !id.is_empty() {
+                            truncated = true;
+                        }
+                    }
+                    "num" => {
+                        let id = attribute_value(&event, "numId").unwrap_or_default();
+                        if !id.is_empty()
+                            && id != "0"
+                            && (num_defs.len() < WORD_MAX_NUMBERING_DEFS
+                                || num_defs.contains_key(&id))
+                        {
+                            num_defs.entry(id).or_insert((None, BTreeMap::new()));
+                        } else if !id.is_empty() && id != "0" {
+                            truncated = true;
+                        }
+                    }
+                    "abstractNumId" if current_num.is_some() => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && let Some(num_id) = &current_num
+                            && let Some(definition) = num_defs.get_mut(num_id)
+                        {
+                            definition.0 = Some(value);
+                        }
+                    }
+                    "lvl" if current_abstract.is_some() || current_num.is_some() => {
+                        let ilvl = valid_ilvl(&event);
+                        let level = WordNumberingLevel::default();
+                        if let Some(abstract_id) = &current_abstract {
+                            if let Some(levels) = abstract_levels.get_mut(abstract_id) {
+                                if levels.len() < WORD_MAX_NUMBERING_LEVELS
+                                    || levels.contains_key(&ilvl)
+                                {
+                                    levels.insert(ilvl, level);
+                                } else {
+                                    truncated = true;
+                                }
+                            }
+                        } else if let Some(num_id) = &current_num
+                            && let Some(definition) = num_defs.get_mut(num_id)
+                        {
+                            if definition.1.len() < WORD_MAX_NUMBERING_LEVELS
+                                || definition.1.contains_key(&ilvl)
+                            {
+                                definition.1.insert(ilvl, level);
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    "numFmt" if current_level.is_some() => {
+                        if let Some((_, level)) = current_level.as_mut()
+                            && let Some(value) = attribute_value(&event, "val")
+                        {
+                            level.num_format =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    "lvlText" if current_level.is_some() => {
+                        if let Some((_, level)) = current_level.as_mut()
+                            && let Some(value) = attribute_value(&event, "val")
+                        {
+                            level.level_text =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    "start" if current_level.is_some() => {
+                        if let Some((_, level)) = current_level.as_mut()
+                            && let Some(value) = attribute_value(&event, "val")
+                        {
+                            level.start =
+                                Some(bounded_string(&value, WORD_MAX_METADATA_VALUE_CHARS));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(event)) => {
+                if let Some(at) = skip_until {
+                    if at == depth {
+                        skip_until = None;
+                        current_abstract = None;
+                        current_num = None;
+                        current_level = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "lvl" => {
+                        if let Some((ilvl, level)) = current_level.take() {
+                            if let Some(abstract_id) = &current_abstract {
+                                if let Some(levels) = abstract_levels.get_mut(abstract_id) {
+                                    if levels.len() < WORD_MAX_NUMBERING_LEVELS
+                                        || levels.contains_key(&ilvl)
+                                    {
+                                        levels.insert(ilvl, level);
+                                    } else {
+                                        truncated = true;
+                                    }
+                                }
+                            } else if let Some(num_id) = &current_num
+                                && let Some(definition) = num_defs.get_mut(num_id)
+                            {
+                                if definition.1.len() < WORD_MAX_NUMBERING_LEVELS
+                                    || definition.1.contains_key(&ilvl)
+                                {
+                                    definition.1.insert(ilvl, level);
+                                } else {
+                                    truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    "abstractNum" => {
+                        current_abstract = None;
+                        current_level = None;
+                    }
+                    "num" => {
+                        current_num = None;
+                        current_level = None;
+                    }
+                    _ => {}
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    let mut numbering = WordNumbering::default();
+    for (num_id, (abstract_id, overrides)) in num_defs {
+        let mut levels = abstract_id
+            .and_then(|abstract_id| abstract_levels.get(&abstract_id).cloned())
+            .unwrap_or_default();
+        for (ilvl, override_level) in overrides {
+            if levels.len() >= WORD_MAX_NUMBERING_LEVELS && !levels.contains_key(&ilvl) {
+                truncated = true;
+                continue;
+            }
+            let entry = levels.entry(ilvl).or_default();
+            if override_level.num_format.is_some() {
+                entry.num_format = override_level.num_format;
+            }
+            if override_level.level_text.is_some() {
+                entry.level_text = override_level.level_text;
+            }
+            if override_level.start.is_some() {
+                entry.start = override_level.start;
+            }
+        }
+        for (ilvl, level) in levels {
+            if numbering.levels.len() >= WORD_MAX_NUMBERING_RESOLVED {
+                truncated = true;
+                break;
+            }
+            numbering
+                .levels
+                .insert(word_numbering_level_key(&num_id, &ilvl), level);
+        }
+    }
+    Ok((numbering, truncated))
+}
+
+#[derive(Debug, Clone)]
+struct WordRelationship {
+    target: String,
+    kind: String,
+    external: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordRelationships {
+    entries: BTreeMap<String, WordRelationship>,
+    truncated: bool,
+}
+
+impl WordRelationships {
+    fn internal_target(&self, id: &str) -> Option<&str> {
+        self.entries
+            .get(id)
+            .filter(|relationship| !relationship.external)
+            .map(|relationship| relationship.target.as_str())
+    }
+
+    fn any_target(&self, id: &str) -> Option<&str> {
+        self.entries
+            .get(id)
+            .map(|relationship| relationship.target.as_str())
+    }
+
+    fn target_by_kind_suffix(&self, suffix: &str) -> Option<&str> {
+        self.entries
+            .values()
+            .find(|relationship| !relationship.external && relationship.kind.ends_with(suffix))
+            .map(|relationship| relationship.target.as_str())
+    }
+
+    fn has_truncated(&self) -> bool {
+        self.truncated
+    }
+}
+
+fn parse_word_part_relationships(
+    package: &Package<'_>,
+    part: &str,
+) -> std::result::Result<WordRelationships, String> {
+    let rels_name = part_rels_name(part);
+    if !package.contains(&rels_name) {
+        return Ok(WordRelationships::default());
+    }
+    let xml = package.read_text(&rels_name)?;
+    let parsed = relationships_full(&xml)?;
+    let base = part_directory(part);
+    let mut result = WordRelationships::default();
+    for relationship in parsed {
+        if result.entries.len() >= MAX_RELATIONSHIPS {
+            result.truncated = true;
+            break;
+        }
+        let target = if relationship.external {
+            relationship.target
+        } else {
+            resolve_part_path(base, &relationship.target)
+        };
+        result.entries.insert(
+            relationship.id,
+            WordRelationship {
+                target,
+                kind: relationship.kind,
+                external: relationship.external,
+            },
+        );
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordSection {
+    header_refs: BTreeMap<String, String>,
+    footer_refs: BTreeMap<String, String>,
+    page_size: Option<String>,
+}
+
+fn parse_word_sections(
+    xml: &str,
+    relationships: &WordRelationships,
+) -> std::result::Result<(Vec<WordSection>, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut sections: Vec<WordSection> = Vec::new();
+    let mut truncated = false;
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+    let mut section_depth: Option<usize> = None;
+    let mut current: Option<WordSection> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "sectPr" && section_depth.is_none() {
+                    if sections.len() >= WORD_MAX_SECTIONS {
+                        truncated = true;
+                        skip_until = Some(depth);
+                        continue;
+                    }
+                    section_depth = Some(depth);
+                    current = Some(WordSection::default());
+                    continue;
+                }
+                if section_depth.is_none() {
+                    continue;
+                }
+                match local {
+                    "headerReference" | "footerReference" => {
+                        let kind = attribute_value(&event, "type")
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or_else(|| "default".to_string());
+                        let id = relationship_id(&event)?;
+                        if let Some(id) = id
+                            && let Some(target) = relationships.internal_target(&id)
+                            && let Some(section) = current.as_mut()
+                        {
+                            let map = if local == "headerReference" {
+                                &mut section.header_refs
+                            } else {
+                                &mut section.footer_refs
+                            };
+                            if map.len() < WORD_MAX_SECTION_REFS {
+                                map.insert(kind, target.to_string());
+                            }
+                        }
+                    }
+                    "pgSz" => {
+                        if let Some(section) = current.as_mut()
+                            && section.page_size.is_none()
+                            && let (Some(width), Some(height)) =
+                                (attribute_value(&event, "w"), attribute_value(&event, "h"))
+                        {
+                            let width = width.trim();
+                            let height = height.trim();
+                            if !width.is_empty() && !height.is_empty() {
+                                section.page_size = Some(format!(
+                                    "{}x{}",
+                                    bounded_string(width, 64),
+                                    bounded_string(height, 64)
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "sectPr" && section_depth.is_none() {
+                    if sections.len() < WORD_MAX_SECTIONS {
+                        sections.push(WordSection::default());
+                    } else {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                if section_depth.is_none() {
+                    continue;
+                }
+                match local {
+                    "headerReference" | "footerReference" => {
+                        let kind = attribute_value(&event, "type")
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or_else(|| "default".to_string());
+                        let id = relationship_id(&event)?;
+                        if let Some(id) = id
+                            && let Some(target) = relationships.internal_target(&id)
+                            && let Some(section) = current.as_mut()
+                        {
+                            let map = if local == "headerReference" {
+                                &mut section.header_refs
+                            } else {
+                                &mut section.footer_refs
+                            };
+                            if map.len() < WORD_MAX_SECTION_REFS {
+                                map.insert(kind, target.to_string());
+                            }
+                        }
+                    }
+                    "pgSz" => {
+                        if let Some(section) = current.as_mut()
+                            && section.page_size.is_none()
+                            && let (Some(width), Some(height)) =
+                                (attribute_value(&event, "w"), attribute_value(&event, "h"))
+                        {
+                            let width = width.trim();
+                            let height = height.trim();
+                            if !width.is_empty() && !height.is_empty() {
+                                section.page_size = Some(format!(
+                                    "{}x{}",
+                                    bounded_string(width, 64),
+                                    bounded_string(height, 64)
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(at) = skip_until {
+                    if at == depth {
+                        skip_until = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                if section_depth == Some(depth) {
+                    if let Some(section) = current.take() {
+                        if sections.len() < WORD_MAX_SECTIONS {
+                            sections.push(section);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    section_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok((sections, truncated))
+}
+
+#[derive(Debug, Default, Clone)]
+struct WordResources {
+    theme: WordTheme,
+    styles: WordStyles,
+    numbering: WordNumbering,
+}
+
+fn word_style_format_summary(style: &WordStyleResolved, numbering: &WordNumbering) -> String {
+    let mut tags: BTreeSet<String> = BTreeSet::new();
+    tags.extend(style.run_tags.iter().cloned());
+    tags.extend(style.paragraph_tags.iter().cloned());
+    if let Some(level) = &style.outline_level {
+        tags.insert(format!("outline-level:{level}"));
+    }
+    if let Some((num_id, ilvl)) = &style.numbering
+        && let Some(level) = numbering.level(num_id, ilvl)
+    {
+        if let Some(num_format) = &level.num_format {
+            tags.insert(format!("numbering-format:{num_format}"));
+        }
+        if let Some(level_text) = &level.level_text {
+            tags.insert(format!("numbering-text:{level_text}"));
+        }
+    }
+    bounded_string(
+        &tags.into_iter().collect::<Vec<_>>().join(";"),
+        WORD_MAX_METADATA_VALUE_CHARS,
+    )
+}
+
+fn add_word_resource_metadata(
+    metadata: &mut BTreeMap<String, String>,
+    theme: &WordTheme,
+    styles: &WordStyles,
+    numbering: &WordNumbering,
+    sections: &[WordSection],
+) {
+    for (key, value) in &theme.fonts {
+        metadata.insert(format!("theme/font/{key}"), value.clone());
+    }
+    for (key, value) in &theme.colors {
+        metadata.insert(format!("theme/color/{key}"), value.clone());
+    }
+    for (id, style) in &styles.styles {
+        if !style.name.is_empty() {
+            metadata.insert(format!("style/{id}/name"), style.name.clone());
+        }
+        if let Some(kind) = &style.kind {
+            metadata.insert(format!("style/{id}/type"), kind.clone());
+        }
+        if let Some(based_on) = &style.based_on {
+            metadata.insert(format!("style/{id}/based-on"), based_on.clone());
+        }
+        if let Some(outline) = &style.outline_level {
+            metadata.insert(format!("style/{id}/outline-level"), outline.clone());
+        }
+        if let Some((num_id, ilvl)) = &style.numbering {
+            metadata.insert(format!("style/{id}/numbering"), format!("{num_id}/{ilvl}"));
+        }
+        let summary = word_style_format_summary(style, numbering);
+        if !summary.is_empty() {
+            metadata.insert(format!("style/{id}/format"), summary);
+        }
+    }
+    for (key, level) in &numbering.levels {
+        let base = format!("numbering/{key}");
+        if let Some(value) = &level.num_format {
+            metadata.insert(format!("{base}/format"), value.clone());
+        }
+        if let Some(value) = &level.level_text {
+            metadata.insert(format!("{base}/text"), value.clone());
+        }
+        if let Some(value) = &level.start {
+            metadata.insert(format!("{base}/start"), value.clone());
+        }
+    }
+    if !sections.is_empty() {
+        metadata.insert("sections/count".to_string(), sections.len().to_string());
+    }
+    for (index, section) in sections.iter().enumerate() {
+        for (kind, target) in &section.header_refs {
+            metadata.insert(
+                format!("section[{}]/header/{kind}", index + 1),
+                target.clone(),
+            );
+        }
+        for (kind, target) in &section.footer_refs {
+            metadata.insert(
+                format!("section[{}]/footer/{kind}", index + 1),
+                target.clone(),
+            );
+        }
+        if let Some(page_size) = &section.page_size {
+            metadata.insert(
+                format!("section[{}]/page-size", index + 1),
+                page_size.clone(),
+            );
+        }
+    }
+}
+
+fn add_word_hyperlink_metadata(
+    metadata: &mut BTreeMap<String, String>,
+    links: &[WordLink],
+    truncated: &mut bool,
+) {
+    for (index, link) in links.iter().enumerate() {
+        if index >= WORD_MAX_HYPERLINKS {
+            *truncated = true;
+            break;
+        }
+        metadata.insert(
+            format!("hyperlink[{}]/target", index + 1),
+            bounded_string(&link.target, WORD_MAX_METADATA_VALUE_CHARS),
+        );
+        if !link.text.is_empty() {
+            metadata.insert(
+                format!("hyperlink[{}]/text", index + 1),
+                bounded_string(&link.text, WORD_MAX_METADATA_VALUE_CHARS),
+            );
+        }
+    }
 }
 
 /// Compares two DOCX packages at paragraph/table granularity instead of
@@ -3295,11 +5185,12 @@ pub fn compare_docx_documents_with_budget(
     let blocks = compare_blocks(&left_doc.blocks, &right_doc.blocks);
     let tables = compare_docx_tables(&left_doc.tables, &right_doc.tables, max_table_rows);
     let media = compare_media_maps(&left_media, &right_media, "image");
+    let metadata = compare_metadata(&left_doc.metadata, &right_doc.metadata);
     Ok(DocumentDiff {
         format: "docx".to_string(),
         left_pages: None,
         right_pages: None,
-        metadata: Vec::new(),
+        metadata,
         blocks,
         tables,
         media,
@@ -3329,21 +5220,103 @@ fn parse_docx(
     if !package.contains("word/document.xml") {
         return Err("DOCX has no word/document.xml".to_string());
     }
+    let document_xml = package.read_text("word/document.xml")?;
+    let document_relationships = parse_word_part_relationships(package, "word/document.xml")?;
+    let mut resource_truncated = document_relationships.has_truncated();
+    let theme_part = document_relationships
+        .target_by_kind_suffix("/theme")
+        .map(str::to_string)
+        .filter(|name| package.contains(name))
+        .or_else(|| {
+            package
+                .contains("word/theme/theme1.xml")
+                .then(|| "word/theme/theme1.xml".to_string())
+        });
+    let (theme, theme_truncated) = if let Some(part) = theme_part {
+        let xml = package.read_text(&part)?;
+        parse_word_theme(&xml)?
+    } else {
+        (WordTheme::default(), false)
+    };
+    resource_truncated |= theme_truncated;
+    let (styles, styles_truncated) = if package.contains("word/styles.xml") {
+        let xml = package.read_text("word/styles.xml")?;
+        parse_word_styles(&xml, &theme)?
+    } else {
+        (WordStyles::default(), false)
+    };
+    resource_truncated |= styles_truncated;
+    let (numbering, numbering_truncated) = if package.contains("word/numbering.xml") {
+        let xml = package.read_text("word/numbering.xml")?;
+        parse_word_numbering(&xml)?
+    } else {
+        (WordNumbering::default(), false)
+    };
+    resource_truncated |= numbering_truncated;
+    let (sections, sections_truncated) =
+        parse_word_sections(&document_xml, &document_relationships)?;
+    resource_truncated |= sections_truncated;
+    let resources = WordResources {
+        theme,
+        styles,
+        numbering,
+    };
+
     let mut parsed = ParsedDocx::default();
-    let xml = package.read_text("word/document.xml")?;
-    let part = parse_word_part(&xml, "body", max_blocks, max_table_rows)?;
+    let mut all_links: Vec<WordLink> = Vec::new();
+    let part = parse_word_part_with_entries(
+        &document_xml,
+        "body",
+        None,
+        max_blocks,
+        max_table_rows,
+        &resources,
+        &document_relationships,
+    )?;
     parsed.blocks.extend(part.blocks);
     parsed.tables.extend(part.tables);
+    all_links.extend(part.links);
     parsed.truncated |= part.truncated;
 
     let mut parts: Vec<WordPartSource> = Vec::new();
     for (prefix, label) in [("word/header", "header"), ("word/footer", "footer")] {
         let mut numbered = numbered_parts(&package.names, prefix, ".xml");
         numbered.sort_by_key(|(number, _)| *number);
-        for (position, (_, name)) in numbered.into_iter().enumerate() {
+        let mut position = 0usize;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (_, name) in numbered {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            position += 1;
             parts.push(WordPartSource {
                 name,
-                prefix: format!("{label}[{}]", position + 1),
+                prefix: format!("{label}[{position}]"),
+                entries: None,
+            });
+        }
+        let mut extras: Vec<String> = sections
+            .iter()
+            .flat_map(|section| {
+                let references = if label == "header" {
+                    &section.header_refs
+                } else {
+                    &section.footer_refs
+                };
+                references.values().cloned()
+            })
+            .filter(|name| package.contains(name) && !seen.contains(name.as_str()))
+            .collect();
+        extras.sort();
+        extras.dedup();
+        for name in extras {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            position += 1;
+            parts.push(WordPartSource {
+                name,
+                prefix: format!("{label}[{position}]"),
                 entries: None,
             });
         }
@@ -3370,6 +5343,8 @@ fn parse_docx(
             break;
         }
         let xml = package.read_text(&part_source.name)?;
+        let relationships = parse_word_part_relationships(package, &part_source.name)?;
+        resource_truncated |= relationships.has_truncated();
         let remaining = max_blocks.saturating_sub(parsed.blocks.len());
         let part = match part_source.entries {
             Some(entries) => parse_word_entries_part(
@@ -3379,25 +5354,37 @@ fn parse_docx(
                 entries.skip_special_notes,
                 remaining,
                 max_table_rows,
+                &resources,
+                &relationships,
             )?,
-            None => parse_word_part(&xml, &part_source.prefix, remaining, max_table_rows)?,
+            None => parse_word_part_with_entries(
+                &xml,
+                &part_source.prefix,
+                None,
+                remaining,
+                max_table_rows,
+                &resources,
+                &relationships,
+            )?,
         };
         parsed.blocks.extend(part.blocks);
         parsed.tables.extend(part.tables);
+        all_links.extend(part.links);
         parsed.truncated |= part.truncated;
     }
+    parsed.truncated |= resource_truncated;
+    add_word_resource_metadata(
+        &mut parsed.metadata,
+        &resources.theme,
+        &resources.styles,
+        &resources.numbering,
+        &sections,
+    );
+    add_word_hyperlink_metadata(&mut parsed.metadata, &all_links, &mut parsed.truncated);
     Ok(parsed)
 }
 
-fn parse_word_part(
-    xml: &str,
-    prefix: &str,
-    max_blocks: usize,
-    max_table_rows: usize,
-) -> std::result::Result<ParsedPart, String> {
-    parse_word_part_with_entries(xml, prefix, None, max_blocks, max_table_rows)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn parse_word_entries_part(
     xml: &str,
     prefix: &str,
@@ -3405,6 +5392,8 @@ fn parse_word_entries_part(
     skip_special_notes: bool,
     max_blocks: usize,
     max_table_rows: usize,
+    resources: &WordResources,
+    relationships: &WordRelationships,
 ) -> std::result::Result<ParsedPart, String> {
     parse_word_part_with_entries(
         xml,
@@ -3415,6 +5404,8 @@ fn parse_word_entries_part(
         }),
         max_blocks,
         max_table_rows,
+        resources,
+        relationships,
     )
 }
 
@@ -3456,6 +5447,8 @@ fn parse_word_part_with_entries(
     entries: Option<WordEntryRules<'_>>,
     max_blocks: usize,
     max_table_rows: usize,
+    resources: &WordResources,
+    relationships: &WordRelationships,
 ) -> std::result::Result<ParsedPart, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -3481,6 +5474,11 @@ fn parse_word_part_with_entries(
     let mut current_style = String::new();
     let mut current_format: BTreeSet<String> = BTreeSet::new();
     let mut current_run_format: BTreeSet<String> = BTreeSet::new();
+    let mut current_num_id: Option<String> = None;
+    let mut current_ilvl: Option<String> = None;
+    let mut hyperlink_depth = 0usize;
+    let mut active_link: Option<WordLink> = None;
+    let mut current_link_tags: BTreeSet<String> = BTreeSet::new();
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
@@ -3555,6 +5553,11 @@ fn parse_word_part_with_entries(
                             current_style.clear();
                             current_format.clear();
                             current_run_format.clear();
+                            current_num_id = None;
+                            current_ilvl = None;
+                            hyperlink_depth = 0;
+                            active_link = None;
+                            current_link_tags.clear();
                             in_paragraph_props = false;
                             in_run_props = false;
                             in_numbering_props = false;
@@ -3580,9 +5583,31 @@ fn parse_word_part_with_entries(
                     }
                     "numId" | "ilvl" if !in_table && paragraph_depth == 1 && in_numbering_props => {
                         apply_list_property(local_name, &event, &mut current_format);
+                        if let Some(value) = attribute_value(&event, "val") {
+                            if local_name == "numId" {
+                                current_num_id = Some(value);
+                            } else {
+                                current_ilvl = Some(value);
+                            }
+                        }
                     }
                     "outlineLvl" if !in_table && paragraph_depth == 1 => {
                         apply_outline_level(&event, &mut current_kind, &mut current_format);
+                    }
+                    "hyperlink" => {
+                        hyperlink_depth += 1;
+                        if let Some(rel_id) = relationship_id(&event)?
+                            && let Some(target) = relationships.any_target(&rel_id)
+                        {
+                            let tag_target = bounded_string(target, WORD_MAX_HYPERLINK_TAG_CHARS);
+                            if current_link_tags.len() < 16 {
+                                current_link_tags.insert(format!("link:{tag_target}"));
+                            }
+                            active_link = Some(WordLink {
+                                target: bounded_string(target, WORD_MAX_METADATA_VALUE_CHARS),
+                                text: String::new(),
+                            });
+                        }
                     }
                     "r" if !in_table => {
                         current_run_format.clear();
@@ -3603,9 +5628,12 @@ fn parse_word_part_with_entries(
                     {
                         apply_paragraph_property(local_name, &event, &mut current_format)
                     }
-                    local if in_run_props && !in_table => {
-                        apply_run_property(local, &event, &mut current_run_format)
-                    }
+                    local if in_run_props && !in_table => apply_run_property(
+                        local,
+                        &event,
+                        &mut current_run_format,
+                        Some(&resources.theme),
+                    ),
                     "t" => in_text = true,
                     "tab" | "br" | "cr" if !in_tabs_definition => {
                         if !in_table {
@@ -3634,9 +5662,34 @@ fn parse_word_part_with_entries(
                     }
                     "numId" | "ilvl" if !in_table && paragraph_depth == 1 && in_numbering_props => {
                         apply_list_property(local_name, &event, &mut current_format);
+                        if let Some(value) = attribute_value(&event, "val") {
+                            if local_name == "numId" {
+                                current_num_id = Some(value);
+                            } else {
+                                current_ilvl = Some(value);
+                            }
+                        }
                     }
                     "outlineLvl" if !in_table && paragraph_depth == 1 => {
                         apply_outline_level(&event, &mut current_kind, &mut current_format);
+                    }
+                    "hyperlink" => {
+                        if let Some(rel_id) = relationship_id(&event)?
+                            && let Some(target) = relationships.any_target(&rel_id)
+                        {
+                            let tag_target = bounded_string(target, WORD_MAX_HYPERLINK_TAG_CHARS);
+                            if current_link_tags.len() < 16 {
+                                current_link_tags.insert(format!("link:{tag_target}"));
+                            }
+                            if parsed.links.len() < WORD_MAX_HYPERLINKS {
+                                parsed.links.push(WordLink {
+                                    target: bounded_string(target, WORD_MAX_METADATA_VALUE_CHARS),
+                                    text: String::new(),
+                                });
+                            } else {
+                                parsed.truncated = true;
+                            }
+                        }
                     }
                     "spacing" | "ind" if !in_run_props && !in_table && paragraph_depth == 1 => {
                         apply_paragraph_property(local_name, &event, &mut current_format)
@@ -3646,9 +5699,12 @@ fn parse_word_part_with_entries(
                     {
                         apply_paragraph_property(local_name, &event, &mut current_format)
                     }
-                    local if in_run_props && !in_table => {
-                        apply_run_property(local, &event, &mut current_run_format)
-                    }
+                    local if in_run_props && !in_table => apply_run_property(
+                        local,
+                        &event,
+                        &mut current_run_format,
+                        Some(&resources.theme),
+                    ),
                     "tab" | "br" | "cr" if !in_tabs_definition => {
                         if !in_table {
                             push_break(&mut current_text, local_name);
@@ -3671,6 +5727,9 @@ fn parse_word_part_with_entries(
                 } else {
                     current_text.push_str(&value);
                 }
+                if let Some(link) = active_link.as_mut() {
+                    bounded_push_chars(&mut link.text, &value, WORD_MAX_METADATA_VALUE_CHARS);
+                }
             }
             Ok(Event::CData(event)) if in_text => {
                 if skip_until.is_some() {
@@ -3682,6 +5741,29 @@ fn parse_word_part_with_entries(
                     }
                 } else {
                     current_text.push_str(event.as_ref());
+                }
+                if let Some(link) = active_link.as_mut() {
+                    bounded_push_chars(
+                        &mut link.text,
+                        event.as_ref(),
+                        WORD_MAX_METADATA_VALUE_CHARS,
+                    );
+                }
+            }
+            Ok(Event::GeneralRef(event)) if in_text => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let value = ofd_reference_text(&event);
+                if in_table {
+                    if in_cell {
+                        cell.push_str(&value);
+                    }
+                } else {
+                    current_text.push_str(&value);
+                }
+                if let Some(link) = active_link.as_mut() {
+                    bounded_push_chars(&mut link.text, &value, WORD_MAX_METADATA_VALUE_CHARS);
                 }
             }
             Ok(Event::End(event)) => {
@@ -3708,6 +5790,19 @@ fn parse_word_part_with_entries(
                     "pPr" if !in_table => in_paragraph_props = false,
                     "numPr" if !in_table => in_numbering_props = false,
                     "tabs" => in_tabs_definition = false,
+                    "hyperlink" => {
+                        hyperlink_depth = hyperlink_depth.saturating_sub(1);
+                        if let Some(link) = active_link.take() {
+                            if parsed.links.len() < WORD_MAX_HYPERLINKS {
+                                parsed.links.push(WordLink {
+                                    target: link.target,
+                                    text: link.text.trim().to_string(),
+                                });
+                            } else {
+                                parsed.truncated = true;
+                            }
+                        }
+                    }
                     "r" if !in_table => {
                         current_format.extend(current_run_format.iter().cloned());
                         current_run_format.clear();
@@ -3772,18 +5867,86 @@ fn parse_word_part_with_entries(
                             if !text.is_empty() {
                                 paragraph_index += 1;
                                 if parsed.blocks.len() < max_blocks {
-                                    let kind = if current_kind == "paragraph"
+                                    let resolved_style = if current_style.is_empty() {
+                                        None
+                                    } else {
+                                        resources.styles.styles.get(&current_style)
+                                    };
+                                    let mut kind = if current_kind == "paragraph"
                                         && current_style.to_ascii_lowercase().contains("heading")
                                     {
                                         "heading".to_string()
                                     } else {
                                         current_kind.clone()
                                     };
+                                    if let Some(style) = resolved_style
+                                        && kind == "paragraph"
+                                    {
+                                        if style.outline_level.is_some()
+                                            || style.name.to_ascii_lowercase().contains("heading")
+                                        {
+                                            kind = "heading".to_string();
+                                        } else if style.numbering.is_some() {
+                                            kind = "list-item".to_string();
+                                        }
+                                    }
+                                    let mut format_tags = current_format.clone();
+                                    format_tags.extend(current_link_tags.iter().cloned());
+                                    let mut numbering_id = current_num_id.clone();
+                                    let mut numbering_level = current_ilvl.clone();
+                                    if let Some(style) = resolved_style {
+                                        if !style.name.is_empty() {
+                                            format_tags.insert(format!(
+                                                "style-name:{}",
+                                                bounded_string(&style.name, 256)
+                                            ));
+                                        }
+                                        if let Some(outline) = &style.outline_level {
+                                            format_tags.insert(format!("outline-level:{outline}"));
+                                        }
+                                        let summary =
+                                            word_style_format_summary(style, &resources.numbering);
+                                        if !summary.is_empty() {
+                                            format_tags.insert(format!("style-format:{summary}"));
+                                        }
+                                        if numbering_id.is_none()
+                                            && let Some((num_id, ilvl)) = &style.numbering
+                                        {
+                                            numbering_id = Some(num_id.clone());
+                                            numbering_level = Some(ilvl.clone());
+                                        }
+                                    }
+                                    if let Some(num_id) = numbering_id
+                                        && num_id != "0"
+                                    {
+                                        let ilvl =
+                                            numbering_level.unwrap_or_else(|| "0".to_string());
+                                        if resolved_style.is_some() && current_num_id.is_none() {
+                                            format_tags.insert(format!("num-id:{num_id}"));
+                                            format_tags.insert(format!("list-level:{ilvl}"));
+                                        }
+                                        if let Some(level) =
+                                            resources.numbering.level(&num_id, &ilvl)
+                                        {
+                                            if let Some(value) = &level.num_format {
+                                                format_tags
+                                                    .insert(format!("numbering-format:{value}"));
+                                            }
+                                            if let Some(value) = &level.level_text {
+                                                format_tags
+                                                    .insert(format!("numbering-text:{value}"));
+                                            }
+                                            if let Some(value) = &level.start {
+                                                format_tags
+                                                    .insert(format!("numbering-start:{value}"));
+                                            }
+                                        }
+                                    }
                                     let mut style_parts = Vec::new();
                                     if !current_style.is_empty() {
                                         style_parts.push(format!("style={current_style}"));
                                     }
-                                    style_parts.extend(current_format.iter().cloned());
+                                    style_parts.extend(format_tags.iter().cloned());
                                     let style =
                                         (!style_parts.is_empty()).then(|| style_parts.join(";"));
                                     parsed.blocks.push(ParsedBlock {
@@ -3797,6 +5960,9 @@ fn parse_word_part_with_entries(
                                     parsed.truncated = true;
                                 }
                             }
+                            current_num_id = None;
+                            current_ilvl = None;
+                            current_link_tags.clear();
                         }
                     }
                     "p" if in_table && in_cell && !cell.ends_with('\n') => {
@@ -3907,7 +6073,12 @@ fn apply_ppt_run_attributes(event: &BytesStart<'_>, tags: &mut BTreeSet<String>)
     }
 }
 
-fn apply_run_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTreeSet<String>) {
+fn apply_run_property(
+    local_name: &str,
+    event: &BytesStart<'_>,
+    tags: &mut BTreeSet<String>,
+    theme: Option<&WordTheme>,
+) {
     match local_name {
         "b" | "i" | "strike" | "dstrike" | "caps" | "smallCaps" => {
             let enabled = attribute_value(event, "val")
@@ -3937,11 +6108,7 @@ fn apply_run_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTree
                 tags.insert(format!("position:{value}"));
             }
         }
-        "color" => {
-            if let Some(value) = attribute_value(event, "val") {
-                tags.insert(format!("color:{value}"));
-            }
-        }
+        "color" => apply_word_color_property(event, tags, theme),
         "highlight" => {
             if let Some(value) = attribute_value(event, "val") {
                 tags.insert(format!("highlight:{value}"));
@@ -3952,14 +6119,7 @@ fn apply_run_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTree
                 tags.insert(format!("align:{value}"));
             }
         }
-        "rFonts" => {
-            for key in ["ascii", "hAnsi", "eastAsia"] {
-                if let Some(value) = attribute_value(event, key) {
-                    tags.insert(format!("font:{value}"));
-                    break;
-                }
-            }
-        }
+        "rFonts" => apply_word_font_property(event, tags, theme),
         "rStyle" => {
             if let Some(value) = attribute_value(event, "val") {
                 tags.insert(format!("run-style:{value}"));
@@ -3971,6 +6131,69 @@ fn apply_run_property(local_name: &str, event: &BytesStart<'_>, tags: &mut BTree
             }
         }
         _ => {}
+    }
+}
+
+fn apply_word_color_property(
+    event: &BytesStart<'_>,
+    tags: &mut BTreeSet<String>,
+    theme: Option<&WordTheme>,
+) {
+    let mut explicit = false;
+    if let Some(value) = attribute_value(event, "val") {
+        tags.insert(format!("color:{value}"));
+        explicit = true;
+    }
+    if let Some(theme_color) = attribute_value(event, "themeColor") {
+        let theme_color = theme_color.trim();
+        if !theme_color.is_empty() {
+            if let Some(resolved) = theme.and_then(|theme| theme.color_for(theme_color)) {
+                tags.insert(format!("theme-color:{theme_color}={resolved}"));
+                if !explicit {
+                    tags.insert(format!("color:{resolved}"));
+                }
+            } else {
+                tags.insert(format!("theme-color:{theme_color}"));
+            }
+        }
+    }
+    for key in ["themeTint", "themeShade"] {
+        if let Some(value) = attribute_value(event, key) {
+            tags.insert(format!("{key}:{value}"));
+        }
+    }
+}
+
+fn apply_word_font_property(
+    event: &BytesStart<'_>,
+    tags: &mut BTreeSet<String>,
+    theme: Option<&WordTheme>,
+) {
+    let mut explicit = false;
+    for key in ["ascii", "hAnsi", "eastAsia"] {
+        if let Some(value) = attribute_value(event, key) {
+            tags.insert(format!("font:{value}"));
+            explicit = true;
+            break;
+        }
+    }
+    let Some(theme) = theme else {
+        return;
+    };
+    let mut resolved = BTreeSet::new();
+    for key in ["asciiTheme", "hAnsiTheme", "eastAsiaTheme", "cstheme"] {
+        if let Some(value) = attribute_value(event, key)
+            && let Some(typeface) = theme.font_for(&value)
+        {
+            let typeface = typeface.trim();
+            if !typeface.is_empty() {
+                tags.insert(format!("theme-font:{key}={typeface}"));
+                resolved.insert(typeface.to_string());
+            }
+        }
+    }
+    if !explicit && let Some(first) = resolved.first() {
+        tags.insert(format!("font:{first}"));
     }
 }
 
@@ -3986,6 +6209,18 @@ fn attribute_value(event: &BytesStart<'_>, local: &str) -> Option<String> {
     for attribute in event.attributes().with_checks(false).flatten() {
         let key = attribute.key.as_ref();
         if key == local || key.ends_with(&format!(":{local}")) {
+            return attribute
+                .normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|value| value.into_owned());
+        }
+    }
+    None
+}
+
+fn attribute_value_exact(event: &BytesStart<'_>, name: &str) -> Option<String> {
+    for attribute in event.attributes().with_checks(false).flatten() {
+        if attribute.key.as_ref() == name {
             return attribute
                 .normalized_value(XmlVersion::Implicit1_0)
                 .ok()
@@ -4459,6 +6694,1361 @@ struct ParsedSlide {
     layout: Option<String>,
 }
 
+const PPTX_MAX_COMMENT_PARTS: usize = 256;
+const PPTX_MAX_COMMENTS: usize = 1024;
+const PPTX_MAX_SECTIONS: usize = 128;
+const PPTX_MAX_SECTION_SLIDES: usize = 4096;
+const PPTX_MAX_PRESENTATION_SLIDES: usize = 16_384;
+const PPTX_MAX_LAYOUTS: usize = 512;
+const PPTX_MAX_MASTERS: usize = 128;
+const PPTX_MAX_CHARTS: usize = 256;
+const PPTX_MAX_CHART_SERIES: usize = 64;
+const PPTX_MAX_CHART_POINTS: usize = 256;
+const PPTX_MAX_CHART_TYPES: usize = 16;
+const PPTX_MAX_PART_RELS: usize = 256;
+const PPTX_MAX_PART_TEXT_CHARS: usize = 2048;
+const PPTX_MAX_PART_STYLES: usize = 128;
+const PPTX_MAX_RELATIONSHIP_SUMMARY_CHARS: usize = 4096;
+const PPTX_MAX_METADATA_VALUE_CHARS: usize = 4096;
+const PPTX_MAX_COMMENT_TEXT_CHARS: usize = 2048;
+const PPTX_MAX_CHART_FORMULA_CHARS: usize = 256;
+const PPTX_MAX_CHART_NAME_CHARS: usize = 128;
+
+#[derive(Debug, Default)]
+struct PptxMetadata {
+    values: BTreeMap<String, String>,
+    truncated: bool,
+    input_incomplete: bool,
+}
+
+struct ParsedPptx {
+    slides: Vec<ParsedSlide>,
+    metadata: PptxMetadata,
+    truncated: bool,
+    input_truncated: bool,
+}
+
+#[derive(Debug, Default)]
+struct PptxSectionInfo {
+    name: String,
+    slide_ids: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct PptxPresentationInfo {
+    slide_size: Option<String>,
+    slide_size_type: Option<String>,
+    slide_ids: Vec<String>,
+    sections: Vec<PptxSectionInfo>,
+    truncated: bool,
+}
+
+fn parse_pptx_presentation_info(xml: &str) -> std::result::Result<PptxPresentationInfo, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut info = PptxPresentationInfo::default();
+    let mut depth = 0usize;
+    let mut section_list_depth: Option<usize> = None;
+    let mut skip_until: Option<usize> = None;
+    let mut started_sections = 0usize;
+    let mut current_section: Option<PptxSectionInfo> = None;
+    let mut current_section_depth: Option<usize> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "sectionLst" if section_list_depth.is_none() => {
+                        section_list_depth = Some(depth);
+                    }
+                    "section" if section_list_depth.is_some() && current_section.is_none() => {
+                        if started_sections >= PPTX_MAX_SECTIONS {
+                            info.truncated = true;
+                            skip_until = Some(depth);
+                            continue;
+                        }
+                        started_sections += 1;
+                        let name = attribute_value(&event, "name").unwrap_or_default();
+                        current_section = Some(PptxSectionInfo {
+                            name: bounded_string(name.trim(), 256),
+                            slide_ids: Vec::new(),
+                        });
+                        current_section_depth = Some(depth);
+                    }
+                    "sldId" => {
+                        let id = attribute_value_exact(&event, "id").unwrap_or_default();
+                        let id = id.trim();
+                        if !id.is_empty() {
+                            if let Some(section) = current_section.as_mut() {
+                                if section.slide_ids.len() < PPTX_MAX_SECTION_SLIDES {
+                                    section.slide_ids.push(bounded_string(id, 64));
+                                } else {
+                                    info.truncated = true;
+                                }
+                            } else if section_list_depth.is_none() {
+                                if info.slide_ids.len() < PPTX_MAX_PRESENTATION_SLIDES {
+                                    info.slide_ids.push(bounded_string(id, 64));
+                                } else {
+                                    info.truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    "sldSz" => {
+                        if let (Some(cx), Some(cy)) = (
+                            attribute_value_exact(&event, "cx"),
+                            attribute_value_exact(&event, "cy"),
+                        ) {
+                            let cx = cx.trim();
+                            let cy = cy.trim();
+                            if !cx.is_empty()
+                                && !cy.is_empty()
+                                && cx.chars().all(|character| character.is_ascii_digit())
+                                && cy.chars().all(|character| character.is_ascii_digit())
+                            {
+                                info.slide_size = Some(format!(
+                                    "{}x{}",
+                                    bounded_string(cx, 32),
+                                    bounded_string(cy, 32)
+                                ));
+                            }
+                        }
+                        if let Some(kind) = attribute_value(&event, "type") {
+                            let kind = kind.trim();
+                            if !kind.is_empty() {
+                                info.slide_size_type = Some(bounded_string(kind, 64));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "section" if section_list_depth.is_some() && current_section.is_none() => {
+                        if started_sections >= PPTX_MAX_SECTIONS {
+                            info.truncated = true;
+                            continue;
+                        }
+                        started_sections += 1;
+                        let name = attribute_value(&event, "name").unwrap_or_default();
+                        info.sections.push(PptxSectionInfo {
+                            name: bounded_string(name.trim(), 256),
+                            slide_ids: Vec::new(),
+                        });
+                    }
+                    "sldId" => {
+                        let id = attribute_value_exact(&event, "id").unwrap_or_default();
+                        let id = id.trim();
+                        if !id.is_empty() {
+                            if let Some(section) = current_section.as_mut() {
+                                if section.slide_ids.len() < PPTX_MAX_SECTION_SLIDES {
+                                    section.slide_ids.push(bounded_string(id, 64));
+                                } else {
+                                    info.truncated = true;
+                                }
+                            } else if section_list_depth.is_none() {
+                                if info.slide_ids.len() < PPTX_MAX_PRESENTATION_SLIDES {
+                                    info.slide_ids.push(bounded_string(id, 64));
+                                } else {
+                                    info.truncated = true;
+                                }
+                            }
+                        }
+                    }
+                    "sldSz" => {
+                        if let (Some(cx), Some(cy)) = (
+                            attribute_value_exact(&event, "cx"),
+                            attribute_value_exact(&event, "cy"),
+                        ) {
+                            let cx = cx.trim();
+                            let cy = cy.trim();
+                            if !cx.is_empty()
+                                && !cy.is_empty()
+                                && cx.chars().all(|character| character.is_ascii_digit())
+                                && cy.chars().all(|character| character.is_ascii_digit())
+                            {
+                                info.slide_size = Some(format!(
+                                    "{}x{}",
+                                    bounded_string(cx, 32),
+                                    bounded_string(cy, 32)
+                                ));
+                            }
+                        }
+                        if let Some(kind) = attribute_value(&event, "type") {
+                            let kind = kind.trim();
+                            if !kind.is_empty() {
+                                info.slide_size_type = Some(bounded_string(kind, 64));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(event)) => {
+                if let Some(at) = skip_until {
+                    if at == depth {
+                        skip_until = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "section" && current_section_depth == Some(depth) {
+                    if let Some(section) = current_section.take() {
+                        info.sections.push(section);
+                    }
+                    current_section_depth = None;
+                }
+                if local == "sectionLst" && section_list_depth == Some(depth) {
+                    section_list_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(info)
+}
+
+fn parse_comment_authors(xml: &str) -> std::result::Result<BTreeMap<String, String>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut authors = BTreeMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if matches!(local, "cmAuthor" | "author" | "commentAuthor")
+                    && authors.len() < 2048
+                    && let (Some(id), Some(name)) = (
+                        attribute_value_exact(&event, "id")
+                            .or_else(|| attribute_value(&event, "id")),
+                        attribute_value_exact(&event, "name")
+                            .or_else(|| attribute_value(&event, "name")),
+                    )
+                    && !id.trim().is_empty()
+                    && !name.trim().is_empty()
+                {
+                    authors.insert(id, bounded_string(name.trim(), 256));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(authors)
+}
+
+#[derive(Debug, Default)]
+struct PptxCommentBuilder {
+    depth: usize,
+    author_id: String,
+    author_raw: String,
+    date: String,
+    index: String,
+    text: String,
+    capture_depth: Option<usize>,
+    truncated: bool,
+}
+
+#[derive(Debug, Default)]
+struct PptxComment {
+    author: String,
+    date: String,
+    text: String,
+    index: String,
+}
+
+fn pptx_comment_builder(event: &BytesStart<'_>, depth: usize) -> PptxCommentBuilder {
+    PptxCommentBuilder {
+        depth,
+        author_id: attribute_value(event, "authorId")
+            .or_else(|| attribute_value(event, "author-id"))
+            .unwrap_or_default(),
+        author_raw: attribute_value(event, "author").unwrap_or_default(),
+        date: attribute_value(event, "dt")
+            .or_else(|| attribute_value(event, "created"))
+            .or_else(|| attribute_value(event, "date"))
+            .unwrap_or_default(),
+        index: attribute_value(event, "idx")
+            .or_else(|| attribute_value(event, "index"))
+            .unwrap_or_default(),
+        text: String::new(),
+        capture_depth: None,
+        truncated: false,
+    }
+}
+
+fn finalize_pptx_comment(
+    builder: PptxCommentBuilder,
+    authors: &BTreeMap<String, String>,
+) -> PptxComment {
+    let author_id = builder.author_id.trim();
+    let author_raw = builder.author_raw.trim();
+    let author = if !author_id.is_empty() {
+        authors.get(author_id).cloned().unwrap_or_else(|| {
+            if author_raw.is_empty() {
+                author_id.to_string()
+            } else {
+                author_raw.to_string()
+            }
+        })
+    } else {
+        author_raw.to_string()
+    };
+    PptxComment {
+        author: bounded_string(&author, 256),
+        date: bounded_string(builder.date.trim(), 128),
+        text: builder.text.trim().to_string(),
+        index: bounded_string(builder.index.trim(), 64),
+    }
+}
+
+fn parse_pptx_comments_xml(
+    xml: &str,
+    authors: &BTreeMap<String, String>,
+) -> std::result::Result<(Vec<PptxComment>, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut skip_until: Option<usize> = None;
+    let mut started = 0usize;
+    let mut truncated = false;
+    let mut entries = Vec::new();
+    let mut current: Option<PptxCommentBuilder> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if current.is_none() && matches!(local, "cm" | "comment" | "modernComment") {
+                    if started >= PPTX_MAX_COMMENTS {
+                        truncated = true;
+                        skip_until = Some(depth);
+                        continue;
+                    }
+                    started += 1;
+                    current = Some(pptx_comment_builder(&event, depth));
+                    continue;
+                }
+                if let Some(builder) = current.as_mut()
+                    && matches!(local, "text" | "t")
+                    && builder.capture_depth.is_none()
+                {
+                    builder.capture_depth = Some(depth);
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_until.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if current.is_none() && matches!(local, "cm" | "comment" | "modernComment") {
+                    if started >= PPTX_MAX_COMMENTS {
+                        truncated = true;
+                        continue;
+                    }
+                    started += 1;
+                    let builder = pptx_comment_builder(&event, depth);
+                    entries.push(finalize_pptx_comment(builder, authors));
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if let Some(builder) = current.as_mut()
+                    && builder.capture_depth.is_some()
+                {
+                    let value = event.xml_content(XmlVersion::Implicit1_0);
+                    if bounded_push_chars(&mut builder.text, &value, PPTX_MAX_COMMENT_TEXT_CHARS) {
+                        builder.truncated = true;
+                    }
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if let Some(builder) = current.as_mut()
+                    && builder.capture_depth.is_some()
+                    && bounded_push_chars(
+                        &mut builder.text,
+                        event.as_ref(),
+                        PPTX_MAX_COMMENT_TEXT_CHARS,
+                    )
+                {
+                    builder.truncated = true;
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some(builder) = current.as_mut()
+                    && builder.capture_depth.is_some()
+                {
+                    let value = ofd_reference_text(&event);
+                    if bounded_push_chars(&mut builder.text, &value, PPTX_MAX_COMMENT_TEXT_CHARS) {
+                        builder.truncated = true;
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                if let Some(at) = skip_until {
+                    if at == depth {
+                        skip_until = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if let Some(builder) = current.as_mut()
+                    && builder.capture_depth == Some(depth)
+                {
+                    builder.capture_depth = None;
+                }
+                if matches!(local, "cm" | "comment" | "modernComment")
+                    && current
+                        .as_ref()
+                        .is_some_and(|builder| builder.depth == depth)
+                    && let Some(builder) = current.take()
+                {
+                    if builder.truncated {
+                        truncated = true;
+                    }
+                    entries.push(finalize_pptx_comment(builder, authors));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok((entries, truncated))
+}
+
+#[derive(Debug, Default)]
+struct PptxPartSummary {
+    name: String,
+    text: String,
+    styles: String,
+    relationships: String,
+    truncated: bool,
+}
+
+fn insert_ppt_style_tag(tags: &mut BTreeSet<String>, tag: String) -> bool {
+    if tags.len() >= PPTX_MAX_PART_STYLES && !tags.contains(&tag) {
+        return true;
+    }
+    tags.insert(tag);
+    false
+}
+
+fn insert_ppt_run_props_attributes(event: &BytesStart<'_>, tags: &mut BTreeSet<String>) -> bool {
+    let mut temporary = BTreeSet::new();
+    apply_ppt_run_attributes(event, &mut temporary);
+    let mut overflow = false;
+    for tag in temporary {
+        overflow |= insert_ppt_style_tag(tags, tag);
+    }
+    overflow
+}
+
+fn parse_pptx_part_summary_xml(xml: &str) -> std::result::Result<PptxPartSummary, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut name = String::new();
+    let mut text = String::new();
+    let mut style_tags: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    let mut in_text = false;
+    let mut in_run_props = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "cSld" | "sldLayout" | "sldMaster" => {
+                        if name.is_empty()
+                            && let Some(value) = attribute_value(&event, "name")
+                        {
+                            name = bounded_string(value.trim(), 256);
+                        }
+                    }
+                    "rPr" | "defRPr" => {
+                        in_run_props = true;
+                        if insert_ppt_run_props_attributes(&event, &mut style_tags) {
+                            truncated = true;
+                        }
+                    }
+                    "latin" if in_run_props => {
+                        if let Some(typeface) = attribute_value(&event, "typeface")
+                            && insert_ppt_style_tag(&mut style_tags, format!("font:{typeface}"))
+                        {
+                            truncated = true;
+                        }
+                    }
+                    "srgbClr" if in_run_props => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && insert_ppt_style_tag(&mut style_tags, format!("color:{value}"))
+                        {
+                            truncated = true;
+                        }
+                    }
+                    "schemeClr" if in_run_props => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && insert_ppt_style_tag(
+                                &mut style_tags,
+                                format!("color:scheme:{value}"),
+                            )
+                        {
+                            truncated = true;
+                        }
+                    }
+                    "t" => in_text = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "cSld" | "sldLayout" | "sldMaster" => {
+                        if name.is_empty()
+                            && let Some(value) = attribute_value(&event, "name")
+                        {
+                            name = bounded_string(value.trim(), 256);
+                        }
+                    }
+                    "rPr" | "defRPr" => {
+                        if insert_ppt_run_props_attributes(&event, &mut style_tags) {
+                            truncated = true;
+                        }
+                    }
+                    "latin" if in_run_props => {
+                        if let Some(typeface) = attribute_value(&event, "typeface")
+                            && insert_ppt_style_tag(&mut style_tags, format!("font:{typeface}"))
+                        {
+                            truncated = true;
+                        }
+                    }
+                    "srgbClr" if in_run_props => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && insert_ppt_style_tag(&mut style_tags, format!("color:{value}"))
+                        {
+                            truncated = true;
+                        }
+                    }
+                    "schemeClr" if in_run_props => {
+                        if let Some(value) = attribute_value(&event, "val")
+                            && insert_ppt_style_tag(
+                                &mut style_tags,
+                                format!("color:scheme:{value}"),
+                            )
+                        {
+                            truncated = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if in_text {
+                    let value = event.xml_content(XmlVersion::Implicit1_0);
+                    if bounded_push_chars(&mut text, &value, PPTX_MAX_PART_TEXT_CHARS) {
+                        truncated = true;
+                    }
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if in_text
+                    && bounded_push_chars(&mut text, event.as_ref(), PPTX_MAX_PART_TEXT_CHARS)
+                {
+                    truncated = true;
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if in_text {
+                    let value = ofd_reference_text(&event);
+                    if bounded_push_chars(&mut text, &value, PPTX_MAX_PART_TEXT_CHARS) {
+                        truncated = true;
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                match local {
+                    "rPr" | "defRPr" => in_run_props = false,
+                    "t" => in_text = false,
+                    "p" if !text.is_empty()
+                        && !text.ends_with('\n')
+                        && bounded_push_chars(&mut text, "\n", PPTX_MAX_PART_TEXT_CHARS) =>
+                    {
+                        truncated = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let text = normalize_text(text.trim().to_string());
+    let styles = bounded_string(
+        &style_tags.into_iter().collect::<Vec<_>>().join(","),
+        PPTX_MAX_METADATA_VALUE_CHARS,
+    );
+    Ok(PptxPartSummary {
+        name,
+        text,
+        styles,
+        relationships: String::new(),
+        truncated,
+    })
+}
+
+fn parse_pptx_part_relationships_summary(
+    package: &Package<'_>,
+    part: &str,
+) -> std::result::Result<(String, bool), String> {
+    let rels_name = part_rels_name(part);
+    if !package.contains(&rels_name) {
+        return Ok((String::new(), false));
+    }
+    let xml = package.read_text(&rels_name)?;
+    let rels = relationships_full(&xml)?;
+    let mut truncated = false;
+    let mut entries = Vec::new();
+    for relationship in rels {
+        if entries.len() >= PPTX_MAX_PART_RELS {
+            truncated = true;
+            break;
+        }
+        let kind = relationship
+            .kind
+            .rsplit('/')
+            .next()
+            .unwrap_or(relationship.kind.as_str());
+        let target = if relationship.external {
+            format!("{} (external)", relationship.target)
+        } else {
+            relationship.target
+        };
+        entries.push(format!("{}:{}={}", relationship.id, kind, target));
+    }
+    entries.sort();
+    let mut summary = String::new();
+    for entry in entries {
+        if !summary.is_empty()
+            && bounded_push_chars(&mut summary, ";", PPTX_MAX_RELATIONSHIP_SUMMARY_CHARS)
+        {
+            truncated = true;
+            break;
+        }
+        if bounded_push_chars(&mut summary, &entry, PPTX_MAX_RELATIONSHIP_SUMMARY_CHARS) {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((summary, truncated))
+}
+
+#[derive(Debug, Default)]
+struct PptxChartSeries {
+    name: String,
+    categories: BTreeMap<usize, String>,
+    values: BTreeMap<usize, String>,
+    category_formula: String,
+    value_formula: String,
+    next_category: usize,
+    next_value: usize,
+}
+
+#[derive(Debug, Default)]
+struct PptxChartSummary {
+    types: Vec<String>,
+    title: String,
+    series: Vec<PptxChartSeries>,
+    external_data_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PptxChartZone {
+    None,
+    SeriesName,
+    Category,
+    Value,
+}
+
+fn parse_pptx_chart_xml(xml: &str) -> std::result::Result<(PptxChartSummary, bool), String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut summary = PptxChartSummary::default();
+    let mut truncated = false;
+    let mut depth = 0usize;
+    let mut skip_series_depth: Option<usize> = None;
+    let mut current_series: Option<PptxChartSeries> = None;
+    let mut series_depth: Option<usize> = None;
+    let mut zone = PptxChartZone::None;
+    let mut zone_depth: Option<usize> = None;
+    let mut current_point_index: Option<usize> = None;
+    let mut in_value = false;
+    let mut value_buf = String::new();
+    let mut in_formula = false;
+    let mut formula_buf = String::new();
+    let mut in_t = false;
+    let mut t_buf = String::new();
+    let mut title_depth: Option<usize> = None;
+    let mut title_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if skip_series_depth.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "ser" && current_series.is_none() {
+                    if summary.series.len() >= PPTX_MAX_CHART_SERIES {
+                        truncated = true;
+                        skip_series_depth = Some(depth);
+                        continue;
+                    }
+                    current_series = Some(PptxChartSeries::default());
+                    series_depth = Some(depth);
+                    zone = PptxChartZone::None;
+                    zone_depth = None;
+                    current_point_index = None;
+                    continue;
+                }
+                if local == "title" && current_series.is_none() && title_depth.is_none() {
+                    title_depth = Some(depth);
+                    continue;
+                }
+                if current_series.is_none() {
+                    if local.ends_with("Chart") && !local.eq_ignore_ascii_case("chart") {
+                        if summary.types.len() < PPTX_MAX_CHART_TYPES {
+                            let name = bounded_string(local, 64);
+                            if !summary.types.iter().any(|existing| existing == &name) {
+                                summary.types.push(name);
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    if local == "externalData" {
+                        if let Some(id) = relationship_id(&event)? {
+                            summary.external_data_id = Some(id);
+                        } else if let Some(id) = attribute_value_exact(&event, "id") {
+                            summary.external_data_id = Some(id);
+                        }
+                    }
+                }
+                if current_series.is_some() {
+                    match local {
+                        "tx" if zone == PptxChartZone::None => {
+                            zone = PptxChartZone::SeriesName;
+                            zone_depth = Some(depth);
+                        }
+                        "cat" | "xVal" if zone == PptxChartZone::None => {
+                            zone = PptxChartZone::Category;
+                            zone_depth = Some(depth);
+                        }
+                        "val" | "yVal" if zone == PptxChartZone::None => {
+                            zone = PptxChartZone::Value;
+                            zone_depth = Some(depth);
+                        }
+                        "pt" if zone != PptxChartZone::None => {
+                            current_point_index = attribute_value(&event, "idx")
+                                .and_then(|value| value.trim().parse::<usize>().ok());
+                        }
+                        "f" if zone != PptxChartZone::None => {
+                            in_formula = true;
+                            formula_buf.clear();
+                        }
+                        "v" if zone != PptxChartZone::None => {
+                            in_value = true;
+                            value_buf.clear();
+                        }
+                        "t" if zone == PptxChartZone::SeriesName => {
+                            in_t = true;
+                            t_buf.clear();
+                        }
+                        _ => {}
+                    }
+                } else if title_depth.is_some() {
+                    if local == "v" {
+                        in_value = true;
+                        value_buf.clear();
+                    }
+                    if local == "t" {
+                        in_t = true;
+                        t_buf.clear();
+                    }
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if skip_series_depth.is_some() {
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if current_series.is_none() {
+                    if local == "externalData" {
+                        if let Some(id) = relationship_id(&event)? {
+                            summary.external_data_id = Some(id);
+                        } else if let Some(id) = attribute_value_exact(&event, "id") {
+                            summary.external_data_id = Some(id);
+                        }
+                    }
+                    if local == "ser" && summary.series.len() < PPTX_MAX_CHART_SERIES {
+                        summary.series.push(PptxChartSeries::default());
+                    }
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if in_value || in_formula || in_t {
+                    let value = event.xml_content(XmlVersion::Implicit1_0);
+                    if in_value
+                        && bounded_push_chars(&mut value_buf, &value, PPTX_MAX_CHART_NAME_CHARS)
+                    {
+                        truncated = true;
+                    }
+                    if in_formula
+                        && bounded_push_chars(
+                            &mut formula_buf,
+                            &value,
+                            PPTX_MAX_CHART_FORMULA_CHARS,
+                        )
+                    {
+                        truncated = true;
+                    }
+                    if in_t && bounded_push_chars(&mut t_buf, &value, PPTX_MAX_CHART_NAME_CHARS) {
+                        truncated = true;
+                    }
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if in_value || in_formula || in_t {
+                    let value = event.as_ref();
+                    if in_value
+                        && bounded_push_chars(&mut value_buf, value, PPTX_MAX_CHART_NAME_CHARS)
+                    {
+                        truncated = true;
+                    }
+                    if in_formula
+                        && bounded_push_chars(&mut formula_buf, value, PPTX_MAX_CHART_FORMULA_CHARS)
+                    {
+                        truncated = true;
+                    }
+                    if in_t && bounded_push_chars(&mut t_buf, value, PPTX_MAX_CHART_NAME_CHARS) {
+                        truncated = true;
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if in_value || in_formula || in_t {
+                    let value = ofd_reference_text(&event);
+                    if in_value
+                        && bounded_push_chars(&mut value_buf, &value, PPTX_MAX_CHART_NAME_CHARS)
+                    {
+                        truncated = true;
+                    }
+                    if in_formula
+                        && bounded_push_chars(
+                            &mut formula_buf,
+                            &value,
+                            PPTX_MAX_CHART_FORMULA_CHARS,
+                        )
+                    {
+                        truncated = true;
+                    }
+                    if in_t && bounded_push_chars(&mut t_buf, &value, PPTX_MAX_CHART_NAME_CHARS) {
+                        truncated = true;
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                if let Some(at) = skip_series_depth {
+                    if at == depth {
+                        skip_series_depth = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                let local_name = event.local_name();
+                let local = local_name.as_ref();
+                if local == "v" && in_value {
+                    in_value = false;
+                    let value = value_buf.trim().to_string();
+                    if let Some(series) = current_series.as_mut() {
+                        match zone {
+                            PptxChartZone::SeriesName => {
+                                if series.name.is_empty() && !value.is_empty() {
+                                    series.name = bounded_string(&value, PPTX_MAX_CHART_NAME_CHARS);
+                                }
+                            }
+                            PptxChartZone::Category => {
+                                let index = current_point_index.unwrap_or(series.next_category);
+                                if index >= PPTX_MAX_CHART_POINTS {
+                                    truncated = true;
+                                } else if !value.is_empty() {
+                                    series.categories.insert(
+                                        index,
+                                        bounded_string(&value, PPTX_MAX_CHART_NAME_CHARS),
+                                    );
+                                }
+                                series.next_category = index.saturating_add(1);
+                            }
+                            PptxChartZone::Value => {
+                                let index = current_point_index.unwrap_or(series.next_value);
+                                if index >= PPTX_MAX_CHART_POINTS {
+                                    truncated = true;
+                                } else if !value.is_empty() {
+                                    series.values.insert(
+                                        index,
+                                        bounded_string(&value, PPTX_MAX_CHART_NAME_CHARS),
+                                    );
+                                }
+                                series.next_value = index.saturating_add(1);
+                            }
+                            PptxChartZone::None => {}
+                        }
+                    } else if title_depth.is_some() && !value.is_empty() {
+                        if !title_buf.is_empty() {
+                            let _ = bounded_push_chars(&mut title_buf, " ", 256);
+                        }
+                        let _ = bounded_push_chars(&mut title_buf, &value, 256);
+                    }
+                    value_buf.clear();
+                }
+                if local == "t" && in_t {
+                    in_t = false;
+                    let value = t_buf.trim().to_string();
+                    if let Some(series) = current_series.as_mut() {
+                        if zone == PptxChartZone::SeriesName
+                            && series.name.is_empty()
+                            && !value.is_empty()
+                        {
+                            series.name = bounded_string(&value, PPTX_MAX_CHART_NAME_CHARS);
+                        }
+                    } else if title_depth.is_some() && !value.is_empty() {
+                        if !title_buf.is_empty() {
+                            let _ = bounded_push_chars(&mut title_buf, " ", 256);
+                        }
+                        let _ = bounded_push_chars(&mut title_buf, &value, 256);
+                    }
+                    t_buf.clear();
+                }
+                if local == "f" && in_formula {
+                    in_formula = false;
+                    let value = formula_buf.trim().to_string();
+                    if let Some(series) = current_series.as_mut() {
+                        match zone {
+                            PptxChartZone::Category => {
+                                if series.category_formula.is_empty() && !value.is_empty() {
+                                    series.category_formula =
+                                        bounded_string(&value, PPTX_MAX_CHART_FORMULA_CHARS);
+                                }
+                            }
+                            PptxChartZone::Value
+                                if series.value_formula.is_empty() && !value.is_empty() =>
+                            {
+                                series.value_formula =
+                                    bounded_string(&value, PPTX_MAX_CHART_FORMULA_CHARS);
+                            }
+                            _ => {}
+                        }
+                    }
+                    formula_buf.clear();
+                }
+                if local == "pt" {
+                    current_point_index = None;
+                }
+                if local == "ser" && series_depth == Some(depth) {
+                    if let Some(series) = current_series.take() {
+                        summary.series.push(series);
+                    }
+                    series_depth = None;
+                    zone = PptxChartZone::None;
+                    zone_depth = None;
+                    current_point_index = None;
+                }
+                if zone_depth == Some(depth) {
+                    zone = PptxChartZone::None;
+                    zone_depth = None;
+                    current_point_index = None;
+                }
+                if title_depth == Some(depth) && local == "title" {
+                    title_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let title = bounded_string(&normalize_text(title_buf.trim().to_string()), 256);
+    summary.title = title;
+    Ok((summary, truncated))
+}
+
+fn join_chart_points(points: &BTreeMap<usize, String>) -> (String, bool) {
+    let mut output = String::new();
+    let mut truncated = false;
+    for value in points.values() {
+        if !output.is_empty() && bounded_push_chars(&mut output, "|", PPTX_MAX_METADATA_VALUE_CHARS)
+        {
+            truncated = true;
+            break;
+        }
+        if bounded_push_chars(&mut output, value, PPTX_MAX_METADATA_VALUE_CHARS) {
+            truncated = true;
+            break;
+        }
+    }
+    (output, truncated)
+}
+
+fn insert_pptx_chart_metadata(
+    metadata: &mut PptxMetadata,
+    index: usize,
+    summary: &PptxChartSummary,
+    chart_truncated: bool,
+) {
+    let prefix = format!("chart[{index}]");
+    metadata
+        .values
+        .insert(format!("{prefix}/present"), "true".to_string());
+    if !summary.types.is_empty() {
+        metadata
+            .values
+            .insert(format!("{prefix}/types"), summary.types.join(","));
+    }
+    if !summary.title.is_empty() {
+        metadata
+            .values
+            .insert(format!("{prefix}/title"), summary.title.clone());
+    }
+    metadata.values.insert(
+        format!("{prefix}/series-count"),
+        summary.series.len().to_string(),
+    );
+    for (series_index, series) in summary.series.iter().enumerate() {
+        let series_prefix = format!("{prefix}/series[{}]", series_index + 1);
+        metadata
+            .values
+            .insert(format!("{series_prefix}/name"), series.name.clone());
+        let (categories, category_truncated) = join_chart_points(&series.categories);
+        if !categories.is_empty() {
+            metadata
+                .values
+                .insert(format!("{series_prefix}/categories"), categories);
+        }
+        let (values, value_truncated) = join_chart_points(&series.values);
+        if !values.is_empty() {
+            metadata
+                .values
+                .insert(format!("{series_prefix}/values"), values);
+        }
+        if category_truncated || value_truncated {
+            metadata.truncated = true;
+        }
+        if !series.category_formula.is_empty() {
+            metadata.values.insert(
+                format!("{series_prefix}/category-formula"),
+                series.category_formula.clone(),
+            );
+        }
+        if !series.value_formula.is_empty() {
+            metadata.values.insert(
+                format!("{series_prefix}/value-formula"),
+                series.value_formula.clone(),
+            );
+        }
+    }
+    if chart_truncated {
+        metadata.truncated = true;
+        metadata
+            .values
+            .insert(format!("{prefix}/truncated"), "true".to_string());
+    }
+}
+
+fn add_pptx_part_summaries(
+    package: &Package<'_>,
+    prefix: &str,
+    directory: &str,
+    max_parts: usize,
+    metadata: &mut PptxMetadata,
+) -> std::result::Result<(), String> {
+    let mut parts: Vec<String> = package
+        .names
+        .iter()
+        .filter(|name| name.starts_with(directory) && name.ends_with(".xml"))
+        .cloned()
+        .collect();
+    parts.sort_by(|left, right| natural_cmp(left, right).then_with(|| left.cmp(right)));
+    if parts.len() > max_parts {
+        metadata.truncated = true;
+        parts.truncate(max_parts);
+    }
+    for (index, part) in parts.iter().enumerate() {
+        let xml = package.read_text(part)?;
+        let mut summary = parse_pptx_part_summary_xml(&xml)?;
+        let (relationships, rels_truncated) = parse_pptx_part_relationships_summary(package, part)?;
+        summary.relationships = relationships;
+        let part_truncated = summary.truncated || rels_truncated;
+        if part_truncated {
+            metadata.truncated = true;
+        }
+        let key = format!("{prefix}[{}]", index + 1);
+        metadata
+            .values
+            .insert(format!("{key}/present"), "true".to_string());
+        if !summary.name.is_empty() {
+            metadata.values.insert(format!("{key}/name"), summary.name);
+        }
+        if !summary.text.is_empty() {
+            metadata.values.insert(format!("{key}/text"), summary.text);
+        }
+        if !summary.styles.is_empty() {
+            metadata
+                .values
+                .insert(format!("{key}/styles"), summary.styles);
+        }
+        if !summary.relationships.is_empty() {
+            metadata
+                .values
+                .insert(format!("{key}/relationships"), summary.relationships);
+        }
+        if part_truncated {
+            metadata
+                .values
+                .insert(format!("{key}/truncated"), "true".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn parse_pptx_metadata(package: &Package<'_>) -> std::result::Result<PptxMetadata, String> {
+    let mut metadata = PptxMetadata::default();
+    if package.contains("ppt/presentation.xml") {
+        let xml = package.read_text("ppt/presentation.xml")?;
+        let info = parse_pptx_presentation_info(&xml)?;
+        if info.truncated {
+            metadata.truncated = true;
+        }
+        if let Some(size) = info.slide_size {
+            metadata
+                .values
+                .insert("presentation/slide-size".to_string(), size);
+        }
+        if let Some(kind) = info.slide_size_type {
+            metadata
+                .values
+                .insert("presentation/slide-size-type".to_string(), kind);
+        }
+        if !info.sections.is_empty() {
+            metadata.values.insert(
+                "sections/count".to_string(),
+                info.sections.len().to_string(),
+            );
+        }
+        for (index, section) in info.sections.iter().enumerate() {
+            let number = index + 1;
+            metadata
+                .values
+                .insert(format!("section[{number}]/name"), section.name.clone());
+            metadata.values.insert(
+                format!("section[{number}]/slide-ids"),
+                section.slide_ids.join(","),
+            );
+            let mut slide_indices = Vec::new();
+            for id in &section.slide_ids {
+                if let Some(position) = info.slide_ids.iter().position(|candidate| candidate == id)
+                {
+                    slide_indices.push((position + 1).to_string());
+                }
+            }
+            if !slide_indices.is_empty() {
+                metadata.values.insert(
+                    format!("section[{number}]/slide-indices"),
+                    slide_indices.join(","),
+                );
+            }
+        }
+    }
+
+    let mut authors = BTreeMap::new();
+    for part in ["ppt/commentAuthors.xml", "ppt/authors.xml"] {
+        if package.contains(part) {
+            let xml = package.read_text(part)?;
+            authors.extend(parse_comment_authors(&xml)?);
+        }
+    }
+    let mut comment_parts: Vec<String> = package
+        .names
+        .iter()
+        .filter(|name| name.starts_with("ppt/comments/") && name.ends_with(".xml"))
+        .cloned()
+        .collect();
+    comment_parts.sort_by(|left, right| natural_cmp(left, right).then_with(|| left.cmp(right)));
+    if comment_parts.len() > PPTX_MAX_COMMENT_PARTS {
+        metadata.truncated = true;
+        comment_parts.truncate(PPTX_MAX_COMMENT_PARTS);
+    }
+    let mut comment_index = 0usize;
+    for part in comment_parts {
+        let xml = package.read_text(&part)?;
+        let (comments, comments_truncated) = parse_pptx_comments_xml(&xml, &authors)?;
+        if comments_truncated {
+            metadata.truncated = true;
+        }
+        for comment in comments {
+            if comment_index >= PPTX_MAX_COMMENTS {
+                metadata.truncated = true;
+                break;
+            }
+            comment_index += 1;
+            let prefix = format!("comment[{comment_index}]");
+            metadata
+                .values
+                .insert(format!("{prefix}/author"), comment.author);
+            metadata
+                .values
+                .insert(format!("{prefix}/text"), comment.text);
+            if !comment.date.is_empty() {
+                metadata
+                    .values
+                    .insert(format!("{prefix}/date"), comment.date);
+            }
+            if !comment.index.is_empty() {
+                metadata
+                    .values
+                    .insert(format!("{prefix}/index"), comment.index);
+            }
+        }
+        if comment_index >= PPTX_MAX_COMMENTS {
+            break;
+        }
+    }
+
+    add_pptx_part_summaries(
+        package,
+        "layout",
+        "ppt/slideLayouts/",
+        PPTX_MAX_LAYOUTS,
+        &mut metadata,
+    )?;
+    add_pptx_part_summaries(
+        package,
+        "master",
+        "ppt/slideMasters/",
+        PPTX_MAX_MASTERS,
+        &mut metadata,
+    )?;
+
+    let mut chart_parts: Vec<String> = package
+        .names
+        .iter()
+        .filter(|name| name.starts_with("ppt/charts/") && name.ends_with(".xml"))
+        .cloned()
+        .collect();
+    chart_parts.sort_by(|left, right| natural_cmp(left, right).then_with(|| left.cmp(right)));
+    if chart_parts.len() > PPTX_MAX_CHARTS {
+        metadata.truncated = true;
+        chart_parts.truncate(PPTX_MAX_CHARTS);
+    }
+    for (index, part) in chart_parts.iter().enumerate() {
+        let xml = package.read_text(part)?;
+        let (summary, chart_truncated) = parse_pptx_chart_xml(&xml)?;
+        let number = index + 1;
+        let prefix = format!("chart[{number}]");
+        let rels_name = part_rels_name(part);
+        if package.contains(&rels_name) {
+            let rels_xml = package.read_text(&rels_name)?;
+            let rels = relationships_full(&rels_xml)?;
+            let relation = summary
+                .external_data_id
+                .as_deref()
+                .and_then(|id| rels.iter().find(|relationship| relationship.id == id))
+                .or_else(|| {
+                    rels.iter().find(|relationship| {
+                        if relationship.external {
+                            return false;
+                        }
+                        let lower = relationship.target.to_ascii_lowercase();
+                        relationship.kind.ends_with("/package")
+                            || relationship.kind.ends_with("/oleObject")
+                            || lower.ends_with(".xlsx")
+                            || lower.ends_with(".xlsm")
+                            || lower.ends_with(".xlsb")
+                            || lower.ends_with(".xls")
+                    })
+                });
+            if let Some(relationship) = relation
+                && !relationship.external
+            {
+                let target = resolve_part_path(part_directory(part), &relationship.target);
+                metadata.values.insert(
+                    format!("{prefix}/workbook-path"),
+                    bounded_string(&target, PPTX_MAX_METADATA_VALUE_CHARS),
+                );
+                let present = package.contains(&target);
+                metadata
+                    .values
+                    .insert(format!("{prefix}/workbook-present"), present.to_string());
+                if present {
+                    match package.hash_entry(&target) {
+                        Ok(Some((hash, size))) => {
+                            metadata
+                                .values
+                                .insert(format!("{prefix}/workbook-sha256"), hash);
+                            metadata
+                                .values
+                                .insert(format!("{prefix}/workbook-size"), size.to_string());
+                        }
+                        Ok(None) => metadata.input_incomplete = true,
+                        Err(error) if is_budget_error(&error) => return Err(error),
+                        Err(_) => metadata.input_incomplete = true,
+                    }
+                }
+            }
+        }
+        metadata
+            .values
+            .entry(format!("{prefix}/workbook-present"))
+            .or_insert_with(|| "false".to_string());
+        insert_pptx_chart_metadata(&mut metadata, number, &summary, chart_truncated);
+    }
+    Ok(metadata)
+}
+
 /// Compares two PPTX packages by slide, then by shape inside each slide.
 pub fn compare_pptx_documents_with_budget(
     left: &[u8],
@@ -4478,8 +8068,10 @@ pub fn compare_pptx_documents_with_budget(
             parse_pptx_slides(&package, max_slides)
         },
     );
-    let (left_slides, left_truncated, left_input_truncated) = left_result?;
-    let (right_slides, right_truncated, right_input_truncated) = right_result?;
+    let left_parsed = left_result?;
+    let right_parsed = right_result?;
+    let left_slides = &left_parsed.slides;
+    let right_slides = &right_parsed.slides;
     let left_keys: Vec<String> = left_slides.iter().map(slide_fingerprint).collect();
     let right_keys: Vec<String> = right_slides.iter().map(slide_fingerprint).collect();
     let (left_match, right_match, moved) = align_keys(&left_keys, &right_keys);
@@ -4594,6 +8186,36 @@ pub fn compare_pptx_documents_with_budget(
         }
     }
 
+    let metadata_changes =
+        compare_metadata(&left_parsed.metadata.values, &right_parsed.metadata.values);
+    if !metadata_changes.is_empty() {
+        let shapes = metadata_changes
+            .into_iter()
+            .map(|field| ShapeChange {
+                path: field.path.clone(),
+                name: field.path.clone(),
+                kind: "metadata".to_string(),
+                change: ChangeKind::Changed,
+                geometry: Some(field),
+                font: None,
+                text: None,
+                table: None,
+                media: None,
+            })
+            .collect();
+        slides.push(SlideChange {
+            left_index: None,
+            right_index: None,
+            title: Some("presentation metadata".to_string()),
+            change: ChangeKind::Changed,
+            moved_from: None,
+            layout: None,
+            visibility: None,
+            shapes,
+            notes: None,
+        });
+    }
+
     Ok(PresentationDiff {
         format: "pptx".to_string(),
         left_slides: left_slides.len(),
@@ -4602,15 +8224,24 @@ pub fn compare_pptx_documents_with_budget(
         slides_removed,
         slides_moved,
         slides,
-        truncated: left_truncated || right_truncated,
-        input_truncated: left_input_truncated || right_input_truncated,
+        truncated: left_parsed.truncated || right_parsed.truncated,
+        input_truncated: left_parsed.input_truncated || right_parsed.input_truncated,
     })
+}
+
+/// Extracts bounded presentation-level PPTX metadata (slide size, comments,
+/// sections, layout/master summaries and semantic chart data) for one package.
+pub fn extract_pptx_metadata(
+    bytes: &[u8],
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let package = Package::new(bytes)?;
+    Ok(parse_pptx_metadata(&package)?.values)
 }
 
 fn parse_pptx_slides(
     package: &Package<'_>,
     max_slides: usize,
-) -> std::result::Result<(Vec<ParsedSlide>, bool, bool), String> {
+) -> std::result::Result<ParsedPptx, String> {
     let order = slide_part_order(package)?;
     let truncated = order.len() > max_slides;
     let mut input_incomplete = false;
@@ -4691,7 +8322,13 @@ fn parse_pptx_slides(
             layout,
         });
     }
-    Ok((slides, truncated, input_incomplete))
+    let metadata = parse_pptx_metadata(package)?;
+    Ok(ParsedPptx {
+        slides,
+        truncated: truncated || metadata.truncated,
+        input_truncated: input_incomplete || metadata.input_incomplete,
+        metadata,
+    })
 }
 
 #[derive(Debug, Default, Clone)]

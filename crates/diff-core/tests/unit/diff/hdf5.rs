@@ -1,5 +1,6 @@
 //! Unit tests for the HDF5 parser with synthesized superblocks/object headers.
 use super::*;
+use std::io::Write as _;
 
 #[allow(clippy::duplicate_mod)]
 #[path = "../../support/malicious.rs"]
@@ -379,6 +380,66 @@ fn layout_chunked_v3(address: u64, chunk_dims: &[u32], element_size: u32, indexi
     layout.push(indexing);
     layout.extend_from_slice(&[0u8; 4]);
     message_v2(8, &layout)
+}
+
+fn layout_chunked_v3_single_filtered(
+    address: u64,
+    chunk_dims: &[u32],
+    element_size: u32,
+    nbytes: u64,
+    filter_mask: u32,
+) -> Vec<u8> {
+    let mut layout = vec![3u8, 2u8, chunk_dims.len() as u8];
+    layout.extend_from_slice(&address.to_le_bytes());
+    for dim in chunk_dims {
+        layout.extend_from_slice(&dim.to_le_bytes());
+    }
+    layout.extend_from_slice(&element_size.to_le_bytes());
+    layout.push(1u8);
+    layout.extend_from_slice(&nbytes.to_le_bytes());
+    layout.extend_from_slice(&filter_mask.to_le_bytes());
+    message_v2(8, &layout)
+}
+
+fn layout_chunked_v3_real(address: u64, chunk_dims: &[u32], element_size: u32) -> Vec<u8> {
+    let mut dims = chunk_dims.to_vec();
+    dims.push(element_size);
+    let mut layout = vec![3u8, 2u8, dims.len() as u8];
+    layout.extend_from_slice(&address.to_le_bytes());
+    for dim in dims {
+        layout.extend_from_slice(&dim.to_le_bytes());
+    }
+    message_v2(8, &layout)
+}
+
+fn layout_chunked_v4_fixed_array(
+    address: u64,
+    chunk_dims: &[u32],
+    element_size: u32,
+    page_bits: u8,
+) -> Vec<u8> {
+    let mut dims = chunk_dims.to_vec();
+    dims.push(element_size);
+    let mut layout = vec![4u8, 2u8, 0u8, dims.len() as u8, 4u8];
+    for dim in dims {
+        layout.extend_from_slice(&dim.to_le_bytes());
+    }
+    layout.push(3u8);
+    layout.push(page_bits);
+    layout.extend_from_slice(&address.to_le_bytes());
+    message_v2(8, &layout)
+}
+
+fn fixed_array_unfiltered_data_block(header_address: u64, addresses: &[u64]) -> Vec<u8> {
+    let mut block = b"FADB".to_vec();
+    block.push(0);
+    block.push(0);
+    block.extend_from_slice(&header_address.to_le_bytes());
+    for address in addresses {
+        block.extend_from_slice(&address.to_le_bytes());
+    }
+    append_metadata_checksum(&mut block);
+    block
 }
 
 fn filter_pipeline_v2(filters: &[(u16, &str, u16, &[u32])]) -> Vec<u8> {
@@ -900,4 +961,723 @@ fn hdf5_rejects_duplicate_records_bad_nesting_and_oversized_messages() {
     );
 
     malicious::assert_rejected("hdf5", &cases.cases, parse_hdf5);
+}
+
+fn place_bytes(file: &mut Vec<u8>, address: u64, bytes: &[u8]) {
+    let start = usize::try_from(address).expect("address fits usize");
+    let end = start + bytes.len();
+    if file.len() < end {
+        file.resize(end, 0);
+    }
+    file[start..end].copy_from_slice(bytes);
+}
+
+fn file_with_dataset_segments(messages: &[Vec<u8>], segments: &[(u64, &[u8])]) -> Vec<u8> {
+    let child_addr = 512u64;
+    let child_header = object_header_v2(messages);
+    let root_header = object_header_v2(&[link_info_compact(), link_message("data", child_addr)]);
+    let mut total = child_addr as usize + child_header.len();
+    for (address, bytes) in segments {
+        total = total.max(*address as usize + bytes.len());
+    }
+    let sb = superblock_v2(0, total as u64, 48);
+    let mut file = sb;
+    file.extend_from_slice(&root_header);
+    file.resize(child_addr as usize, 0);
+    file.extend_from_slice(&child_header);
+    for (address, bytes) in segments {
+        place_bytes(&mut file, *address, bytes);
+    }
+    file
+}
+
+fn shuffle_encode(raw: &[u8], element_size: usize) -> Vec<u8> {
+    assert_eq!(raw.len() % element_size, 0);
+    let elements = raw.len() / element_size;
+    let mut output = Vec::with_capacity(raw.len());
+    for byte_index in 0..element_size {
+        for element_index in 0..elements {
+            output.push(raw[element_index * element_size + byte_index]);
+        }
+    }
+    output
+}
+
+fn deflate_encode(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("deflate write");
+    encoder.finish().expect("deflate finish")
+}
+
+fn append_metadata_checksum(data: &mut Vec<u8>) {
+    let checksum = checksum_lookup3(data, 0);
+    data.extend_from_slice(&checksum.to_le_bytes());
+}
+
+fn btree_v1_chunk_node(entries: &[(u64, u64, u32, u32)], final_offset: u64) -> Vec<u8> {
+    let mut node = b"TREE".to_vec();
+    node.push(1);
+    node.push(0);
+    node.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    node.extend_from_slice(&u64::MAX.to_le_bytes());
+    node.extend_from_slice(&u64::MAX.to_le_bytes());
+    for (offset, address, nbytes, mask) in entries {
+        node.extend_from_slice(&nbytes.to_le_bytes());
+        node.extend_from_slice(&mask.to_le_bytes());
+        node.extend_from_slice(&offset.to_le_bytes());
+        node.extend_from_slice(&address.to_le_bytes());
+    }
+    node.extend_from_slice(&0u32.to_le_bytes());
+    node.extend_from_slice(&0u32.to_le_bytes());
+    node.extend_from_slice(&final_offset.to_le_bytes());
+    node
+}
+
+fn fixed_array_header(
+    class_id: u8,
+    raw_element_size: u8,
+    page_bits: u8,
+    nelmts: u64,
+    data_block_address: u64,
+) -> Vec<u8> {
+    let mut header = b"FAHD".to_vec();
+    header.push(0);
+    header.push(class_id);
+    header.push(raw_element_size);
+    header.push(page_bits);
+    header.extend_from_slice(&nelmts.to_le_bytes());
+    header.extend_from_slice(&data_block_address.to_le_bytes());
+    append_metadata_checksum(&mut header);
+    header
+}
+
+fn fixed_array_filtered_data_block(header_address: u64, entries: &[(u64, u16, u32)]) -> Vec<u8> {
+    let mut block = b"FADB".to_vec();
+    block.push(0);
+    block.push(1);
+    block.extend_from_slice(&header_address.to_le_bytes());
+    for (address, nbytes, mask) in entries {
+        block.extend_from_slice(&address.to_le_bytes());
+        block.extend_from_slice(&nbytes.to_le_bytes());
+        block.extend_from_slice(&mask.to_le_bytes());
+    }
+    append_metadata_checksum(&mut block);
+    block
+}
+
+#[test]
+fn decodes_chunked_v1_btree_filtered_multi_chunk_dataset() {
+    let chunk0_raw: Vec<u8> = [-1i32, 2]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let chunk1_raw: Vec<u8> = [300i32, -400]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let encode_chunk = |raw: &[u8]| -> Vec<u8> {
+        let shuffled = shuffle_encode(raw, 4);
+        let deflated = deflate_encode(&shuffled);
+        let mut with_checksum = deflated;
+        let checksum = fletcher32_checksum(&with_checksum);
+        with_checksum.extend_from_slice(&checksum.to_le_bytes());
+        with_checksum
+    };
+    let chunk0 = encode_chunk(&chunk0_raw);
+    let chunk1 = encode_chunk(&chunk1_raw);
+    let chunk0_addr = 4096u64;
+    let chunk1_addr = chunk0_addr + chunk0.len() as u64;
+    let btree_addr = 2048u64;
+    let node = btree_v1_chunk_node(
+        &[
+            (0, chunk0_addr, chunk0.len() as u32, 0),
+            (2, chunk1_addr, chunk1.len() as u32, 0),
+        ],
+        4,
+    );
+    let file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(btree_addr, &[2], 4, 0),
+            filter_pipeline_v2(&[
+                (2, "shuffle", 0, &[4]),
+                (1, "deflate", 0, &[6]),
+                (3, "fletcher32", 0, &[]),
+            ]),
+        ],
+        &[
+            (btree_addr, &node),
+            (chunk0_addr, &chunk0),
+            (chunk1_addr, &chunk1),
+        ],
+    );
+    let value = parse_hdf5(&file).expect("valid filtered chunked dataset");
+    let header = dataset_header(&value);
+    assert_eq!(header["data_layout"]["class"], "chunked");
+    assert_eq!(
+        header["data_layout"]["data_decoded"], true,
+        "dataset_data={}",
+        header["dataset_data"]
+    );
+    let data = &header["dataset_data"];
+    assert_eq!(data["layout"], "chunked");
+    assert_eq!(data["chunk_index"], "btree_v1");
+    assert_eq!(data["chunks_indexed"], 2);
+    assert_eq!(data["chunks_decoded"], 2);
+    assert_eq!(data["element_count"], 4);
+    assert_eq!(data["decoded_count"], 4);
+    assert_eq!(data["values"], serde_json::json!([-1, 2, 300, -400]));
+    assert!(data.get("truncated").is_none());
+    assert!(data.get("sampled").is_none());
+    let mut expected_raw = chunk0_raw;
+    expected_raw.extend_from_slice(&chunk1_raw);
+    assert_eq!(
+        data["data_sha256"],
+        Value::String(sha256_hex(&expected_raw))
+    );
+    let chunks = data["chunks"].as_array().expect("chunk list");
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0]["scaled_offsets"], serde_json::json!([0]));
+    assert_eq!(chunks[1]["scaled_offsets"], serde_json::json!([1]));
+    assert_eq!(chunks[0]["data_sha256"], Value::String(sha256_hex(&chunk0)));
+}
+
+#[test]
+fn decodes_chunked_fixed_array_filtered_dataset_and_marks_unsupported_filters() {
+    let chunk0_raw: Vec<u8> = [10i32, 20]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let chunk1_raw: Vec<u8> = [30i32, 40]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let chunk0 = deflate_encode(&chunk0_raw);
+    let chunk1 = deflate_encode(&chunk1_raw);
+    let header_addr = 2048u64;
+    let data_block_addr = 2400u64;
+    let chunk0_addr = 4096u64;
+    let chunk1_addr = chunk0_addr + chunk0.len() as u64;
+    let header = fixed_array_header(1, 14, 10, 2, data_block_addr);
+    let data_block = fixed_array_filtered_data_block(
+        header_addr,
+        &[
+            (chunk0_addr, chunk0.len() as u16, 0),
+            (chunk1_addr, chunk1.len() as u16, 0),
+        ],
+    );
+    let file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(header_addr, &[2], 4, 3),
+            filter_pipeline_v2(&[(1, "deflate", 0, &[6])]),
+        ],
+        &[
+            (header_addr, &header),
+            (data_block_addr, &data_block),
+            (chunk0_addr, &chunk0),
+            (chunk1_addr, &chunk1),
+        ],
+    );
+    let value = parse_hdf5(&file).expect("valid fixed array chunked dataset");
+    let data = &dataset_header(&value)["dataset_data"];
+    assert_eq!(data["layout"], "chunked");
+    assert_eq!(data["chunk_index"], "fixed_array");
+    assert_eq!(data["chunks_indexed"], 2);
+    assert_eq!(data["chunks_decoded"], 2);
+    assert_eq!(data["values"], serde_json::json!([10, 20, 30, 40]));
+    assert!(data.get("unsupported_filters").is_none());
+
+    let raw_chunk: Vec<u8> = [1i32, 2]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let unsupported_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[2]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(3072, &[2], 4, 1),
+            filter_pipeline_v2(&[(4, "szip", 0, &[])]),
+        ],
+        &[(3072, &raw_chunk)],
+    );
+    let unsupported_value = parse_hdf5(&unsupported_file).expect("unsupported filter degrades");
+    let unsupported_header = dataset_header(&unsupported_value);
+    let unsupported = &unsupported_header["dataset_data"];
+    assert_eq!(unsupported["layout"], "chunked");
+    assert_eq!(unsupported["truncated"], true);
+    assert_eq!(unsupported["unsupported_filters"][0]["id"], 4);
+    assert_eq!(unsupported["unsupported_filters"][0]["name"], "szip");
+    assert!(unsupported["error"].as_str().is_some());
+    assert_eq!(
+        unsupported["chunk_data_sha256"],
+        Value::String(sha256_hex(&raw_chunk))
+    );
+    assert!(unsupported["data_sha256"].is_string());
+    assert_eq!(unsupported["decoded_count"], 0);
+}
+
+#[test]
+fn chunked_implicit_sampling_and_chunk_caps_are_bounded() {
+    let rows = 70_000usize;
+    let mut raw = Vec::with_capacity(rows * 4);
+    for index in 0..rows {
+        raw.extend_from_slice(&(index as i32).to_le_bytes());
+    }
+    let sampled_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[rows as u64]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(1024, &[1000], 4, 2),
+        ],
+        &[(1024, &raw)],
+    );
+    let value = parse_hdf5(&sampled_file).expect("valid implicit chunked dataset");
+    let data = &dataset_header(&value)["dataset_data"];
+    assert_eq!(data["layout"], "chunked");
+    assert_eq!(data["chunk_index"], "implicit");
+    assert_eq!(data["chunks_indexed"], 70);
+    assert_eq!(data["sampled"], true);
+    assert_eq!(data["truncated"], true);
+    assert_eq!(data["decoded_count"], 32);
+    let values = data["values"].as_array().expect("sampled values");
+    assert_eq!(values.len(), 32);
+    assert_eq!(values[0], 0);
+    assert_eq!(values[31], 31);
+    assert_eq!(data["data_sha256"], Value::String(sha256_hex(&raw)));
+
+    let mut capped_raw = vec![0u8; 1025];
+    for (index, byte) in capped_raw.iter_mut().enumerate() {
+        *byte = (index & 0xff) as u8;
+    }
+    let capped_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[1025]),
+            datatype_fixed(false, 1),
+            layout_chunked_v3(1024, &[1], 1, 2),
+        ],
+        &[(1024, &capped_raw)],
+    );
+    let capped_value = parse_hdf5(&capped_file).expect("capped implicit chunked dataset");
+    let capped_data = &dataset_header(&capped_value)["dataset_data"];
+    assert_eq!(capped_data["chunks_indexed"], 1024);
+    assert_eq!(capped_data["chunks_decoded"], 1024);
+    assert_eq!(capped_data["chunks_truncated"], true);
+    assert_eq!(capped_data["truncated"], true);
+    assert_eq!(capped_data["chunk_list_truncated"], true);
+    assert_eq!(capped_data["decoded_count"], 1025);
+}
+
+#[test]
+fn malformed_chunk_offsets_and_filters_degrade_with_markers() {
+    let bad_offset_node = btree_v1_chunk_node(&[(100, 4096, 8, 0)], 102);
+    let bad_offset_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(2048, &[2], 4, 0),
+        ],
+        &[
+            (2048, &bad_offset_node),
+            (4096, &[1u8, 0, 0, 0, 2, 0, 0, 0]),
+        ],
+    );
+    let bad_offset_value = parse_hdf5(&bad_offset_file).expect("bad chunk offset degrades");
+    let bad_offset_header = dataset_header(&bad_offset_value);
+    assert_eq!(bad_offset_header["data_layout"]["data_decoded"], false);
+    assert!(
+        bad_offset_header["dataset_data"]["error"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(bad_offset_header["dataset_data"]["truncated"], true);
+
+    let bad_filter_node = btree_v1_chunk_node(&[(0, 4096, 4, 0)], 2);
+    let bad_filter_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[2]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(2048, &[2], 4, 0),
+            filter_pipeline_v2(&[(1, "deflate", 0, &[6])]),
+        ],
+        &[(2048, &bad_filter_node), (4096, &[0xff, 0xff, 0xff, 0xff])],
+    );
+    let bad_filter_value = parse_hdf5(&bad_filter_file).expect("bad filter degrades");
+    let bad_filter_data = &dataset_header(&bad_filter_value)["dataset_data"];
+    assert_eq!(bad_filter_data["truncated"], true);
+    assert!(bad_filter_data["error"].as_str().is_some());
+    assert_eq!(bad_filter_data["chunks_decoded"], 0);
+}
+
+fn link_payload_v1(name: &str, target: u64) -> Vec<u8> {
+    let mut data = vec![1u8, 0u8, name.len() as u8];
+    data.extend_from_slice(name.as_bytes());
+    data.extend_from_slice(&target.to_le_bytes());
+    data
+}
+
+fn fractal_heap_root_direct_header(
+    direct_addr: u64,
+    start_block_size: u64,
+    max_direct_size: u64,
+) -> Vec<u8> {
+    let mut header = b"FRHP".to_vec();
+    header.push(0);
+    header.extend_from_slice(&7u16.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.push(0);
+    header.extend_from_slice(&4096u32.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes());
+    header.extend_from_slice(&u64::MAX.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes());
+    header.extend_from_slice(&u64::MAX.to_le_bytes());
+    header.extend_from_slice(&start_block_size.to_le_bytes());
+    header.extend_from_slice(&start_block_size.to_le_bytes());
+    header.extend_from_slice(&start_block_size.to_le_bytes());
+    header.extend_from_slice(&1u64.to_le_bytes());
+    for _ in 0..4 {
+        header.extend_from_slice(&0u64.to_le_bytes());
+    }
+    header.extend_from_slice(&4u16.to_le_bytes());
+    header.extend_from_slice(&start_block_size.to_le_bytes());
+    header.extend_from_slice(&max_direct_size.to_le_bytes());
+    header.extend_from_slice(&32u16.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.extend_from_slice(&direct_addr.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    append_metadata_checksum(&mut header);
+    header
+}
+
+fn v2_chunk_btree_header(root_addr: u64, root_nrec: u16) -> Vec<u8> {
+    let mut header = b"BTHD".to_vec();
+    header.push(0);
+    header.push(10);
+    header.extend_from_slice(&512u32.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.push(100);
+    header.push(40);
+    header.extend_from_slice(&root_addr.to_le_bytes());
+    header.extend_from_slice(&root_nrec.to_le_bytes());
+    header.extend_from_slice(&u64::from(root_nrec).to_le_bytes());
+    append_metadata_checksum(&mut header);
+    header
+}
+
+fn v2_chunk_leaf(records: &[(u64, u64)]) -> Vec<u8> {
+    let mut leaf = b"BTLF".to_vec();
+    leaf.push(0);
+    leaf.push(10);
+    for (address, scaled) in records {
+        leaf.extend_from_slice(&address.to_le_bytes());
+        leaf.extend_from_slice(&scaled.to_le_bytes());
+    }
+    append_metadata_checksum(&mut leaf);
+    leaf
+}
+
+fn v2_group_btree_header(record_type: u8, root_addr: u64, root_nrec: u16) -> Vec<u8> {
+    let rrec_size = if record_type == 5 { 11u16 } else { 15u16 };
+    let mut header = b"BTHD".to_vec();
+    header.push(0);
+    header.push(record_type);
+    header.extend_from_slice(&512u32.to_le_bytes());
+    header.extend_from_slice(&rrec_size.to_le_bytes());
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.push(100);
+    header.push(40);
+    header.extend_from_slice(&root_addr.to_le_bytes());
+    header.extend_from_slice(&root_nrec.to_le_bytes());
+    header.extend_from_slice(&u64::from(root_nrec).to_le_bytes());
+    append_metadata_checksum(&mut header);
+    header
+}
+
+#[test]
+fn decodes_chunked_v2_btree_index() {
+    let btree_addr = 2048u64;
+    let leaf_addr = 2304u64;
+    let chunk0_addr = 4096u64;
+    let chunk1_addr = 4096u64 + 8;
+    let chunk0: Vec<u8> = [1i32, 2]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let chunk1: Vec<u8> = [3i32, 4]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let header = v2_chunk_btree_header(leaf_addr, 2);
+    let leaf = v2_chunk_leaf(&[(chunk0_addr, 0), (chunk1_addr, 1)]);
+    let file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3(btree_addr, &[2], 4, 5),
+        ],
+        &[
+            (btree_addr, &header),
+            (leaf_addr, &leaf),
+            (chunk0_addr, &chunk0),
+            (chunk1_addr, &chunk1),
+        ],
+    );
+    let value = parse_hdf5(&file).expect("valid v2 B-tree chunked dataset");
+    let data = &dataset_header(&value)["dataset_data"];
+    assert_eq!(data["layout"], "chunked");
+    assert_eq!(data["chunk_index"], "btree_v2");
+    assert_eq!(data["chunks_indexed"], 2);
+    assert_eq!(data["decoded_count"], 4);
+    assert_eq!(data["values"], serde_json::json!([1, 2, 3, 4]));
+}
+
+#[test]
+fn decodes_zstd_and_snappy_and_lz4_chunk_filters() {
+    let raw: Vec<u8> = [5i32, 6]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let zstd_bytes = zstd::stream::encode_all(raw.as_slice(), 3).expect("zstd encode");
+    let snappy_bytes = snap::raw::Encoder::new()
+        .compress_vec(&raw)
+        .expect("snappy encode");
+    let mut lz4_bytes = Vec::new();
+    lz4_bytes.extend_from_slice(&(raw.len() as i64).to_be_bytes());
+    lz4_bytes.extend_from_slice(&(raw.len() as i32).to_be_bytes());
+    lz4_bytes.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    lz4_bytes.extend_from_slice(&raw);
+    let cases: [(&str, u16, &[u8]); 3] = [
+        ("zstd", 32015, &zstd_bytes),
+        ("snappy", 32003, &snappy_bytes),
+        ("lz4", 32004, &lz4_bytes),
+    ];
+    for (name, id, compressed) in cases {
+        let file = file_with_dataset_segments(
+            &[
+                dataspace_v2(&[2]),
+                datatype_fixed(true, 4),
+                layout_chunked_v3_single_filtered(3072, &[2], 4, compressed.len() as u64, 0),
+                filter_pipeline_v2(&[(id, name, 0, &[3])]),
+            ],
+            &[(3072, compressed)],
+        );
+        let value = parse_hdf5(&file).expect("valid externally filtered chunk");
+        let data = &dataset_header(&value)["dataset_data"];
+        assert_eq!(data["values"], serde_json::json!([5, 6]), "filter {name}");
+        assert!(data.get("truncated").is_none(), "filter {name} truncated");
+    }
+}
+
+#[test]
+fn decodes_real_v3_and_v4_chunked_layouts() {
+    let raw0: Vec<u8> = [1i32, 2]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let raw1: Vec<u8> = [3i32, 4]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let mut node = b"TREE".to_vec();
+    node.extend_from_slice(&[1, 0]);
+    node.extend_from_slice(&2u16.to_le_bytes());
+    node.extend_from_slice(&u64::MAX.to_le_bytes());
+    node.extend_from_slice(&u64::MAX.to_le_bytes());
+    for (offset, address) in [(0u64, 4096u64), (2u64, 4104u64)] {
+        node.extend_from_slice(&8u32.to_le_bytes());
+        node.extend_from_slice(&0u32.to_le_bytes());
+        node.extend_from_slice(&offset.to_le_bytes());
+        node.extend_from_slice(&0u64.to_le_bytes());
+        node.extend_from_slice(&address.to_le_bytes());
+    }
+    node.extend_from_slice(&0u32.to_le_bytes());
+    node.extend_from_slice(&0u32.to_le_bytes());
+    node.extend_from_slice(&4u64.to_le_bytes());
+    node.extend_from_slice(&0u64.to_le_bytes());
+    let v3_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v3_real(2048, &[2], 4),
+        ],
+        &[(2048, &node), (4096, &raw0), (4104, &raw1)],
+    );
+    let v3_value = parse_hdf5(&v3_file).expect("valid real v3 layout");
+    let v3_header = dataset_header(&v3_value);
+    assert_eq!(v3_header["data_layout"]["data_decoded"], true);
+    assert_eq!(
+        v3_header["data_layout"]["chunk_dimensions"],
+        serde_json::json!([2])
+    );
+    assert_eq!(
+        v3_header["dataset_data"]["values"],
+        serde_json::json!([1, 2, 3, 4])
+    );
+
+    let header_addr = 2048u64;
+    let data_block_addr = 2400u64;
+    let fa_header = fixed_array_header(0, 8, 10, 2, data_block_addr);
+    let fa_block = fixed_array_unfiltered_data_block(header_addr, &[4096, 4104]);
+    let v4_file = file_with_dataset_segments(
+        &[
+            dataspace_v2(&[4]),
+            datatype_fixed(true, 4),
+            layout_chunked_v4_fixed_array(header_addr, &[2], 4, 10),
+        ],
+        &[
+            (header_addr, &fa_header),
+            (data_block_addr, &fa_block),
+            (4096, &raw0),
+            (4104, &raw1),
+        ],
+    );
+    let v4_value = parse_hdf5(&v4_file).expect("valid real v4 layout");
+    let v4_header = dataset_header(&v4_value);
+    assert_eq!(v4_header["data_layout"]["version"], 4);
+    assert_eq!(v4_header["data_layout"]["data_decoded"], true);
+    assert_eq!(
+        v4_header["data_layout"]["chunk_dimensions"],
+        serde_json::json!([2])
+    );
+    assert_eq!(
+        v4_header["dataset_data"]["values"],
+        serde_json::json!([1, 2, 3, 4])
+    );
+}
+
+#[test]
+fn traverses_old_style_group_btree_local_heap_and_symbol_nodes() {
+    let root_addr = 48u64;
+    let heap_addr = 512u64;
+    let heap_data_addr = 600u64;
+    let snod_addr = 700u64;
+    let btree_addr = 800u64;
+    let child_addr = 1024u64;
+    let mut symbol_data = Vec::new();
+    symbol_data.extend_from_slice(&btree_addr.to_le_bytes());
+    symbol_data.extend_from_slice(&heap_addr.to_le_bytes());
+    let root_header = object_header_v2(&[message_v2(17, &symbol_data)]);
+    let heap_data = b"\0alpha\0beta\0";
+    let mut heap_header = b"HEAP".to_vec();
+    heap_header.extend_from_slice(&[0, 0, 0, 0]);
+    heap_header.extend_from_slice(&(heap_data.len() as u64).to_le_bytes());
+    heap_header.extend_from_slice(&u64::MAX.to_le_bytes());
+    heap_header.extend_from_slice(&heap_data_addr.to_le_bytes());
+    let mut snod = b"SNOD".to_vec();
+    snod.extend_from_slice(&[1, 0]);
+    snod.extend_from_slice(&1u16.to_le_bytes());
+    snod.extend_from_slice(&1u64.to_le_bytes());
+    snod.extend_from_slice(&child_addr.to_le_bytes());
+    snod.extend_from_slice(&0u32.to_le_bytes());
+    snod.extend_from_slice(&0u32.to_le_bytes());
+    snod.extend_from_slice(&[0u8; 16]);
+    let mut group_btree = b"TREE".to_vec();
+    group_btree.extend_from_slice(&[0, 0]);
+    group_btree.extend_from_slice(&1u16.to_le_bytes());
+    group_btree.extend_from_slice(&u64::MAX.to_le_bytes());
+    group_btree.extend_from_slice(&u64::MAX.to_le_bytes());
+    group_btree.extend_from_slice(&1u64.to_le_bytes());
+    group_btree.extend_from_slice(&snod_addr.to_le_bytes());
+    group_btree.extend_from_slice(&0u64.to_le_bytes());
+    let child_messages = [
+        dataspace_v2(&[1]),
+        datatype_fixed(true, 4),
+        layout_compact_v3(&[42, 0, 0, 0]),
+    ];
+    let child_header = object_header_v2(&child_messages);
+    let total = (child_addr as usize + child_header.len()) as u64;
+    let mut file = superblock_v2(0, total, root_addr);
+    place_bytes(&mut file, root_addr, &root_header);
+    place_bytes(&mut file, heap_addr, &heap_header);
+    place_bytes(&mut file, heap_data_addr, heap_data);
+    place_bytes(&mut file, snod_addr, &snod);
+    place_bytes(&mut file, btree_addr, &group_btree);
+    place_bytes(&mut file, child_addr, &child_header);
+
+    let value = parse_hdf5(&file).expect("valid old-style group");
+    assert_eq!(value["summary"]["old_style_group_entries_decoded"], true);
+    assert_eq!(value["summary"]["dense_links_decoded"], false);
+    let root = &value["root_group"]["object_header"];
+    assert_eq!(root["links"][0]["name"], "alpha");
+    assert_eq!(root["links"][0]["type"], "hard");
+    assert_eq!(root["links"][0]["object_header_address"], child_addr);
+    let objects = value["root_group"]["objects"]
+        .as_array()
+        .expect("child objects");
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0]["link_name"], "alpha");
+    assert_eq!(objects[0]["address"], child_addr);
+    assert_eq!(
+        objects[0]["object_header"]["dataset_data"]["values"],
+        serde_json::json!([42])
+    );
+}
+
+#[test]
+fn traverses_dense_group_fractal_heap_and_v2_btree_links() {
+    let root_addr = 48u64;
+    let child_addr = 1024u64;
+    let heap_addr = 1200u64;
+    let direct_addr = 1400u64;
+    let btree_addr = 2000u64;
+    let leaf_addr = 2100u64;
+    let link_bytes = link_payload_v1("dense", child_addr);
+    let heap_header = fractal_heap_root_direct_header(direct_addr, 512, 65536);
+    let mut direct_block = b"FHDB".to_vec();
+    direct_block.push(0);
+    direct_block.extend_from_slice(&heap_addr.to_le_bytes());
+    direct_block.extend_from_slice(&0u32.to_le_bytes());
+    let object_offset = direct_block.len() as u32;
+    direct_block.extend_from_slice(&link_bytes);
+    direct_block.resize(512, 0);
+    let mut heap_id = vec![0u8];
+    heap_id.extend_from_slice(&object_offset.to_le_bytes());
+    heap_id.extend_from_slice(&(link_bytes.len() as u16).to_le_bytes());
+    assert_eq!(heap_id.len(), 7);
+    let mut leaf = b"BTLF".to_vec();
+    leaf.push(0);
+    leaf.push(5);
+    leaf.extend_from_slice(&checksum_lookup3(b"dense", 0).to_le_bytes());
+    leaf.extend_from_slice(&heap_id);
+    append_metadata_checksum(&mut leaf);
+    let btree_header = v2_group_btree_header(5, leaf_addr, 1);
+    let mut link_info_data = vec![0u8, 0u8];
+    link_info_data.extend_from_slice(&heap_addr.to_le_bytes());
+    link_info_data.extend_from_slice(&btree_addr.to_le_bytes());
+    let root_header = object_header_v2(&[message_v2(2, &link_info_data)]);
+    let child_messages = [
+        dataspace_v2(&[1]),
+        datatype_fixed(true, 4),
+        layout_compact_v3(&[7, 0, 0, 0]),
+    ];
+    let child_header = object_header_v2(&child_messages);
+    let total = (leaf_addr as usize + leaf.len()) as u64;
+    let mut file = superblock_v2(0, total.max(child_addr + 200), root_addr);
+    place_bytes(&mut file, root_addr, &root_header);
+    place_bytes(&mut file, child_addr, &child_header);
+    place_bytes(&mut file, heap_addr, &heap_header);
+    place_bytes(&mut file, direct_addr, &direct_block);
+    place_bytes(&mut file, btree_addr, &btree_header);
+    place_bytes(&mut file, leaf_addr, &leaf);
+
+    let value = parse_hdf5(&file).expect("valid dense group");
+    let root = &value["root_group"]["object_header"];
+    assert_eq!(root["link_info"]["links_are_dense"], true);
+    assert_eq!(root["links"][0]["name"], "dense");
+    assert_eq!(root["links"][0]["type"], "hard");
+    assert_eq!(root["links"][0]["object_header_address"], child_addr);
+    assert_eq!(value["summary"]["dense_links_decoded"], true);
+    assert_eq!(value["summary"]["old_style_group_entries_decoded"], false);
+    let objects = value["root_group"]["objects"]
+        .as_array()
+        .expect("child objects");
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0]["link_name"], "dense");
+    assert_eq!(
+        objects[0]["object_header"]["dataset_data"]["values"],
+        serde_json::json!([7])
+    );
 }

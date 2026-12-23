@@ -349,6 +349,60 @@ The extended-format batch adds bounded semantic parsers under `src/diff/` while 
 - Hints cover missing paths, permissions, truncated data, timeouts and other common cases.
 - ANSI styling is used only when stderr is a terminal and neither `--no-color` nor `NO_COLOR` is set.
 
+## Existing Format Depth Extensions (post-2.0.0-pre3)
+
+A bounded depth-extension batch enriched existing formats without adding new
+format families or dependencies:
+
+- **Documents (`documents.rs`, `documents_extra.rs`)**: DOCX resolves
+  `styles.xml`, theme fonts/colors, numbering definitions, hyperlink
+  relationships and section-scoped header/footer references; PPTX adds slide
+  size, legacy/modern comments, sections, bounded layout/master summaries and
+  semantic chart series/categories/values with embedded chart workbook hashes;
+  PDF adds bounded XMP metadata and embedded font descriptor summaries; ODT/ODP
+  block parsing shares entity/whitespace/annotation/tracked-change behavior with
+  `documents_extra.rs`; EPUB chapter paragraph/heading blocks participate in
+  mixed-document block mapping (`FileKind::Epub` is a document kind).
+- **Columnar/data (`tabular.rs`, `arrow_ipc.rs`, `hdf5.rs`, `duckdb.rs`)**:
+  ORC decodes bounded flat primitive column streams (PRESENT, Direct/RLEv1/
+  RLEv2/boolean/dictionary, Zlib/Snappy/Zstd/LZ4) with row/byte budgets and
+  per-column unsupported markers; Arrow IPC decodes nested/complex columns and
+  replacement/delta dictionary batches; HDF5 decodes chunked datasets across
+  v1/v2 B-tree, single, implicit and fixed-array indexes with shuffle/deflate/
+  fletcher32/snappy/zstd/lz4 filters and traverses old-style group B-trees and
+  dense fractal-heap links; DuckDB verifies header/block checksums and decodes
+  metadata sub-block chains, free-list checkpoint metadata and bounded catalog
+  schema/table/column/checkpoint pointer metadata. `parse_structured_with_budget`
+  wires ORC into the shared tabular row/budget path.
+- **Filesystems/archives (`filesystems.rs`, `exfat.rs`, `udf.rs`, `rar.rs`,
+  `android_lp.rs`)**: FAT/NTFS/HFS+/HFSX/exFAT/UDF perform bounded recursive
+  directory traversal and per-file payload SHA-256/previews with depth, entry,
+  chain, cycle and byte caps plus unsafe-path rejection; NTFS adds non-resident
+  `$DATA` runlists, `$ATTRIBUTE_LIST` merging and index traversal; HFS+ adds
+  catalog leaf/overflow traversal and decmpfs metadata; RAR adds stored-method
+  entry digests and explicit content status markers; Android LP adds checked
+  extent byte-range summaries.
+- **Windows artifacts (`regf.rs`, `lnk.rs`, `evtx.rs`)**: REGF reassembles `db`
+  big-data cells and reports transaction-log/backup roles; LNK decodes typed
+  PropertyStore payloads and common ID-list item bodies; EVTX supports nested
+  BinXML substitutions, namespace mappings and structured array values.
+- **Bytecode/disassembly (`java_class.rs`, `pdb.rs`, `disassembly*`)**: Java
+  class adds runtime/parameter/type annotations, AnnotationDefault, Module
+  attributes and MethodParameters; PDB adds bounded CodeView TPI/IPI record
+  decoding and MSF 2.0 payload summaries; embedded disassembly adds big-endian
+  ARM/AArch64, `$a`/`$t`/`$d` mode inference, section instruction caps and
+  RISC-V/PowerPC FP/vector/rotate subsets.
+- **Text/keys (`detect.rs`, `merge.rs`, `text.rs`, `text_stream.rs`,
+  `engine.rs`, `openssh_key.rs`)**: lossy decode warnings propagate as warnings
+  and `DetailTruncated` completeness; BOM-less UTF-16 is handled consistently
+  in detection/merge; extensionless GBK uses bounded sniffing; OpenSSH key
+  parsing models additional SK/certificate types, ECDSA/SK signature parts and
+  security-key/WebAuthn attributes, with full-blob validation for
+  option-prefixed `authorized_keys` detection.
+
+All new traversals use checked arithmetic, explicit caps and deterministic
+ordered output; malformed inputs keep the existing binary-diff fallback.
+
 ## Supported Format Catalog
 
 - `diff-cli/src/support.rs` contains a static catalog of format families, aliases, summaries, diff capabilities and notes.
@@ -387,7 +441,7 @@ The extended-format batch adds bounded semantic parsers under `src/diff/` while 
 - `max_depth` counts container levels from the input root (depth 0): leaves are compared while `depth <= max_depth`, and every container (directory, archive or compressed stream) expands only while `depth < max_depth`. A directory at the limit is reported as one `directory depth limit reached` node instead of being scanned, matching how archives at the limit are reported.
 - Unpacked data is bounded by a shared `ResourceBudget` (`max_expanded_bytes`, default 1 GiB): every archive reader and decompressor charges the bytes it materializes atomically, so parallel workers cannot race past the cap, and the budget latches when spent. Document package reads reserve the declared entry size before decompressing, read only within that reservation and settle to the actual byte count; this also bounds in-flight memory when `--no-file-size-limit` relaxes the per-entry cap. Directory scans stop at the entry limit instead of enumerating trees that cannot be compared anyway. Input-skipping truncations propagate as `ComparisonCompleteness::Truncated` through `DiffNode::completeness_of()` into `DiffReport.completeness`, and the CLI exits `3` for an equal-but-truncated comparison. Report-detail caps propagate `DetailTruncated` (merged below input truncation); all input was compared, so exit codes are unchanged, and renderers put a partial-count qualifier plus the first input-limit warnings next to the summary. Files above the per-file limit are read through `limit + 1`-byte bounded reads, so growth between the metadata check and the read (TOCTOU) cannot push past the limit.
 - Per-entry progress bars are only created for entries at least 128 KiB; smaller entries advance the archive counter without per-entry overhead. `--no-decompile` keeps full detail while skipping the expensive DEX/native decompilation path; `--no-dex-decompile` and `--no-native-disasm` split that opt-out by pipeline so one can stay active while the other is skipped.
-- Embedded disassembly selects decoders from the parsed object architecture and endianness: yaxpeax-x86 for x86/x64, yaxpeax-arm for ARM/AArch64, and bounded in-tree `disassembly/riscv.rs` (RV32I/RV64I base integer, M/A subset, common compressed RVC 16-bit) and `disassembly/powerpc.rs` (PowerPC/PowerPC64 integer load/store, arithmetic/logical/rotate/multiply/divide, compare, branch/branch-register, CR/system basics; big and little endian) decoders. ELF machine types 243/20/21 map through `object` to `Riscv32`/`Riscv64`/`PowerPc`/`PowerPc64`; Mach-O/COFF architectures use the same object mapping, and executable symbol records include their architecture. Absolute direct branch/call targets are emitted for symbol resolution and normalized by `native_semantic` before block hashing; RISC-V/PowerPC call and branch mnemonics participate in function/call/block classification.
+- Embedded disassembly selects decoders from the parsed object architecture and endianness: yaxpeax-x86 for x86/x64, yaxpeax-arm for ARM/AArch64 (including big-endian word reads and `$a`/`$t`/`$d` mapping-symbol mode inference), and bounded in-tree `disassembly/riscv.rs` (RV32I/RV64I base integer, M/A subset, common compressed RVC 16-bit, rotations and added FP/vector subsets) and `disassembly/powerpc.rs` (PowerPC/PowerPC64 integer load/store, arithmetic/logical/rotate/multiply/divide, compare, branch/branch-register, CR/system basics, 64-bit rotates and added FP forms; big and little endian) decoders with a bounded section instruction cap. ELF machine types 243/20/21 map through `object` to `Riscv32`/`Riscv64`/`PowerPc`/`PowerPc64`; Mach-O/COFF architectures use the same object mapping, and executable symbol records include their architecture. Absolute direct branch/call targets are emitted for symbol resolution and normalized by `native_semantic` before block hashing; RISC-V/PowerPC call and branch mnemonics participate in function/call/block classification.
 - Native disassembly validates/discards nonconforming encodings (for example yaxpeax-arm LDRD with `Rt=15`) and isolates each decode/format step and the outer disassembly/DEX call with `panic_guard::catch_silent`, so a malformed instruction becomes endian-aware raw `.hword`/`.word` fallback data, an unexpected decoder panic degrades that file to the binary comparison with a warning, and worker threads never abort the report. The panic hook is filtered only on the guarded thread.
 - Every format parser is dispatched through the same panic guard in a child context: an unexpected parser panic discards that parser's partial counters/warnings and falls back to the binary comparison with a `"{parser} parser panicked"` warning. Directory and archive worker closures catch panics per entry (archive entries fall back to binary; generic entry workers return a truncated `Unsupported` node with a warning), and shared ZIP/TAR/in-flight mutex locks recover from poison instead of cascading. The CLI installs a friendly panic hook and catches any remaining root-level unwind, printing a single `internal error` line and exiting `2` instead of the raw panic/exit `101`.
 - Parsing safety: format parsers avoid `unwrap`/`expect`/`unreachable!` panic paths, serialization readers use checked fixed-width extraction, WOFF declared decompressed sizes only drive bounded reads with lazy capacity, and ISO directory traversal counts records (100,000 cap, depth cap) so malformed directory extents cannot loop forever. The corrupted-fixture corpus mutates one representative fixture per directory/extension pair five ways (truncated header/body, corrupted last/mid/header bytes) and asserts every comparison returns without a parser-panic warning.

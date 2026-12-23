@@ -18,6 +18,8 @@ const MAX_RAR_HEADERS: usize = 20_000;
 const MAX_RAR5_HEADER_SIZE: usize = 2 * 1024 * 1024;
 const MAX_RAR_NAME_BYTES: usize = 64 * 1024;
 const MAX_RAR_EXTRA_FIELDS: usize = 256;
+const MAX_RAR_STORED_DIGEST_BYTES: usize = 16 * 1024 * 1024;
+const RAR_CONTENT_PREVIEW_BYTES: usize = 64;
 
 pub fn parse_rar(bytes: &[u8]) -> Result<Value, String> {
     let (offset, version) =
@@ -50,6 +52,160 @@ fn slice_starts_with(bytes: &[u8], offset: usize, prefix: &[u8]) -> bool {
         .checked_add(prefix.len())
         .and_then(|end| bytes.get(offset..end))
         .is_some_and(|slice| slice == prefix)
+}
+
+fn rar_preview_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for &byte in bytes.iter().take(RAR_CONTENT_PREVIEW_BYTES) {
+        if (0x20..=0x7e).contains(&byte) {
+            text.push(char::from(byte));
+        } else {
+            text.push('.');
+        }
+    }
+    text
+}
+
+struct RarContentInput<'a> {
+    method: u64,
+    stored: bool,
+    directory: bool,
+    encrypted: bool,
+    split: bool,
+    declared_size: u64,
+    size_known: bool,
+    packed_size: u64,
+    data: Option<&'a [u8]>,
+}
+
+fn rar_content_info(input: RarContentInput<'_>) -> Value {
+    let mut content = Map::new();
+    content.insert("method".to_string(), json!(input.method));
+    content.insert(
+        "compression".to_string(),
+        Value::String(if input.stored { "store" } else { "compressed" }.to_string()),
+    );
+    content.insert("stored".to_string(), Value::Bool(input.stored));
+    content.insert("declared_size".to_string(), json!(input.declared_size));
+    content.insert("packed_size".to_string(), json!(input.packed_size));
+    content.insert("decompression_supported".to_string(), Value::Bool(false));
+    content.insert("sha256".to_string(), Value::Null);
+    content.insert("digested_bytes".to_string(), json!(0));
+    content.insert("preview_hex".to_string(), Value::Null);
+    content.insert("preview_text".to_string(), Value::Null);
+    content.insert("truncated".to_string(), Value::Bool(false));
+    content.insert("size_mismatch".to_string(), Value::Bool(false));
+    content.insert("reason".to_string(), Value::Null);
+
+    let (status, available) = if input.directory {
+        content.insert(
+            "reason".to_string(),
+            Value::String("directory entry has no file payload".to_string()),
+        );
+        ("directory", false)
+    } else if input.encrypted {
+        content.insert(
+            "reason".to_string(),
+            Value::String("entry payload is encrypted".to_string()),
+        );
+        ("encrypted", false)
+    } else if input.split {
+        content.insert(
+            "reason".to_string(),
+            Value::String("split archive entry spans multiple volumes".to_string()),
+        );
+        ("split_volume", false)
+    } else if !input.stored {
+        content.insert(
+            "reason".to_string(),
+            Value::String(format!(
+                "compression method {} is not decompressed",
+                input.method
+            )),
+        );
+        ("unsupported_compression", false)
+    } else {
+        match input.data {
+            None => {
+                content.insert(
+                    "reason".to_string(),
+                    Value::String("stored payload range is unavailable".to_string()),
+                );
+                ("unavailable", false)
+            }
+            Some(data) if data.len() > MAX_RAR_STORED_DIGEST_BYTES => {
+                content.insert(
+                    "reason".to_string(),
+                    Value::String(format!(
+                        "stored payload exceeds the {MAX_RAR_STORED_DIGEST_BYTES} byte content digest limit"
+                    )),
+                );
+                ("content_limit_exceeded", false)
+            }
+            Some(data) => {
+                let digest = hex(&Sha256::digest(data));
+                let preview_len = data.len().min(RAR_CONTENT_PREVIEW_BYTES);
+                let preview = data.get(..preview_len).unwrap_or(&[]);
+                content.insert("sha256".to_string(), Value::String(digest));
+                content.insert("digested_bytes".to_string(), json!(data.len()));
+                content.insert("preview_hex".to_string(), Value::String(hex(preview)));
+                content.insert(
+                    "preview_text".to_string(),
+                    Value::String(rar_preview_text(preview)),
+                );
+                content.insert(
+                    "size_mismatch".to_string(),
+                    Value::Bool(input.size_known && input.declared_size != data.len() as u64),
+                );
+                ("available", true)
+            }
+        }
+    };
+    content.insert("status".to_string(), Value::String(status.to_string()));
+    content.insert("available".to_string(), Value::Bool(available));
+    Value::Object(content)
+}
+
+fn rar_content_summary(files: &[Value], services: &[Value]) -> Value {
+    let mut digested = 0u64;
+    let mut encrypted = 0u64;
+    let mut unsupported = 0u64;
+    let mut split = 0u64;
+    let mut directory = 0u64;
+    let mut other = 0u64;
+    for entry in files.iter().chain(services.iter()) {
+        let status = entry
+            .get("content")
+            .and_then(|content| content.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("unavailable");
+        match status {
+            "available" => digested += 1,
+            "encrypted" => encrypted += 1,
+            "unsupported_compression" => unsupported += 1,
+            "split_volume" => split += 1,
+            "directory" => directory += 1,
+            _ => other += 1,
+        }
+    }
+    json!({
+        "stored_only": true,
+        "external_tools": false,
+        "digested_entries": digested,
+        "encrypted_entries": encrypted,
+        "unsupported_compression_entries": unsupported,
+        "split_entries": split,
+        "directory_entries": directory,
+        "other_unavailable_entries": other,
+        "unavailable_entries": encrypted + unsupported + split + directory + other,
+    })
+}
+
+fn rar_limitations() -> Value {
+    json!([
+        "RAR content SHA-256 is computed only for non-encrypted, non-split stored (method 0) entries up to the content digest limit; compressed payloads are not decompressed.",
+        "No external decompression tools are invoked."
+    ])
 }
 
 fn parse_rar4(bytes: &[u8], signature_offset: usize) -> Result<Value, String> {
@@ -175,6 +331,7 @@ fn parse_rar4(bytes: &[u8], signature_offset: usize) -> Result<Value, String> {
     let Some(main_value) = main else {
         return Err("rar4: missing main archive header".to_string());
     };
+    let content_summary = rar_content_summary(&files, &services);
     Ok(json!({
         "format": "rar",
         "version": 4,
@@ -184,6 +341,8 @@ fn parse_rar4(bytes: &[u8], signature_offset: usize) -> Result<Value, String> {
         "files": files,
         "file_count": files.len(),
         "services": services,
+        "content_summary": content_summary,
+        "limitations": rar_limitations(),
         "end": end,
         "truncated": truncated,
     }))
@@ -276,14 +435,29 @@ fn parse_rar4_file(
     if let Some(modified) = dos_time_to_iso(dos_time) {
         file.insert("mtime".to_string(), Value::String(modified));
     }
+    let data = bytes.get(data_start..data_end);
     if packed_size > 0
-        && let Some(data) = bytes.get(data_start..data_end)
+        && let Some(data) = data
     {
         file.insert(
             "packed_sha256".to_string(),
             Value::String(hex(&Sha256::digest(data))),
         );
     }
+    let encrypted = flags & 0x0004 != 0;
+    let split = flags & 0x0003 != 0;
+    let content = rar_content_info(RarContentInput {
+        method: u64::from(method_raw.saturating_sub(0x30)),
+        stored: method_raw == 0x30,
+        directory,
+        encrypted,
+        split,
+        declared_size: unpacked_size,
+        size_known: true,
+        packed_size,
+        data,
+    });
+    file.insert("content".to_string(), content);
     Ok((Value::Object(file), data_end))
 }
 
@@ -413,15 +587,57 @@ fn parse_rar5(bytes: &[u8], signature_offset: usize) -> Result<Value, String> {
             2 | 3 => {
                 let mut file_map =
                     parse_rar5_file(fields, &mut cursor, extra, flags, data_size, header_type)?;
+                let content_data = bytes.get(data_start..data_end);
                 if header_type == 2
                     && data_size > 0
-                    && let Some(data) = bytes.get(data_start..data_end)
+                    && let Some(data) = content_data
                 {
                     file_map.insert(
                         "packed_sha256".to_string(),
                         Value::String(hex(&Sha256::digest(data))),
                     );
                 }
+                let method = file_map
+                    .get("compression")
+                    .and_then(|compression| compression.get("method"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let directory = file_map
+                    .get("directory")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let encrypted = file_map
+                    .get("encrypted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let split = file_map
+                    .get("split_before")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || file_map
+                        .get("split_after")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let declared_size = file_map
+                    .get("unpacked_size")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let size_unknown = file_map
+                    .get("unpacked_size_unknown")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let content = rar_content_info(RarContentInput {
+                    method,
+                    stored: method == 0,
+                    directory,
+                    encrypted,
+                    split,
+                    declared_size,
+                    size_known: !size_unknown,
+                    packed_size: data_size,
+                    data: content_data,
+                });
+                file_map.insert("content".to_string(), content);
                 if header_type == 2 {
                     if files.len() < MAX_RAR_FILES {
                         files.push(Value::Object(file_map));
@@ -460,6 +676,7 @@ fn parse_rar5(bytes: &[u8], signature_offset: usize) -> Result<Value, String> {
     let Some(main_value) = main else {
         return Err("rar5: missing main archive header".to_string());
     };
+    let content_summary = rar_content_summary(&files, &services);
     Ok(json!({
         "format": "rar",
         "version": 5,
@@ -469,6 +686,8 @@ fn parse_rar5(bytes: &[u8], signature_offset: usize) -> Result<Value, String> {
         "files": files,
         "file_count": files.len(),
         "services": services,
+        "content_summary": content_summary,
+        "limitations": rar_limitations(),
         "end": end,
         "truncated": truncated,
     }))

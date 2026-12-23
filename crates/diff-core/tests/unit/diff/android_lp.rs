@@ -368,3 +368,68 @@ fn android_lp_survives_generic_malformed_corpus() {
     let seed = build_lp("system_a", 1024, true, 2);
     malicious::audit_parser("android-lp", &seed, &[], parse_android_lp);
 }
+
+#[test]
+fn android_lp_summarizes_partition_extents_and_bounds() {
+    let image = build_lp("system_a", 1024, true, 2);
+    let value = parse_android_lp(&image).unwrap();
+    let slot = &value["metadata"]["slots"][0];
+    let linear = &slot["extents"][0];
+    assert_eq!(linear["target_byte_start"], 4096u64 * 512);
+    assert_eq!(linear["target_byte_end"], (4096u64 + 1024) * 512);
+    assert_eq!(linear["within_block_device"], true);
+    let zero = &slot["extents"][1];
+    assert!(zero["target_byte_start"].is_null());
+    assert!(zero["target_byte_end"].is_null());
+    assert_eq!(zero["within_block_device"], true);
+    assert_eq!(slot["payload_analysis"], "metadata_only");
+    let summary = &slot["extent_summary"];
+    assert_eq!(summary["extent_count"], 2);
+    assert_eq!(summary["linear_extents"], 1);
+    assert_eq!(summary["zero_extents"], 1);
+    assert_eq!(summary["total_sectors"], 1028);
+    assert_eq!(summary["total_bytes"], 1028u64 * 512);
+    assert_eq!(summary["size_overflow"], false);
+    assert_eq!(summary["block_device_sources"], serde_json::json!([0]));
+    assert_eq!(summary["out_of_bounds_extents"], 0);
+    assert_eq!(summary["min_linear_target_sector"], 4096);
+    assert_eq!(summary["max_linear_end_sector"], 5120);
+    let partition_summary = &slot["partitions"][0]["extent_summary"];
+    assert_eq!(partition_summary["extent_count"], 2);
+    assert_eq!(partition_summary["linear_extents"], 1);
+    assert_eq!(partition_summary["zero_extents"], 1);
+    assert_eq!(partition_summary["total_sectors"], 1028);
+    assert_eq!(partition_summary["total_bytes"], 1028u64 * 512);
+    assert_eq!(
+        partition_summary["block_device_sources"],
+        serde_json::json!([0])
+    );
+    assert_eq!(partition_summary["out_of_bounds_extents"], 0);
+    assert_eq!(partition_summary["max_linear_end_sector"], 5120);
+
+    let mut small_device = image.clone();
+    let block_device_size = METADATA_PRIMARY + 256 + 148 + 16;
+    put_u64_le(&mut small_device, block_device_size, 1024);
+    seal_metadata_at(&mut small_device, METADATA_PRIMARY, 256, 212);
+    let value = parse_android_lp(&small_device).unwrap();
+    let slot = &value["metadata"]["slots"][0];
+    assert_eq!(slot["extents"][0]["within_block_device"], false);
+    assert_eq!(slot["extent_summary"]["out_of_bounds_extents"], 1);
+    assert_eq!(
+        slot["partitions"][0]["extent_summary"]["out_of_bounds_extents"],
+        1
+    );
+
+    let mut overflow = image.clone();
+    let first_extent = METADATA_PRIMARY + 256 + 52;
+    put_u64_le(&mut overflow, first_extent, u64::MAX);
+    seal_metadata_at(&mut overflow, METADATA_PRIMARY, 256, 212);
+    let value = parse_android_lp(&overflow).unwrap();
+    let slot = &value["metadata"]["slots"][0];
+    assert!(slot["extents"][0]["target_byte_end"].is_null());
+    assert_eq!(slot["extents"][0]["within_block_device"], false);
+    assert_eq!(slot["extent_summary"]["size_overflow"], true);
+    assert!(slot["extent_summary"]["total_sectors"].is_null());
+    assert!(slot["extent_summary"]["total_bytes"].is_null());
+    assert!(slot["partitions"][0]["extent_summary"]["total_sectors"].is_null());
+}

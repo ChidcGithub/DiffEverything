@@ -19,6 +19,13 @@ const MAX_ID_LIST_ITEMS: usize = 4096;
 const MAX_EXTRA_BLOCKS: usize = 1024;
 const MAX_STRING_CHARS: usize = 65_535;
 const MAX_LAYER_NAME_BYTES: usize = 64 * 1024;
+const MAX_PROPERTY_STORES: usize = 256;
+const MAX_PROPERTY_VALUES: usize = 4096;
+const MAX_PROPERTY_STRING_BYTES: usize = 64 * 1024;
+const MAX_PROPERTY_BLOB_BYTES: usize = 1024 * 1024;
+const MAX_PROPERTY_VECTOR_ELEMENTS: usize = 4096;
+const PROPERTY_STORE_VERSION: u32 = 0x5350_5331;
+const USER_DEFINED_PROPERTY_FORMAT_ID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
 
 const FLAG_HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
 const FLAG_HAS_LINK_INFO: u32 = 0x0000_0002;
@@ -298,6 +305,338 @@ fn printable_ascii(bytes: &[u8], limit: usize) -> String {
     out
 }
 
+fn ansi_z_at(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    let slice = data.get(offset..)?;
+    let end = slice
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(slice.len());
+    let consumed = if end < slice.len() { end + 1 } else { end };
+    let text = slice[..end].iter().map(|&byte| char::from(byte)).collect();
+    Some((text, consumed))
+}
+
+fn utf16le_z_at(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    let slice = data.get(offset..)?;
+    let mut units = Vec::new();
+    let mut consumed = 0usize;
+    for pair in slice.as_chunks::<2>().0 {
+        consumed += 2;
+        let unit = u16::from_le_bytes(*pair);
+        if unit == 0 {
+            return Some((String::from_utf16_lossy(&units), consumed));
+        }
+        units.push(unit);
+    }
+    Some((String::from_utf16_lossy(&units), consumed))
+}
+
+fn dos_datetime_to_iso(raw: u32) -> Option<String> {
+    let day = raw & 0x1F;
+    let month = (raw >> 5) & 0x0F;
+    let year = 1980 + ((raw >> 9) & 0x7F);
+    let hour = (raw >> 16) & 0x1F;
+    let minute = (raw >> 21) & 0x3F;
+    let second = ((raw >> 25) & 0x1F) * 2;
+    if !(1..=31).contains(&day)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+fn cap_string(value: String, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn shell_item_kind(item_type: u8) -> &'static str {
+    match item_type {
+        0x1F => "file-entry",
+        0x00 => "control-panel-cpl",
+        0x01 => "control-panel-category",
+        0x61 => "uri",
+        0x70 | 0x71 => "control-panel",
+        0x72 => "printers",
+        0x73 => "common-places-folder",
+        0x74 => "users-files-folder",
+        _ => match item_type & 0x70 {
+            0x20 => "volume",
+            0x30 => "file-entry",
+            0x40 => "network-location",
+            _ => "unknown",
+        },
+    }
+}
+
+fn parse_file_entry_extension(payload: &[u8], offset: usize) -> Option<Value> {
+    let header_end = offset.checked_add(8)?;
+    if header_end > payload.len() {
+        return None;
+    }
+    let extension_size = usize::from(read_u16(payload, offset)?);
+    let version = read_u16(payload, offset.checked_add(2)?)?;
+    let signature = read_u32(payload, offset.checked_add(4)?)?;
+    if signature != 0xBEEF_0004 || extension_size < 8 {
+        return None;
+    }
+    let declared_end = offset.checked_add(extension_size)?;
+    let truncated = declared_end > payload.len();
+    let ext_end = declared_end.min(payload.len());
+    let ext = payload.get(offset..ext_end)?;
+    let mut extension = Map::new();
+    extension.insert("size".to_string(), Value::from(extension_size as u64));
+    extension.insert("version".to_string(), Value::from(version));
+    extension.insert(
+        "signature_hex".to_string(),
+        Value::String(format!("0x{signature:08x}")),
+    );
+    extension.insert("truncated".to_string(), Value::Bool(truncated));
+    let creation_raw = read_u32(ext, 8);
+    let access_raw = read_u32(ext, 12);
+    if let Some(raw) = creation_raw {
+        extension.insert("creation_date_raw".to_string(), Value::from(raw));
+        extension.insert(
+            "creation_date".to_string(),
+            dos_datetime_to_iso(raw)
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+    }
+    if let Some(raw) = access_raw {
+        extension.insert("last_access_date_raw".to_string(), Value::from(raw));
+        extension.insert(
+            "last_access_date".to_string(),
+            dos_datetime_to_iso(raw)
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+    }
+    if let Some(long_name_offset) = read_u16(ext, 16).map(usize::from)
+        && long_name_offset > 0
+        && let Some((long_name, _)) = utf16le_z_at(ext, long_name_offset)
+    {
+        extension.insert(
+            "long_name".to_string(),
+            Value::String(cap_string(long_name, 1024)),
+        );
+    }
+    if version >= 3 {
+        let offset_pos = if version >= 7 { 36usize } else { 18usize };
+        if let Some(localized_offset) = read_u16(ext, offset_pos).map(usize::from)
+            && localized_offset > 0
+        {
+            let localized = if version >= 7 {
+                utf16le_z_at(ext, localized_offset).map(|(name, _)| name)
+            } else {
+                ansi_z_at(ext, localized_offset).map(|(name, _)| name)
+            };
+            if let Some(localized) = localized {
+                extension.insert(
+                    "localized_name".to_string(),
+                    Value::String(cap_string(localized, 1024)),
+                );
+            }
+        }
+    }
+    if version >= 7
+        && let Some(file_reference) = ext.get(20..28)
+    {
+        extension.insert(
+            "file_reference_hex".to_string(),
+            Value::String(hex_lower(file_reference)),
+        );
+        let mut entry_index = 0u64;
+        for (index, byte) in file_reference.iter().take(6).enumerate() {
+            entry_index |= u64::from(*byte) << (index * 8);
+        }
+        let sequence_number = u16::from_le_bytes([file_reference[6], file_reference[7]]);
+        extension.insert("mft_entry_index".to_string(), Value::from(entry_index));
+        extension.insert(
+            "mft_sequence_number".to_string(),
+            Value::from(u32::from(sequence_number)),
+        );
+    }
+    Some(Value::Object(extension))
+}
+
+fn summarize_file_entry_item(item: &mut Map<String, Value>, payload: &[u8]) {
+    let item_type = payload.first().copied().unwrap_or(0);
+    let entry_kind = if item_type & 0x01 != 0 {
+        "directory"
+    } else if item_type & 0x02 != 0 {
+        "file"
+    } else {
+        "unknown"
+    };
+    item.insert(
+        "entry_kind".to_string(),
+        Value::String(entry_kind.to_string()),
+    );
+    item.insert(
+        "file_entry_flags".to_string(),
+        Value::from(u32::from(item_type & 0x0F)),
+    );
+    if let Some(attrs) = read_u16(payload, 10) {
+        item.insert("file_attributes".to_string(), Value::from(u32::from(attrs)));
+        item.insert(
+            "file_attribute_names".to_string(),
+            Value::Array(
+                file_attribute_names(u32::from(attrs))
+                    .into_iter()
+                    .map(|name| Value::String(name.to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(size) = read_u32(payload, 2) {
+        item.insert("file_size".to_string(), Value::from(size));
+    }
+    if let Some(modified) = read_u32(payload, 6) {
+        item.insert("modified_date_raw".to_string(), Value::from(modified));
+        item.insert(
+            "modified_date".to_string(),
+            dos_datetime_to_iso(modified)
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+    }
+    if payload.len() < 13 {
+        return;
+    }
+    let unicode = item_type & 0x70 == 0x30 && item_type & 0x04 != 0;
+    let parsed_name = if unicode {
+        utf16le_z_at(payload, 12)
+    } else {
+        ansi_z_at(payload, 12)
+    };
+    let Some((raw_name, consumed)) = parsed_name else {
+        return;
+    };
+    let name = cap_string(raw_name, 256);
+    if !name.is_empty() {
+        item.insert("name".to_string(), Value::String(name));
+    }
+    item.insert(
+        "name_encoding".to_string(),
+        Value::String(if unicode { "unicode" } else { "ansi" }.to_string()),
+    );
+    let name_end = 12usize.saturating_add(consumed);
+    let mut extension = parse_file_entry_extension(payload, name_end);
+    if extension.is_none() && !unicode {
+        extension = parse_file_entry_extension(payload, name_end.saturating_add(1));
+    }
+    if extension.is_none()
+        && payload.len() >= 2
+        && let Some(pointer) = read_u16(payload, payload.len() - 2).map(usize::from)
+        && pointer >= 2
+    {
+        extension = parse_file_entry_extension(payload, pointer - 2);
+    }
+    if let Some(extension) = extension {
+        item.insert("extension".to_string(), extension);
+    }
+}
+
+fn summarize_volume_item(item: &mut Map<String, Value>, payload: &[u8], item_type: u8) {
+    item.insert(
+        "volume_flags".to_string(),
+        Value::from(u32::from(item_type & 0x0F)),
+    );
+    let has_name = item_type & 0x01 != 0;
+    item.insert("has_name".to_string(), Value::Bool(has_name));
+    if has_name {
+        if let Some((name, _)) = ansi_z_at(payload, 1) {
+            let name = cap_string(name, 256);
+            if !name.is_empty() {
+                item.insert("volume_name".to_string(), Value::String(name));
+            }
+        }
+        if let Some(value) = read_u16(payload, 21) {
+            item.insert("unknown_u16".to_string(), Value::from(u32::from(value)));
+        }
+        if let Some(guid) = payload.get(23..39).and_then(format_guid) {
+            item.insert("volume_guid".to_string(), Value::String(guid));
+        }
+    } else if let Some(guid) = payload.get(2..18).and_then(format_guid) {
+        item.insert("volume_guid".to_string(), Value::String(guid));
+    }
+}
+
+fn network_type_label(value: u8) -> &'static str {
+    match value {
+        0x01 => "domain-workgroup",
+        0x02 => "server",
+        0x03 => "share",
+        0x06 => "microsoft-windows-network",
+        0x07 => "entire-network",
+        0x0D => "network-places-generic",
+        0x0E => "network-places-server",
+        _ => "other",
+    }
+}
+
+fn summarize_network_item(item: &mut Map<String, Value>, payload: &[u8], item_type: u8) {
+    let network_type = item_type & 0x0F;
+    item.insert(
+        "network_type".to_string(),
+        Value::from(u32::from(network_type)),
+    );
+    item.insert(
+        "network_type_label".to_string(),
+        Value::String(network_type_label(network_type).to_string()),
+    );
+    let content_flags = payload.get(2).copied().unwrap_or(0);
+    item.insert(
+        "content_flags".to_string(),
+        Value::from(u32::from(content_flags)),
+    );
+    let mut names = Vec::new();
+    if content_flags & 0x80 != 0 {
+        names.push("has-description");
+    }
+    if content_flags & 0x40 != 0 {
+        names.push("has-comments");
+    }
+    item.insert(
+        "content_flag_names".to_string(),
+        Value::Array(
+            names
+                .into_iter()
+                .map(|name| Value::String(name.to_string()))
+                .collect(),
+        ),
+    );
+    let Some((location, consumed)) = ansi_z_at(payload, 3) else {
+        return;
+    };
+    let location = cap_string(location, 1024);
+    item.insert("location".to_string(), Value::String(location));
+    let mut position = 3usize.saturating_add(consumed);
+    if content_flags & 0x80 != 0
+        && let Some((description, consumed)) = ansi_z_at(payload, position)
+    {
+        item.insert(
+            "description".to_string(),
+            Value::String(cap_string(description, 1024)),
+        );
+        position = position.saturating_add(consumed);
+    }
+    if content_flags & 0x40 != 0
+        && let Some((comments, _)) = ansi_z_at(payload, position)
+    {
+        item.insert(
+            "comments".to_string(),
+            Value::String(cap_string(comments, 1024)),
+        );
+    }
+}
+
 fn summarize_id_item(index: usize, payload: &[u8]) -> Value {
     let item_type = payload.first().copied().unwrap_or(0);
     let mut item = Map::new();
@@ -313,21 +652,29 @@ fn summarize_id_item(index: usize, payload: &[u8]) -> Value {
         }),
     );
     item.insert(
+        "kind".to_string(),
+        Value::String(shell_item_kind(item_type).to_string()),
+    );
+    item.insert(
         "payload_sha256".to_string(),
         Value::String(sha256_hex(payload)),
     );
-    if item_type == 0x1F && payload.len() >= 13 {
-        let name = decode_ansi_z(&payload[12..]);
-        let name: String = name.chars().take(256).collect();
-        if !name.is_empty() {
-            item.insert("name".to_string(), Value::String(name));
-        }
-        if payload.len() >= 12 {
-            if let Some(attrs) = read_u16(payload, 10) {
-                item.insert("file_attributes".to_string(), Value::from(u32::from(attrs)));
+    if item_type == 0x1F || item_type & 0x70 == 0x30 {
+        summarize_file_entry_item(&mut item, payload);
+    } else if item_type & 0x70 == 0x20 {
+        summarize_volume_item(&mut item, payload, item_type);
+        if payload.len() > 1 {
+            let preview = printable_ascii(&payload[1..], 64);
+            if !preview.is_empty() {
+                item.insert("text_preview".to_string(), Value::String(preview));
             }
-            if let Some(size) = read_u32(payload, 2) {
-                item.insert("file_size".to_string(), Value::from(size));
+        }
+    } else if item_type & 0x70 == 0x40 {
+        summarize_network_item(&mut item, payload, item_type);
+        if payload.len() > 1 {
+            let preview = printable_ascii(&payload[1..], 64);
+            if !preview.is_empty() {
+                item.insert("text_preview".to_string(), Value::String(preview));
             }
         }
     } else if payload.len() > 1 {
@@ -629,6 +976,461 @@ fn target_environment_path(block: &[u8]) -> Value {
     })
 }
 
+fn property_bytes(data: &[u8], pos: usize, len: usize, end: usize) -> Result<&[u8], String> {
+    let stop = pos
+        .checked_add(len)
+        .ok_or_else(|| "lnk: property value size overflow".to_string())?;
+    if stop > end || stop > data.len() {
+        return Err("lnk: truncated property value".to_string());
+    }
+    data.get(pos..stop)
+        .ok_or_else(|| "lnk: truncated property value".to_string())
+}
+
+fn property_type_name(type_id: u16) -> String {
+    let (prefix, base) = if type_id & 0x1000 != 0 {
+        ("VT_VECTOR_", type_id & 0x0FFF)
+    } else if type_id & 0x2000 != 0 {
+        ("VT_ARRAY_", type_id & 0x0FFF)
+    } else {
+        ("VT_", type_id)
+    };
+    let suffix = match base {
+        0x0000 => "EMPTY",
+        0x0001 => "NULL",
+        0x0002 => "I2",
+        0x0003 => "I4",
+        0x0004 => "R4",
+        0x0005 => "R8",
+        0x0006 => "CY",
+        0x0007 => "DATE",
+        0x0008 => "BSTR",
+        0x000A => "ERROR",
+        0x000B => "BOOL",
+        0x000E => "DECIMAL",
+        0x0010 => "I1",
+        0x0011 => "UI1",
+        0x0012 => "UI2",
+        0x0013 => "UI4",
+        0x0014 => "I8",
+        0x0015 => "UI8",
+        0x0016 => "INT",
+        0x0017 => "UINT",
+        0x001E => "LPSTR",
+        0x001F => "LPWSTR",
+        0x0040 => "FILETIME",
+        0x0041 => "BLOB",
+        0x0042 => "STREAM",
+        0x0043 => "STORAGE",
+        0x0044 => "STREAMED_OBJECT",
+        0x0045 => "STORED_OBJECT",
+        0x0046 => "BLOB_OBJECT",
+        0x0047 => "CF",
+        0x0048 => "CLSID",
+        0x0049 => "VERSIONED_STREAM",
+        _ => return format!("0x{type_id:04X}"),
+    };
+    format!("{prefix}{suffix}")
+}
+
+fn property_float_value(value: f64) -> Value {
+    if value.is_nan() {
+        Value::String("NaN".to_string())
+    } else if value == f64::INFINITY {
+        Value::String("Infinity".to_string())
+    } else if value == f64::NEG_INFINITY {
+        Value::String("-Infinity".to_string())
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(value.to_string()))
+    }
+}
+
+fn decode_property_value_at(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    type_id: u16,
+    depth: usize,
+) -> Result<(Value, usize), String> {
+    if depth > 4 {
+        return Err("lnk: property vector nesting exceeds limit".to_string());
+    }
+    if pos > end || end > data.len() {
+        return Err("lnk: property value bounds out of range".to_string());
+    }
+    if type_id & 0x1000 != 0 || type_id & 0x2000 != 0 {
+        if pos.checked_add(4).is_none_or(|stop| stop > end) {
+            return Err("lnk: truncated property vector count".to_string());
+        }
+        let count = read_u32(data, pos)
+            .ok_or_else(|| "lnk: truncated property vector count".to_string())?
+            as usize;
+        if count > MAX_PROPERTY_VECTOR_ELEMENTS {
+            return Err("lnk: property vector count exceeds limit".to_string());
+        }
+        let element_type = type_id & 0x0FFF;
+        let mut cursor = pos
+            .checked_add(4)
+            .ok_or_else(|| "lnk: property vector offset overflow".to_string())?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (item, consumed) =
+                decode_property_value_at(data, cursor, end, element_type, depth + 1)?;
+            if consumed == 0 {
+                return Err("lnk: zero-length property vector element".to_string());
+            }
+            cursor = cursor
+                .checked_add(consumed)
+                .ok_or_else(|| "lnk: property vector offset overflow".to_string())?;
+            if cursor > end {
+                return Err("lnk: property vector exceeds record".to_string());
+            }
+            items.push(item);
+        }
+        return Ok((
+            Value::Array(items),
+            cursor
+                .checked_sub(pos)
+                .ok_or_else(|| "lnk: property vector size underflow".to_string())?,
+        ));
+    }
+    match type_id {
+        0x0000 | 0x0001 => Ok((Value::Null, 0)),
+        0x0002 => {
+            let raw = property_bytes(data, pos, 2, end)?;
+            Ok((
+                Value::from(i64::from(i16::from_le_bytes([raw[0], raw[1]]))),
+                2,
+            ))
+        }
+        0x0003 | 0x0016 => {
+            let raw = property_bytes(data, pos, 4, end)?;
+            Ok((
+                Value::from(i64::from(i32::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3],
+                ]))),
+                4,
+            ))
+        }
+        0x0004 => {
+            let raw = property_bytes(data, pos, 4, end)?;
+            let value = f32::from_bits(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+            Ok((property_float_value(f64::from(value)), 4))
+        }
+        0x0005 | 0x0007 => {
+            let raw = property_bytes(data, pos, 8, end)?;
+            let bits = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            Ok((property_float_value(f64::from_bits(bits)), 8))
+        }
+        0x0006 | 0x0014 => {
+            let raw = property_bytes(data, pos, 8, end)?;
+            Ok((
+                Value::from(i64::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ])),
+                8,
+            ))
+        }
+        0x0008 | 0x001E => {
+            if pos.checked_add(4).is_none_or(|stop| stop > end) {
+                return Err("lnk: truncated property string length".to_string());
+            }
+            let length = read_u32(data, pos)
+                .ok_or_else(|| "lnk: truncated property string length".to_string())?
+                as usize;
+            if length > MAX_PROPERTY_STRING_BYTES {
+                return Err("lnk: property string exceeds limit".to_string());
+            }
+            let start = pos
+                .checked_add(4)
+                .ok_or_else(|| "lnk: property string offset overflow".to_string())?;
+            let raw = property_bytes(data, start, length, end)?;
+            let value = cap_string(decode_ansi_z(raw), MAX_STRING_CHARS);
+            Ok((Value::String(value), 4usize.saturating_add(length)))
+        }
+        0x000A => {
+            let raw = property_bytes(data, pos, 4, end)?;
+            let value = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            Ok((Value::String(format!("0x{value:08x}")), 4))
+        }
+        0x000B => {
+            let raw = property_bytes(data, pos, 2, end)?;
+            let value = i16::from_le_bytes([raw[0], raw[1]]) != 0;
+            Ok((Value::Bool(value), 2))
+        }
+        0x0010 => {
+            let raw = property_bytes(data, pos, 1, end)?;
+            Ok((Value::from(i64::from(raw[0] as i8)), 1))
+        }
+        0x0011 => {
+            let raw = property_bytes(data, pos, 1, end)?;
+            Ok((Value::from(u64::from(raw[0])), 1))
+        }
+        0x0012 => {
+            let raw = property_bytes(data, pos, 2, end)?;
+            Ok((
+                Value::from(u64::from(u16::from_le_bytes([raw[0], raw[1]]))),
+                2,
+            ))
+        }
+        0x0013 | 0x0017 => {
+            let raw = property_bytes(data, pos, 4, end)?;
+            Ok((
+                Value::from(u64::from(u32::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3],
+                ]))),
+                4,
+            ))
+        }
+        0x0015 => {
+            let raw = property_bytes(data, pos, 8, end)?;
+            Ok((
+                Value::from(u64::from_le_bytes([
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                ])),
+                8,
+            ))
+        }
+        0x001F => {
+            if pos.checked_add(4).is_none_or(|stop| stop > end) {
+                return Err("lnk: truncated property string length".to_string());
+            }
+            let units = read_u32(data, pos)
+                .ok_or_else(|| "lnk: truncated property string length".to_string())?
+                as usize;
+            let byte_len = units
+                .checked_mul(2)
+                .ok_or_else(|| "lnk: property string length overflow".to_string())?;
+            if byte_len > MAX_PROPERTY_STRING_BYTES {
+                return Err("lnk: property string exceeds limit".to_string());
+            }
+            let start = pos
+                .checked_add(4)
+                .ok_or_else(|| "lnk: property string offset overflow".to_string())?;
+            let raw = property_bytes(data, start, byte_len, end)?;
+            let value = cap_string(decode_utf16le_z(raw), MAX_STRING_CHARS);
+            Ok((Value::String(value), 4usize.saturating_add(byte_len)))
+        }
+        0x0040 => {
+            let raw = property_bytes(data, pos, 8, end)?;
+            let filetime = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            Ok((
+                filetime_to_iso(filetime)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+                8,
+            ))
+        }
+        0x0041..=0x0047 => {
+            if pos.checked_add(4).is_none_or(|stop| stop > end) {
+                return Err("lnk: truncated property blob length".to_string());
+            }
+            let length = read_u32(data, pos)
+                .ok_or_else(|| "lnk: truncated property blob length".to_string())?
+                as usize;
+            if length > MAX_PROPERTY_BLOB_BYTES {
+                return Err("lnk: property blob exceeds limit".to_string());
+            }
+            let start = pos
+                .checked_add(4)
+                .ok_or_else(|| "lnk: property blob offset overflow".to_string())?;
+            let raw = property_bytes(data, start, length, end)?;
+            let preview_len = raw.len().min(32);
+            Ok((
+                json!({
+                    "size": raw.len() as u64,
+                    "sha256": sha256_hex(raw),
+                    "hex_preview": hex_lower(&raw[..preview_len]),
+                }),
+                4usize.saturating_add(length),
+            ))
+        }
+        0x0048 => {
+            let raw = property_bytes(data, pos, 16, end)?;
+            Ok((
+                format_guid(raw).map(Value::String).unwrap_or(Value::Null),
+                16,
+            ))
+        }
+        _ => {
+            let slice = data
+                .get(pos..end)
+                .ok_or_else(|| "lnk: truncated property value".to_string())?;
+            let preview_len = slice.len().min(32);
+            Ok((
+                json!({
+                    "undecoded_type": type_id,
+                    "size": slice.len() as u64,
+                    "sha256": sha256_hex(slice),
+                    "hex_preview": hex_lower(&slice[..preview_len]),
+                }),
+                slice.len(),
+            ))
+        }
+    }
+}
+
+fn parse_property_store_payload(payload: &[u8]) -> Result<Vec<Value>, String> {
+    if payload.len() < 4 {
+        return Err("lnk: truncated property store header".to_string());
+    }
+    let store_size = read_u32(payload, 0)
+        .ok_or_else(|| "lnk: truncated property store size".to_string())?
+        as usize;
+    if store_size < 4 {
+        return Err("lnk: invalid property store size".to_string());
+    }
+    if store_size > payload.len() {
+        return Err("lnk: property store size exceeds payload".to_string());
+    }
+    let mut offset = 4usize;
+    let mut stores = Vec::new();
+    let mut total_values = 0usize;
+    while offset < store_size {
+        if stores.len() >= MAX_PROPERTY_STORES {
+            return Err("lnk: property storage count exceeds limit".to_string());
+        }
+        if offset.checked_add(4).is_none_or(|stop| stop > store_size) {
+            return Err("lnk: truncated property storage size".to_string());
+        }
+        let storage_size = read_u32(payload, offset)
+            .ok_or_else(|| "lnk: truncated property storage size".to_string())?
+            as usize;
+        if storage_size == 0 {
+            break;
+        }
+        if storage_size < 24 {
+            return Err("lnk: invalid property storage size".to_string());
+        }
+        let end = offset
+            .checked_add(storage_size)
+            .ok_or_else(|| "lnk: property storage size overflow".to_string())?;
+        if end > store_size {
+            return Err("lnk: property storage exceeds property store".to_string());
+        }
+        let version = read_u32(payload, offset + 4)
+            .ok_or_else(|| "lnk: truncated property storage version".to_string())?;
+        if version != PROPERTY_STORE_VERSION {
+            return Err(format!(
+                "lnk: unsupported property storage version 0x{version:08x}"
+            ));
+        }
+        let format_id = payload
+            .get(offset + 8..offset + 24)
+            .and_then(format_guid)
+            .unwrap_or_default();
+        let string_names = format_id.eq_ignore_ascii_case(USER_DEFINED_PROPERTY_FORMAT_ID);
+        let mut properties = Vec::new();
+        let mut record_pos = offset + 24;
+        while record_pos < end {
+            let remaining = end - record_pos;
+            if remaining < 4 {
+                if payload[record_pos..end].iter().all(|&byte| byte == 0) {
+                    break;
+                }
+                return Err("lnk: truncated property record".to_string());
+            }
+            let value_size = read_u32(payload, record_pos)
+                .ok_or_else(|| "lnk: truncated property record size".to_string())?
+                as usize;
+            if value_size == 0 {
+                break;
+            }
+            if value_size < 9 {
+                return Err("lnk: invalid property record size".to_string());
+            }
+            let record_end = record_pos
+                .checked_add(value_size)
+                .ok_or_else(|| "lnk: property record size overflow".to_string())?;
+            if record_end > end {
+                return Err("lnk: property record exceeds property storage".to_string());
+            }
+            if total_values >= MAX_PROPERTY_VALUES {
+                return Err("lnk: property value count exceeds limit".to_string());
+            }
+            let mut property = Map::new();
+
+            let typed_start = if string_names {
+                let name_size = read_u32(payload, record_pos + 4)
+                    .ok_or_else(|| "lnk: truncated property name size".to_string())?
+                    as usize;
+                if name_size > MAX_PROPERTY_STRING_BYTES {
+                    return Err("lnk: property name exceeds limit".to_string());
+                }
+                let name_start = record_pos
+                    .checked_add(9)
+                    .ok_or_else(|| "lnk: property name offset overflow".to_string())?;
+                let name_end = name_start
+                    .checked_add(name_size)
+                    .ok_or_else(|| "lnk: property name size overflow".to_string())?;
+                if name_end > record_end {
+                    return Err("lnk: property name exceeds property record".to_string());
+                }
+                let name_bytes = payload
+                    .get(name_start..name_end)
+                    .ok_or_else(|| "lnk: truncated property name".to_string())?;
+                let name = cap_string(decode_utf16le_z(name_bytes), 1024);
+                property.insert("name".to_string(), Value::String(name));
+                property.insert("name_size".to_string(), Value::from(name_size as u64));
+                name_end
+            } else {
+                let id = read_u32(payload, record_pos + 4)
+                    .ok_or_else(|| "lnk: truncated property id".to_string())?;
+                property.insert("id".to_string(), Value::from(id));
+                record_pos
+                    .checked_add(9)
+                    .ok_or_else(|| "lnk: typed property offset overflow".to_string())?
+            };
+            if typed_start
+                .checked_add(4)
+                .is_none_or(|stop| stop > record_end)
+            {
+                return Err("lnk: truncated typed property value".to_string());
+            }
+            let type_id = read_u16(payload, typed_start)
+                .ok_or_else(|| "lnk: truncated property value type".to_string())?;
+            let value_start = typed_start
+                .checked_add(4)
+                .ok_or_else(|| "lnk: property value offset overflow".to_string())?;
+            let (value, consumed) =
+                decode_property_value_at(payload, value_start, record_end, type_id, 0)?;
+            property.insert("type".to_string(), Value::from(type_id));
+            property.insert(
+                "type_name".to_string(),
+                Value::String(property_type_name(type_id)),
+            );
+            property.insert("value".to_string(), value);
+            property.insert("value_bytes".to_string(), Value::from(consumed as u64));
+            property.insert("size".to_string(), Value::from(value_size as u64));
+            properties.push(Value::Object(property));
+            total_values += 1;
+            record_pos = record_end;
+        }
+        let mut storage = Map::new();
+        storage.insert("size".to_string(), Value::from(storage_size as u64));
+        storage.insert("version".to_string(), Value::from(version));
+        storage.insert(
+            "version_hex".to_string(),
+            Value::String(format!("0x{version:08x}")),
+        );
+        storage.insert("format_id".to_string(), Value::String(format_id));
+        storage.insert(
+            "property_count".to_string(),
+            Value::from(properties.len() as u64),
+        );
+        storage.insert("properties".to_string(), Value::Array(properties));
+        stores.push(Value::Object(storage));
+        offset = end;
+    }
+    Ok(stores)
+}
+
 fn summarize_extra_block(index: usize, signature: u32, block: &[u8]) -> Result<Value, String> {
     let payload = block
         .get(8..)
@@ -734,15 +1536,29 @@ fn summarize_extra_block(index: usize, signature: u32, block: &[u8]) -> Result<V
                 }),
             )
         }
-        SIG_PROPERTY_STORE => (
-            "PropertyStoreDataBlock",
-            json!({
-                "property_store_size": payload.len() as u64,
-                "sha256": sha256_hex(payload),
-                "hex_preview": hex_lower(&payload[..payload.len().min(32)]),
-                "decoded": false,
-            }),
-        ),
+        SIG_PROPERTY_STORE => match parse_property_store_payload(payload) {
+            Ok(stores) => (
+                "PropertyStoreDataBlock",
+                json!({
+                    "property_store_size": payload.len() as u64,
+                    "sha256": sha256_hex(payload),
+                    "hex_preview": hex_lower(&payload[..payload.len().min(32)]),
+                    "decoded": true,
+                    "store_count": stores.len() as u64,
+                    "stores": stores,
+                }),
+            ),
+            Err(error) => (
+                "PropertyStoreDataBlock",
+                json!({
+                    "property_store_size": payload.len() as u64,
+                    "sha256": sha256_hex(payload),
+                    "hex_preview": hex_lower(&payload[..payload.len().min(32)]),
+                    "decoded": false,
+                    "decode_error": error,
+                }),
+            ),
+        },
         SIG_VISTA_AND_ABOVE_ID_LIST => {
             let id_list = parse_id_list(payload)?;
             (
@@ -902,8 +1718,8 @@ fn parse_lnk(bytes: &[u8]) -> Result<Value, String> {
             "has_unicode_strings": flags & FLAG_IS_UNICODE != 0,
         },
         "limitations": {
-            "property_store": "serialized property store payloads are hashed, not decoded",
-            "id_list": "ID list items expose bounded type/name summaries and payload digests",
+            "property_store": "serialized property store payloads are decoded with bounded typed property values; malformed payloads fall back to hashed metadata",
+            "id_list": "ID list items expose bounded type/name/extension/volume/network summaries and payload digests",
         },
     }))
 }

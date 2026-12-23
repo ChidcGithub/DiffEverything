@@ -647,3 +647,666 @@ fn parses_avro_multiple_blocks_beyond_the_old_sample_cap() {
     assert_eq!(limited["rows_truncated"], true);
     assert!(limited["rows"].as_array().unwrap().len() < 2500);
 }
+
+fn orc_stream_message(kind: u64, column: u64, length: u64) -> Vec<u8> {
+    let mut stream = Vec::new();
+    put_uint_field(&mut stream, 1, kind);
+    put_uint_field(&mut stream, 2, column);
+    put_uint_field(&mut stream, 3, length);
+    stream
+}
+
+fn orc_encoding_message(kind: u64, dictionary_size: Option<u64>) -> Vec<u8> {
+    let mut encoding = Vec::new();
+    put_uint_field(&mut encoding, 1, kind);
+    if let Some(size) = dictionary_size {
+        put_uint_field(&mut encoding, 2, size);
+    }
+    encoding
+}
+
+fn orc_type_message(
+    kind: u64,
+    subtypes: &[u64],
+    field_names: &[&str],
+    maximum_length: Option<u64>,
+    precision: Option<u64>,
+    scale: Option<u64>,
+) -> Vec<u8> {
+    let mut ty = Vec::new();
+    put_uint_field(&mut ty, 1, kind);
+    if !subtypes.is_empty() {
+        let mut packed = Vec::new();
+        for subtype in subtypes {
+            put_varint(&mut packed, *subtype);
+        }
+        put_bytes_field(&mut ty, 2, &packed);
+    }
+    for name in field_names {
+        put_bytes_field(&mut ty, 3, name.as_bytes());
+    }
+    if let Some(value) = maximum_length {
+        put_uint_field(&mut ty, 4, value);
+    }
+    if let Some(value) = precision {
+        put_uint_field(&mut ty, 5, value);
+    }
+    if let Some(value) = scale {
+        put_uint_field(&mut ty, 6, value);
+    }
+    ty
+}
+
+fn orc_original_block(raw: &[u8]) -> Vec<u8> {
+    let header = (raw.len() as u32) << 1 | 1;
+    let mut block = Vec::with_capacity(3 + raw.len());
+    block.push(header as u8);
+    block.push((header >> 8) as u8);
+    block.push((header >> 16) as u8);
+    block.extend_from_slice(raw);
+    block
+}
+
+fn orc_compressed_lz4_block(raw: &[u8]) -> Vec<u8> {
+    let compressed = lz4_flex::block::compress(raw);
+    let header = (compressed.len() as u32) << 1;
+    let mut block = Vec::with_capacity(3 + compressed.len());
+    block.push(header as u8);
+    block.push((header >> 8) as u8);
+    block.push((header >> 16) as u8);
+    block.extend_from_slice(&compressed);
+    block
+}
+
+fn build_orc_flat_fixture_with_row_count(
+    streams: &[(u64, u64, Vec<u8>)],
+    encodings: &[Vec<u8>],
+    types: &[Vec<u8>],
+    row_count: u64,
+) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut stripe_footer = Vec::new();
+    for (kind, column, bytes) in streams {
+        put_message_field(
+            &mut stripe_footer,
+            1,
+            &orc_stream_message(*kind, *column, bytes.len() as u64),
+        );
+        data.extend_from_slice(bytes);
+    }
+    for encoding in encodings {
+        put_message_field(&mut stripe_footer, 2, encoding);
+    }
+    put_bytes_field(&mut stripe_footer, 3, b"UTC");
+    let mut stripe_info = Vec::new();
+    put_uint_field(&mut stripe_info, 1, 3);
+    put_uint_field(&mut stripe_info, 2, 0);
+    put_uint_field(&mut stripe_info, 3, data.len() as u64);
+    put_uint_field(&mut stripe_info, 4, stripe_footer.len() as u64);
+    put_uint_field(&mut stripe_info, 5, row_count);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe_info);
+    for ty in types {
+        put_message_field(&mut footer, 4, ty);
+    }
+    put_uint_field(&mut footer, 6, row_count);
+    let mut stripe_region = data;
+    stripe_region.extend_from_slice(&stripe_footer);
+    build_orc_from_footer(&footer, &stripe_region)
+}
+
+fn orc_flat_fixture() -> Vec<u8> {
+    let id_stream = vec![0x46, 0x02, 0x24, 0x60];
+    let name_lengths = vec![0x46, 0x02, 0x54, 0x50];
+    let name_data = b"alphabetagamma".to_vec();
+    let mut score_data = Vec::new();
+    for value in [10.0f64, 20.0, 30.0] {
+        score_data.extend_from_slice(&value.to_le_bytes());
+    }
+    let opt_present = vec![0xff, 0xa0];
+    let opt_data = vec![0xfe, 0x0e, 0x12];
+    let tag_dictionary = b"redblue".to_vec();
+    let tag_lengths = vec![0xfe, 0x03, 0x04];
+    let tag_indices = vec![0xfd, 0x00, 0x01, 0x00];
+    let label_dictionary = b"bluered".to_vec();
+    let label_lengths = vec![0x46, 0x01, 0x43];
+    let label_indices = vec![0x40, 0x02, 0xa0];
+    let streams = vec![
+        (1, 1, id_stream),
+        (2, 2, name_lengths),
+        (1, 2, name_data),
+        (1, 3, score_data),
+        (0, 4, opt_present),
+        (1, 4, opt_data),
+        (3, 5, tag_dictionary),
+        (2, 5, tag_lengths),
+        (1, 5, tag_indices),
+        (3, 6, label_dictionary),
+        (2, 6, label_lengths),
+        (1, 6, label_indices),
+    ];
+    let encodings = vec![
+        orc_encoding_message(0, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(0, None),
+        orc_encoding_message(0, None),
+        orc_encoding_message(1, Some(2)),
+        orc_encoding_message(3, Some(2)),
+    ];
+    let types = vec![
+        orc_type_message(
+            12,
+            &[1, 2, 3, 4, 5, 6],
+            &["id", "name", "score", "opt", "tag", "label"],
+            None,
+            None,
+            None,
+        ),
+        orc_type_message(3, &[], &[], None, None, None),
+        orc_type_message(7, &[], &[], None, None, None),
+        orc_type_message(6, &[], &[], None, None, None),
+        orc_type_message(3, &[], &[], None, None, None),
+        orc_type_message(7, &[], &[], None, None, None),
+        orc_type_message(7, &[], &[], None, None, None),
+    ];
+    build_orc_flat_fixture_with_row_count(&streams, &encodings, &types, 3)
+}
+
+#[test]
+fn decodes_orc_flat_rows_rle_present_and_dictionaries() {
+    let file = orc_flat_fixture();
+    let parsed = parse_orc(&file).unwrap();
+    assert_eq!(parsed["decoded_rows_truncated"], false);
+    assert_eq!(parsed["rows_truncated"], false);
+    assert_eq!(parsed["decoded_row_count"], 3);
+    assert_eq!(
+        parsed["decoded_rows"],
+        json!([
+            {
+                "id": 1,
+                "name": "alpha",
+                "score": 10.0,
+                "opt": 7,
+                "tag": "red",
+                "label": "red",
+            },
+            {
+                "id": 2,
+                "name": "beta",
+                "score": 20.0,
+                "opt": null,
+                "tag": "blue",
+                "label": "blue",
+            },
+            {
+                "id": 3,
+                "name": "gamma",
+                "score": 30.0,
+                "opt": 9,
+                "tag": "red",
+                "label": "red",
+            },
+        ])
+    );
+    let columns = parsed["decoded_columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 6);
+    assert_eq!(columns[0]["path"], "$.id");
+    assert_eq!(columns[0]["status"], "decoded");
+    assert_eq!(columns[0]["values"], 3);
+    assert_eq!(columns[3]["path"], "$.opt");
+    assert_eq!(columns[3]["values"], 2);
+    assert_eq!(columns[5]["values"], 3);
+    assert_eq!(
+        parsed["stripes"][0]["footer"]["streams"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(parsed["stripes"][0]["row_index"], Value::Null);
+}
+
+#[test]
+fn parses_orc_fixture_decoded_rows_semantically() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tabular/old.orc");
+    let bytes = std::fs::read(path).unwrap();
+    let parsed = parse_orc(&bytes).unwrap();
+    assert_eq!(parsed["decoded_row_count"], 3);
+    assert_eq!(parsed["decoded_rows_truncated"], false);
+    assert_eq!(parsed["rows_truncated"], false);
+    assert_eq!(
+        parsed["decoded_rows"],
+        json!([
+            {"id": 1, "name": "alpha", "score": 10.0},
+            {"id": 2, "name": "beta", "score": 20.0},
+            {"id": 3, "name": "gamma", "score": 30.0},
+        ])
+    );
+    let new_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tabular/new.orc");
+    let new_bytes = std::fs::read(new_path).unwrap();
+    let new_parsed = parse_orc(&new_bytes).unwrap();
+    assert_eq!(
+        new_parsed["decoded_rows"],
+        json!([
+            {"id": 1, "name": "alpha", "score": 10.0},
+            {"id": 2, "name": "beta-updated", "score": 25.0},
+            {"id": 4, "name": "delta", "score": 40.0},
+        ])
+    );
+}
+
+#[test]
+fn orc_decoded_rows_respect_row_and_byte_caps() {
+    let path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tabular/old.orc");
+    let bytes = std::fs::read(path).unwrap();
+    let limited = parse_orc_bounded(&bytes, 2, u64::MAX, None).unwrap();
+    assert_eq!(limited["decoded_row_count"], 2);
+    assert_eq!(limited["decoded_rows"].as_array().unwrap().len(), 2);
+    assert_eq!(limited["rows_truncated"], true);
+    assert_eq!(limited["decoded_rows_truncated"], true);
+    assert_eq!(limited["decoded_rows"][1]["name"], "beta");
+    assert_eq!(limited["details_truncated"], false);
+
+    let byte_limited = parse_orc_bounded(&bytes, 3, 40, None).unwrap();
+    assert_eq!(byte_limited["decoded_row_count"], 1);
+    assert_eq!(byte_limited["rows_truncated"], true);
+    assert_eq!(byte_limited["decoded_rows"][0]["id"], 1);
+
+    let empty = parse_orc_bounded(&bytes, 0, u64::MAX, None).unwrap();
+    assert_eq!(empty["decoded_row_count"], 0);
+    assert_eq!(empty["rows_truncated"], true);
+    assert_eq!(empty["decoded_rows"], json!([]));
+}
+
+#[test]
+fn decodes_orc_rle_v1_and_v2_integer_encodings() {
+    let mut v1 = OrcRleV1Reader::new(vec![0xfd, 0x02, 0x04, 0x06], true);
+    assert_eq!(v1.next().unwrap(), 1);
+    assert_eq!(v1.next().unwrap(), 2);
+    assert_eq!(v1.next().unwrap(), 3);
+
+    let mut v1_run = OrcRleV1Reader::new(vec![0x02, 0xff, 0x14], true);
+    let mut delta_values = Vec::new();
+    for _ in 0..5 {
+        delta_values.push(v1_run.next().unwrap());
+    }
+    assert_eq!(delta_values, vec![10, 9, 8, 7, 6]);
+
+    let mut direct = OrcRleV2Reader::new(vec![0x46, 0x02, 0x24, 0x60], true);
+    let mut direct_values = Vec::new();
+    for _ in 0..3 {
+        direct_values.push(direct.next().unwrap());
+    }
+    assert_eq!(direct_values, vec![1, 2, 3]);
+
+    let mut repeat = OrcRleV2Reader::new(vec![0x0a, 0x27, 0x10], false);
+    let mut repeat_values = Vec::new();
+    for _ in 0..5 {
+        repeat_values.push(repeat.next().unwrap());
+    }
+    assert_eq!(repeat_values, vec![10_000; 5]);
+
+    let patched_bytes = vec![
+        0x8e, 0x13, 0x2b, 0x21, 0x07, 0xd0, 0x1e, 0x00, 0x14, 0x70, 0x28, 0x32, 0x3c, 0x46, 0x50,
+        0x5a, 0x64, 0x6e, 0x78, 0x82, 0x8c, 0x96, 0xa0, 0xaa, 0xb4, 0xbe, 0xfc, 0xe8,
+    ];
+    let mut patched = OrcRleV2Reader::new(patched_bytes, true);
+    let mut patched_values = Vec::new();
+    for _ in 0..20 {
+        patched_values.push(patched.next().unwrap());
+    }
+    assert_eq!(
+        patched_values,
+        vec![
+            2030, 2000, 2020, 1_000_000, 2040, 2050, 2060, 2070, 2080, 2090, 2100, 2110, 2120,
+            2130, 2140, 2150, 2160, 2170, 2180, 2190
+        ]
+    );
+
+    let mut sequential = OrcRleV2Reader::new(vec![0xc0, 0x31, 0x00, 0x02], true);
+    let mut sequential_values = Vec::new();
+    for _ in 0..50 {
+        sequential_values.push(sequential.next().unwrap());
+    }
+    assert_eq!(sequential_values, (0..50).collect::<Vec<i64>>());
+
+    let mut delta =
+        OrcRleV2Reader::new(vec![0xc6, 0x09, 0x02, 0x02, 0x22, 0x42, 0x42, 0x46], false);
+    let mut delta_sequences = Vec::new();
+    for _ in 0..10 {
+        delta_sequences.push(delta.next().unwrap());
+    }
+    assert_eq!(delta_sequences, vec![2, 3, 5, 7, 11, 13, 17, 19, 23, 29]);
+}
+
+#[test]
+fn orc_rejects_malformed_encoded_streams() {
+    let types = vec![
+        orc_type_message(12, &[1], &["id"], None, None, None),
+        orc_type_message(3, &[], &[], None, None, None),
+    ];
+    let encodings = vec![orc_encoding_message(0, None), orc_encoding_message(2, None)];
+    // RLEv2 header declares three 4-bit values, but only one data byte follows.
+    let malformed = build_orc_flat_fixture_with_row_count(
+        &[(1, 1, vec![0x46, 0x02, 0x24])],
+        &encodings,
+        &types,
+        3,
+    );
+    let error = parse_orc(&malformed).unwrap_err();
+    assert!(error.contains("ORC: stripe 0 column 1"), "{error}");
+
+    let string_types = vec![
+        orc_type_message(12, &[1], &["name"], None, None, None),
+        orc_type_message(7, &[], &[], None, None, None),
+    ];
+    let string_encodings = vec![orc_encoding_message(0, None), orc_encoding_message(0, None)];
+    // One string length of 100 bytes, but DATA only contains two bytes.
+    let truncated_string = build_orc_flat_fixture_with_row_count(
+        &[(2, 1, vec![0xff, 0x64]), (1, 1, b"ab".to_vec())],
+        &string_encodings,
+        &string_types,
+        1,
+    );
+    assert!(parse_orc(&truncated_string).is_err());
+
+    // Dictionary index 5 points outside a two-entry dictionary.
+    let dict_types = vec![
+        orc_type_message(12, &[1], &["tag"], None, None, None),
+        orc_type_message(7, &[], &[], None, None, None),
+    ];
+    let dict_encodings = vec![
+        orc_encoding_message(0, None),
+        orc_encoding_message(1, Some(2)),
+    ];
+    let bad_dictionary = build_orc_flat_fixture_with_row_count(
+        &[
+            (3, 1, b"redblue".to_vec()),
+            (2, 1, vec![0xfe, 0x03, 0x04]),
+            (1, 1, vec![0xfe, 0x05, 0x00]),
+        ],
+        &dict_encodings,
+        &dict_types,
+        2,
+    );
+    assert!(parse_orc(&bad_dictionary).is_err());
+}
+
+#[test]
+fn orc_rejects_malformed_stripe_offsets_and_lengths() {
+    let mut stripe = Vec::new();
+    put_uint_field(&mut stripe, 1, u64::MAX);
+    put_uint_field(&mut stripe, 2, 1);
+    put_uint_field(&mut stripe, 3, 0);
+    put_uint_field(&mut stripe, 4, 0);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe);
+    let error = parse_orc(&build_orc_from_footer(&footer, &[])).unwrap_err();
+    assert!(
+        error.contains("overflow") || error.contains("exceeds") || error.contains("address space"),
+        "{error}"
+    );
+
+    let mut stripe = Vec::new();
+    put_uint_field(&mut stripe, 1, 3);
+    put_uint_field(&mut stripe, 2, 1);
+    put_uint_field(&mut stripe, 3, 0);
+    put_uint_field(&mut stripe, 4, 0);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe);
+    let error = parse_orc(&build_orc_from_footer(&footer, &[])).unwrap_err();
+    assert!(error.contains("exceeds the stripe region"), "{error}");
+}
+
+fn build_orc_lz4_fixture() -> Vec<u8> {
+    let raw_data = vec![0x46, 0x02, 0x24, 0x60];
+    let compressed_data = orc_compressed_lz4_block(&raw_data);
+    let mut stripe_footer = Vec::new();
+    put_message_field(
+        &mut stripe_footer,
+        1,
+        &orc_stream_message(1, 1, compressed_data.len() as u64),
+    );
+    put_message_field(&mut stripe_footer, 2, &orc_encoding_message(0, None));
+    put_message_field(&mut stripe_footer, 2, &orc_encoding_message(2, None));
+    put_bytes_field(&mut stripe_footer, 3, b"UTC");
+    let compressed_footer_stream = orc_compressed_lz4_block(&stripe_footer);
+    let mut stripe_region = compressed_data;
+    stripe_region.extend_from_slice(&compressed_footer_stream);
+    let mut stripe_info = Vec::new();
+    put_uint_field(&mut stripe_info, 1, 3);
+    put_uint_field(&mut stripe_info, 2, 0);
+    put_uint_field(
+        &mut stripe_info,
+        3,
+        (stripe_region.len() - compressed_footer_stream.len()) as u64,
+    );
+    put_uint_field(&mut stripe_info, 4, compressed_footer_stream.len() as u64);
+    put_uint_field(&mut stripe_info, 5, 3);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe_info);
+    put_message_field(
+        &mut footer,
+        4,
+        &orc_type_message(12, &[1], &["id"], None, None, None),
+    );
+    put_message_field(
+        &mut footer,
+        4,
+        &orc_type_message(3, &[], &[], None, None, None),
+    );
+    put_uint_field(&mut footer, 6, 3);
+    let footer_block = orc_compressed_lz4_block(&footer);
+    let mut postscript = Vec::new();
+    put_uint_field(&mut postscript, 1, footer_block.len() as u64);
+    put_uint_field(&mut postscript, 2, 4);
+    put_uint_field(&mut postscript, 5, 0);
+    put_bytes_field(&mut postscript, 8000, b"ORC");
+    let mut bytes = b"ORC".to_vec();
+    bytes.extend_from_slice(&stripe_region);
+    bytes.extend_from_slice(&footer_block);
+    bytes.extend_from_slice(&postscript);
+    bytes.push(postscript.len() as u8);
+    bytes
+}
+
+#[test]
+fn orc_decodes_lz4_compressed_metadata_and_streams() {
+    let file = build_orc_lz4_fixture();
+    let parsed = parse_orc(&file).unwrap();
+    assert_eq!(parsed["compression_kind"], 4);
+    assert_eq!(parsed["decoded_row_count"], 3);
+    assert_eq!(parsed["rows_truncated"], false);
+    assert_eq!(
+        parsed["decoded_rows"],
+        json!([
+            {"id": 1},
+            {"id": 2},
+            {"id": 3},
+        ])
+    );
+    assert_eq!(parsed["stripes"][0]["footer"]["streams"][0]["kind"], "DATA");
+}
+
+fn build_orc_lzo_data_fixture() -> Vec<u8> {
+    // A valid ORC compression block header that is not marked original, so
+    // decoding reaches LZO (kind 3) and reports it as unsupported.
+    let compressed_data = vec![0x02, 0x00, 0x00, 0x00];
+    let mut stripe_footer = Vec::new();
+    put_message_field(
+        &mut stripe_footer,
+        1,
+        &orc_stream_message(1, 1, compressed_data.len() as u64),
+    );
+    put_message_field(&mut stripe_footer, 2, &orc_encoding_message(0, None));
+    put_message_field(&mut stripe_footer, 2, &orc_encoding_message(2, None));
+    put_bytes_field(&mut stripe_footer, 3, b"UTC");
+    let stripe_footer_block = orc_original_block(&stripe_footer);
+    let mut stripe_region = compressed_data.clone();
+    stripe_region.extend_from_slice(&stripe_footer_block);
+    let mut stripe_info = Vec::new();
+    put_uint_field(&mut stripe_info, 1, 3);
+    put_uint_field(&mut stripe_info, 2, 0);
+    put_uint_field(&mut stripe_info, 3, compressed_data.len() as u64);
+    put_uint_field(&mut stripe_info, 4, stripe_footer_block.len() as u64);
+    put_uint_field(&mut stripe_info, 5, 3);
+    let mut footer = Vec::new();
+    put_uint_field(&mut footer, 1, 3);
+    put_message_field(&mut footer, 3, &stripe_info);
+    put_message_field(
+        &mut footer,
+        4,
+        &orc_type_message(12, &[1], &["id"], None, None, None),
+    );
+    put_message_field(
+        &mut footer,
+        4,
+        &orc_type_message(3, &[], &[], None, None, None),
+    );
+    put_uint_field(&mut footer, 6, 3);
+    let footer_block = orc_original_block(&footer);
+    let mut postscript = Vec::new();
+    put_uint_field(&mut postscript, 1, footer_block.len() as u64);
+    put_uint_field(&mut postscript, 2, 3);
+    put_uint_field(&mut postscript, 5, 0);
+    put_bytes_field(&mut postscript, 8000, b"ORC");
+    let mut bytes = b"ORC".to_vec();
+    bytes.extend_from_slice(&stripe_region);
+    bytes.extend_from_slice(&footer_block);
+    bytes.extend_from_slice(&postscript);
+    bytes.push(postscript.len() as u8);
+    bytes
+}
+
+#[test]
+fn orc_marks_lzo_data_streams_unsupported_without_failing_parse() {
+    let file = build_orc_lzo_data_fixture();
+    let parsed = parse_orc(&file).unwrap();
+    assert_eq!(parsed["compression_kind"], 3);
+    assert_eq!(parsed["decoded_row_count"], 0);
+    assert_eq!(parsed["rows_truncated"], true);
+    assert_eq!(parsed["decoded_rows_truncated"], true);
+    assert_eq!(parsed["decoded_columns"][0]["status"], "unsupported");
+    let reason = parsed["decoded_columns"][0]["reason"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reason.contains("LZO") || reason.contains("unsupported"),
+        "{reason}"
+    );
+}
+
+fn build_orc_primitive_fixture() -> Vec<u8> {
+    let mut streams = Vec::new();
+    let mut add = |kind: u64, column: u64, bytes: Vec<u8>| {
+        streams.push((kind, column, bytes));
+    };
+    add(1, 1, vec![0xff, 0xa0]); // boolean bits 101
+    add(1, 2, vec![0xfd, 0x01, 0xff, 0x7f]); // byte [1, -1, 127]
+    add(1, 3, vec![0x44, 0x02, 0x8c, 0x00]); // short [2, -2, 0]
+    add(1, 4, vec![0x4e, 0x02, 0xc8, 0xc7, 0x00]); // long [100, -100, 0]
+    let mut floats = Vec::new();
+    for value in [1.5f32, -2.5, 0.0] {
+        floats.extend_from_slice(&value.to_le_bytes());
+    }
+    add(1, 5, floats);
+    add(1, 6, vec![0x5e, 0x02, 0x9a, 0x18, 0x00, 0x00, 0x00, 0x01]); // dates
+    add(1, 7, vec![0x61, 0x62, 0x63, 0x78, 0x79, 0x7a]); // binary data
+    add(2, 7, vec![0x42, 0x02, 0xcc]); // lengths [3, 0, 3]
+    add(1, 8, vec![0xa4, 0x13, 0x09, 0x00]); // decimal unscaled values
+    add(5, 8, vec![0x00, 0x04]); // decimal scales (3x scale 2)
+    add(
+        1,
+        9,
+        vec![
+            0x76, 0x02, 0x21, 0xdc, 0xfd, 0x4a, 0x00, 0x00, 0xe0, 0xff, 0x00, 0x00, 0xe0, 0xfd,
+        ],
+    );
+    add(
+        5,
+        9,
+        vec![
+            0x6e, 0x02, 0x0f, 0x12, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d,
+        ],
+    );
+    let encodings = vec![
+        orc_encoding_message(0, None),
+        orc_encoding_message(0, None),
+        orc_encoding_message(0, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(0, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(2, None),
+        orc_encoding_message(2, None),
+    ];
+    let types = vec![
+        orc_type_message(
+            12,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[
+                "flag", "tiny", "small", "big", "ratio", "day", "blob", "amount", "stamp",
+            ],
+            None,
+            None,
+            None,
+        ),
+        orc_type_message(0, &[], &[], None, None, None),
+        orc_type_message(1, &[], &[], None, None, None),
+        orc_type_message(2, &[], &[], None, None, None),
+        orc_type_message(4, &[], &[], None, None, None),
+        orc_type_message(5, &[], &[], None, None, None),
+        orc_type_message(15, &[], &[], None, None, None),
+        orc_type_message(8, &[], &[], None, None, None),
+        orc_type_message(14, &[], &[], None, Some(10), Some(2)),
+        orc_type_message(9, &[], &[], None, None, None),
+    ];
+    build_orc_flat_fixture_with_row_count(&streams, &encodings, &types, 3)
+}
+
+#[test]
+fn decodes_orc_primitive_boolean_numeric_date_binary_decimal_timestamp() {
+    let file = build_orc_primitive_fixture();
+    let parsed = parse_orc(&file).unwrap();
+    assert_eq!(parsed["decoded_row_count"], 3);
+    assert_eq!(parsed["rows_truncated"], false);
+    let rows = parsed["decoded_rows"].as_array().unwrap();
+    assert_eq!(rows[0]["flag"], true);
+    assert_eq!(rows[0]["tiny"], 1);
+    assert_eq!(rows[0]["small"], 2);
+    assert_eq!(rows[0]["big"], 100);
+    assert_eq!(rows[0]["ratio"], 1.5);
+    assert_eq!(rows[0]["day"], json!({"$date_days": 19724}));
+    assert_eq!(rows[0]["blob"], json!({"$bytes": "YWJj"}));
+    assert_eq!(rows[0]["amount"], "12.34");
+    assert!(rows[0]["stamp"]["$timestamp_nanos"].is_i64());
+
+    assert_eq!(rows[1]["flag"], false);
+    assert_eq!(rows[1]["tiny"], -1);
+    assert_eq!(rows[1]["small"], -2);
+    assert_eq!(rows[1]["big"], -100);
+    assert_eq!(rows[1]["ratio"], -2.5);
+    assert_eq!(rows[1]["day"], json!({"$date_days": 0}));
+    assert_eq!(rows[1]["blob"], json!({"$bytes": ""}));
+    assert_eq!(rows[1]["amount"], "-0.05");
+    assert!(rows[1]["stamp"]["$timestamp_nanos"].is_i64());
+
+    assert_eq!(rows[2]["flag"], true);
+    assert_eq!(rows[2]["tiny"], 127);
+    assert_eq!(rows[2]["small"], 0);
+    assert_eq!(rows[2]["big"], 0);
+    assert_eq!(rows[2]["ratio"], 0.0);
+    assert_eq!(rows[2]["day"], json!({"$date_days": -1}));
+    assert_eq!(rows[2]["blob"], json!({"$bytes": "eHl6"}));
+    assert_eq!(rows[2]["amount"], "0.00");
+    assert!(rows[2]["stamp"]["$timestamp_nanos"].is_i64());
+}

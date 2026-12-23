@@ -577,6 +577,201 @@ fn recovers_after_unknown_powerpc_word() {
     assert!(output.contains("addi r3, r3, 2"), "{output}");
 }
 
+#[test]
+fn decodes_riscv_floating_point_vector_and_rotate_instructions() {
+    let rori = rv_i((0x18 << 6) | 3, 11, 5, 10, 0x13).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&rori, 0x1000, true, true),
+        "rori a0, a1, 3"
+    );
+    let ror = rv_r(0x30, 12, 11, 5, 10, 0x33).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&ror, 0x1000, true, true),
+        "ror a0, a1, a2"
+    );
+    let rorw = rv_r(0x30, 12, 11, 5, 10, 0x3b).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&rorw, 0x1000, true, true),
+        "rorw a0, a1, a2"
+    );
+
+    let flw = rv_i(16, 10, 2, 10, 0x07).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&flw, 0x1000, true, true),
+        "flw fa0, 16(a0)"
+    );
+    let fsd = rv_s(24, 11, 2, 3, 0x27).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&fsd, 0x1000, true, true),
+        "fsd fa1, 24(sp)"
+    );
+    let fadd_s = rv_r(0x00, 12, 11, 0, 10, 0x53).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&fadd_s, 0x1000, true, true),
+        "fadd.s fa0, fa1, fa2, rne"
+    );
+    let fadd_d = rv_r(0x01, 12, 11, 0, 10, 0x53).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&fadd_d, 0x1000, true, true),
+        "fadd.d fa0, fa1, fa2, rne"
+    );
+    let fmadd_s = ((13u32 << 27) | (12 << 20) | (11 << 15) | (10 << 7) | 0x43).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&fmadd_s, 0x1000, true, true),
+        "fmadd.s fa0, fa1, fa2, fa3, rne"
+    );
+    let feq_s = rv_r(0x50, 12, 11, 2, 10, 0x53).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&feq_s, 0x1000, true, true),
+        "feq.s a0, fa1, fa2"
+    );
+    let fcvt_ws = rv_r(0x60, 0, 11, 0, 10, 0x53).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&fcvt_ws, 0x1000, true, true),
+        "fcvt.w.s a0, fa1, rne"
+    );
+
+    let vsetvli = ((11u32 << 15) | (7 << 12) | (10 << 7) | 0x57).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&vsetvli, 0x1000, true, true),
+        "vsetvli a0, a1, 0x0"
+    );
+    let vadd_vv = ((1u32 << 25) | (12 << 20) | (11 << 15) | (10 << 7) | 0x57).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&vadd_vv, 0x1000, true, true),
+        "vadd.vv v10, v12, v11"
+    );
+    let vadd_vx =
+        ((1u32 << 25) | (12 << 20) | (11 << 15) | (4 << 12) | (10 << 7) | 0x57).to_le_bytes();
+    assert_eq!(
+        decode_riscv_text(&vadd_vx, 0x1000, true, true),
+        "vadd.vx v10, v12, a1"
+    );
+    let masked_vadd = (12u32 << 20) | (11 << 15) | (10 << 7) | 0x57;
+    assert_eq!(
+        decode_riscv_text(&masked_vadd.to_le_bytes(), 0x1000, true, true),
+        "vadd.vv v10, v12, v11, v0.t"
+    );
+}
+
+#[test]
+fn decodes_powerpc_floating_point_and_64bit_rotate_instructions() {
+    assert_eq!(
+        decode_ppc_text(&0x7800_d182u32.to_be_bytes(), 0x1000, true, false),
+        "rldicl r0, r0, 58, 6"
+    );
+    assert_eq!(
+        decode_ppc_text(&0x78a5_0108u32.to_be_bytes(), 0x1000, true, false),
+        "rldic r5, r5, 0, 4"
+    );
+    let rldcl = (30u32 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (0x14 << 5) | 0x10;
+    assert_eq!(
+        decode_ppc_text(&rldcl.to_be_bytes(), 0x1000, true, false),
+        "rldcl r4, r3, r5, 10"
+    );
+    let rldcr = rldcl | 0x2;
+    assert_eq!(
+        decode_ppc_text(&rldcr.to_be_bytes(), 0x1000, true, false),
+        "rldcr r4, r3, r5, 10"
+    );
+    assert_eq!(
+        powerpc::decode(&rldcl.to_be_bytes(), 0x1000, false, false),
+        DecodeStep::Unknown { len: 4 }
+    );
+    let lfd = (50u32 << 26) | (3 << 21) | (4 << 16) | 8;
+    assert_eq!(
+        decode_ppc_text(&lfd.to_be_bytes(), 0x1000, false, false),
+        "lfd f3, 8(r4)"
+    );
+    let stfd = (54u32 << 26) | (1 << 21) | (3 << 16) | 0xfff8;
+    assert_eq!(
+        decode_ppc_text(&stfd.to_be_bytes(), 0x1000, false, false),
+        "stfd f1, -8(r3)"
+    );
+    let fadd = (63u32 << 26) | (1 << 21) | (2 << 16) | (3 << 11) | (21 << 1);
+    assert_eq!(
+        decode_ppc_text(&fadd.to_be_bytes(), 0x1000, false, false),
+        "fadd f1, f2, f3"
+    );
+    let fmuls = (59u32 << 26) | (1 << 21) | (2 << 16) | (3 << 6) | (25 << 1);
+    assert_eq!(
+        decode_ppc_text(&fmuls.to_be_bytes(), 0x1000, false, false),
+        "fmuls f1, f2, f3"
+    );
+    let lfsx = (31u32 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (535 << 1);
+    assert_eq!(
+        decode_ppc_text(&lfsx.to_be_bytes(), 0x1000, false, false),
+        "lfsx f3, r4, r5"
+    );
+}
+
+#[test]
+fn disassembles_big_endian_aarch64_and_arm_with_suffixed_mapping_symbols() {
+    let mut aarch64_text = Vec::new();
+    aarch64_text.extend_from_slice(&0xd503_201fu32.to_be_bytes()); // nop
+    aarch64_text.extend_from_slice(&0xd65f_03c0u32.to_be_bytes()); // ret
+    let aarch64 = build_elf64_endian(
+        183,
+        &aarch64_text,
+        0x1_0000,
+        &[("be_fn", 0x1_0000, 2)],
+        false,
+    );
+    let output = disassemble_bytes(&aarch64).unwrap();
+    assert!(output.contains("nop"), "{output}");
+    assert!(output.contains("ret"), "{output}");
+    assert!(!output.contains(".word"), "{output}");
+
+    let mut arm_text = Vec::new();
+    arm_text.extend_from_slice(&0xe12f_ff1eu32.to_be_bytes()); // bx lr
+    let arm = build_elf32_endian(
+        40,
+        &arm_text,
+        0x1_0000,
+        &[("$a", 0x1_0000, 0), ("arm_fn", 0x1_0000, 2)],
+        false,
+    );
+    let arm_output = disassemble_bytes(&arm).unwrap();
+    assert!(arm_output.contains("bx lr"), "{arm_output}");
+    assert!(!arm_output.contains(".word"), "{arm_output}");
+
+    let mut thumb_text = Vec::new();
+    thumb_text.extend_from_slice(&0xbf00u16.to_be_bytes()); // thumb nop
+    thumb_text.extend_from_slice(&0x4770u16.to_be_bytes()); // thumb bx lr
+    let thumb = build_elf32_endian(
+        40,
+        &thumb_text,
+        0x2_0000,
+        &[("$t.0", 0x2_0000, 0), ("thumb_fn", 0x2_0001, 2)],
+        false,
+    );
+    let thumb_output = disassemble_bytes(&thumb).unwrap();
+    assert!(thumb_output.contains("bx lr"), "{thumb_output}");
+    assert!(!thumb_output.contains(".hword"), "{thumb_output}");
+    assert!(!thumb_output.contains(".word"), "{thumb_output}");
+
+    let mut mixed_text = Vec::new();
+    mixed_text.extend_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // ARM bx lr
+    mixed_text.extend_from_slice(&[0x00, 0xbf, 0x70, 0x47]); // Thumb nop; bx lr
+    mixed_text.extend_from_slice(&0xdead_beefu32.to_le_bytes()); // data word
+    let mixed = build_elf32(
+        40,
+        &mixed_text,
+        0x1_0000,
+        &[
+            ("$a", 0x1_0000, 0),
+            ("arm_fn", 0x1_0000, 2),
+            ("$t.0", 0x1_0004, 0),
+            ("thumb_fn", 0x1_0004, 2),
+            ("$d.0", 0x1_0008, 0),
+        ],
+    );
+    let mixed_output = disassemble_bytes(&mixed).unwrap();
+    assert!(mixed_output.contains("bx lr"), "{mixed_output}");
+    assert!(mixed_output.contains("nop"), "{mixed_output}");
+    assert!(mixed_output.contains(".word 0xdeadbeef"), "{mixed_output}");
+}
+
 fn fixture(relative: &str) -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop();

@@ -895,6 +895,528 @@ fn rejects_malformed_constant_pool_entries() {
     assert!(parse_class(&class.encode(&pool)).is_err());
 }
 
+fn annotation_bytes(type_index: u16, pairs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&type_index.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(pairs.len()).unwrap().to_be_bytes());
+    for (name, value) in pairs {
+        out.extend_from_slice(&name.to_be_bytes());
+        out.extend_from_slice(value);
+    }
+    out
+}
+
+fn element_tag(tag: u8, index: u16) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&index.to_be_bytes());
+    out
+}
+
+fn element_enum(type_index: u16, name_index: u16) -> Vec<u8> {
+    let mut out = vec![b'e'];
+    out.extend_from_slice(&type_index.to_be_bytes());
+    out.extend_from_slice(&name_index.to_be_bytes());
+    out
+}
+
+fn element_annotation(annotation: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'@'];
+    out.extend_from_slice(annotation);
+    out
+}
+
+fn element_array(values: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![b'['];
+    out.extend_from_slice(&u16::try_from(values.len()).unwrap().to_be_bytes());
+    for value in values {
+        out.extend_from_slice(value);
+    }
+    out
+}
+
+fn build_annotation_class() -> Vec<u8> {
+    let mut pool = Pool::new();
+    let mut class = simple_class(&mut pool, "demo/Annotated", "java/lang/Object");
+    let marker = pool.utf8("Ldemo/Marker;");
+    let nested_type = pool.utf8("Ldemo/Nested;");
+    let enum_type = pool.utf8("Ldemo/Color;");
+    let string_type = pool.utf8("Ljava/lang/String;");
+    let field_marker = pool.utf8("Ldemo/FieldMarker;");
+    let param_marker = pool.utf8("Ldemo/ParamMarker;");
+    let value_name = pool.utf8("name");
+    let count_name = pool.utf8("count");
+    let nested_name = pool.utf8("nested");
+    let list_name = pool.utf8("list");
+    let color_name = pool.utf8("color");
+    let clazz_name = pool.utf8("clazz");
+    let flag_name = pool.utf8("flag");
+    let text_value = pool.utf8("hello");
+    let integer = pool.integer(7);
+    let nested_integer = pool.integer(1);
+    let list_a = pool.integer(3);
+    let list_b = pool.integer(4);
+    let enum_red = pool.utf8("RED");
+    let default_integer = pool.integer(42);
+    let param_text = pool.utf8("p");
+
+    let nested_annotation = annotation_bytes(
+        nested_type,
+        &[(flag_name, element_tag(b'Z', nested_integer))],
+    );
+    let marker_annotation = annotation_bytes(
+        marker,
+        &[
+            (value_name, element_tag(b's', text_value)),
+            (count_name, element_tag(b'I', integer)),
+            (nested_name, element_annotation(&nested_annotation)),
+            (
+                list_name,
+                element_array(&[element_tag(b'I', list_a), element_tag(b'I', list_b)]),
+            ),
+            (color_name, element_enum(enum_type, enum_red)),
+            (clazz_name, element_tag(b'c', string_type)),
+        ],
+    );
+
+    let visible_attr_name = pool.utf8("RuntimeVisibleAnnotations");
+    let invisible_attr_name = pool.utf8("RuntimeInvisibleAnnotations");
+    let visible_type_attr_name = pool.utf8("RuntimeVisibleTypeAnnotations");
+    let visible_param_attr_name = pool.utf8("RuntimeVisibleParameterAnnotations");
+    let invisible_param_attr_name = pool.utf8("RuntimeInvisibleParameterAnnotations");
+    let default_attr_name = pool.utf8("AnnotationDefault");
+    let method_parameters_attr_name = pool.utf8("MethodParameters");
+    let code_attr_name = pool.utf8("Code");
+
+    let class_annotation_attr = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&marker_annotation);
+        (visible_attr_name, payload)
+    };
+    let class_type_annotation_attr = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.push(0x10); // supertype target
+        payload.extend_from_slice(&0u16.to_be_bytes()); // supertype index
+        payload.push(0); // empty type path
+        payload.extend_from_slice(&nested_annotation);
+        (visible_type_attr_name, payload)
+    };
+    class.attributes.push(class_annotation_attr);
+    class.attributes.push(class_type_annotation_attr);
+
+    let field_annotation = annotation_bytes(field_marker, &[]);
+    let mut field_visible = Vec::new();
+    field_visible.extend_from_slice(&1u16.to_be_bytes());
+    field_visible.extend_from_slice(&field_annotation);
+    class.fields.push(encode_member(
+        0x0002,
+        pool.utf8("marked"),
+        pool.utf8("I"),
+        &[(visible_attr_name, field_visible)],
+    ));
+
+    let mut code_type_annotations = Vec::new();
+    code_type_annotations.extend_from_slice(&1u16.to_be_bytes());
+    code_type_annotations.push(0x40); // local variable target
+    code_type_annotations.extend_from_slice(&1u16.to_be_bytes());
+    code_type_annotations.extend_from_slice(&0u16.to_be_bytes()); // start_pc
+    code_type_annotations.extend_from_slice(&1u16.to_be_bytes()); // length
+    code_type_annotations.extend_from_slice(&0u16.to_be_bytes()); // index
+    code_type_annotations.push(2); // type path length
+    code_type_annotations.push(0); // array
+    code_type_annotations.push(0);
+    code_type_annotations.push(3); // type argument
+    code_type_annotations.push(1);
+    code_type_annotations.extend_from_slice(&nested_annotation);
+    let code_payload_bytes = code_payload(
+        0,
+        1,
+        &[0xb1],
+        &[],
+        &[(visible_type_attr_name, code_type_annotations)],
+    );
+
+    let run_visible = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&marker_annotation);
+        payload
+    };
+    let run_visible_param = {
+        let param_annotation = annotation_bytes(param_marker, &[]);
+        let mut payload = vec![2u8];
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&param_annotation);
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload
+    };
+    let run_invisible_param = {
+        let param_annotation =
+            annotation_bytes(param_marker, &[(value_name, element_tag(b's', param_text))]);
+        let mut payload = vec![2u8];
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&param_annotation);
+        payload
+    };
+    let run_method_parameters = {
+        let count_name_index = pool.utf8("count");
+        let mut payload = vec![2u8];
+        payload.extend_from_slice(&count_name_index.to_be_bytes());
+        payload.extend_from_slice(&0x0010u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes()); // anonymous name
+        payload.extend_from_slice(&0x1000u16.to_be_bytes());
+        payload
+    };
+    let run_descriptor = pool.utf8("(ILjava/lang/String;)V");
+    class.methods.push(encode_member(
+        0x0001,
+        pool.utf8("run"),
+        run_descriptor,
+        &[
+            (code_attr_name, code_payload_bytes),
+            (visible_attr_name, run_visible),
+            (visible_param_attr_name, run_visible_param),
+            (invisible_param_attr_name, run_invisible_param),
+            (method_parameters_attr_name, run_method_parameters),
+        ],
+    ));
+
+    let default_payload = element_tag(b'I', default_integer);
+    let default_descriptor = pool.utf8("()I");
+    class.methods.push(encode_member(
+        0x0401,
+        pool.utf8("value"),
+        default_descriptor,
+        &[(default_attr_name, default_payload)],
+    ));
+    let _ = invisible_attr_name;
+    class.encode(&pool)
+}
+
+fn build_module_class() -> Vec<u8> {
+    let mut pool = Pool::new();
+    let mut class = simple_class(&mut pool, "module-info", "java/lang/Object");
+    class.access_flags = 0x8000;
+    let module_name = {
+        let utf8 = pool.utf8("demo.module");
+        pool.module(utf8)
+    };
+    let java_base = {
+        let utf8 = pool.utf8("java.base");
+        pool.module(utf8)
+    };
+    let version = pool.utf8("1.0");
+    let requires_version = pool.utf8("17");
+    let api_package = {
+        let utf8 = pool.utf8("demo/api");
+        pool.package(utf8)
+    };
+    let internal_package = {
+        let utf8 = pool.utf8("demo/internal");
+        pool.package(utf8)
+    };
+    let main_class = {
+        let utf8 = pool.utf8("demo/Main");
+        pool.class(utf8)
+    };
+    let module_attr_name = pool.utf8("Module");
+    let packages_attr_name = pool.utf8("ModulePackages");
+    let main_class_attr_name = pool.utf8("ModuleMainClass");
+
+    let mut module_payload = Vec::new();
+    module_payload.extend_from_slice(&module_name.to_be_bytes());
+    module_payload.extend_from_slice(&0x0020u16.to_be_bytes());
+    module_payload.extend_from_slice(&version.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&java_base.to_be_bytes());
+    module_payload.extend_from_slice(&0x8000u16.to_be_bytes());
+    module_payload.extend_from_slice(&requires_version.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&api_package.to_be_bytes());
+    module_payload.extend_from_slice(&0x0000u16.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&main_class.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&internal_package.to_be_bytes());
+    module_payload.extend_from_slice(&0x1000u16.to_be_bytes());
+    module_payload.extend_from_slice(&0u16.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&main_class.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&main_class.to_be_bytes());
+    module_payload.extend_from_slice(&1u16.to_be_bytes());
+    module_payload.extend_from_slice(&main_class.to_be_bytes());
+    class.add_attribute(&mut pool, "Module", module_payload);
+
+    let mut packages_payload = Vec::new();
+    packages_payload.extend_from_slice(&2u16.to_be_bytes());
+    packages_payload.extend_from_slice(&internal_package.to_be_bytes());
+    packages_payload.extend_from_slice(&api_package.to_be_bytes());
+    class.add_attribute(&mut pool, "ModulePackages", packages_payload);
+    class.add_attribute(&mut pool, "ModuleMainClass", u16_payload(main_class));
+    let _ = (module_attr_name, packages_attr_name, main_class_attr_name);
+    class.encode(&pool)
+}
+
+#[test]
+fn parses_annotations_type_annotations_defaults_and_method_parameters() {
+    let value = parse_class(&build_annotation_class()).unwrap();
+    let class_annotations = value["annotations"].as_array().unwrap();
+    assert_eq!(class_annotations.len(), 1);
+    let marker = &class_annotations[0];
+    assert_eq!(marker["visibility"], "runtime_visible");
+    assert_eq!(marker["type"], "demo.Marker");
+    assert_eq!(marker["descriptor"], "Ldemo/Marker;");
+    let elements = marker["elements"].as_array().unwrap();
+    let names: Vec<&str> = elements
+        .iter()
+        .map(|element| element["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["clazz", "color", "count", "list", "name", "nested"]
+    );
+    assert_eq!(elements[0]["value"]["tag"], "c");
+    assert_eq!(elements[0]["value"]["descriptor"], "Ljava/lang/String;");
+    assert_eq!(elements[1]["value"]["tag"], "e");
+    assert_eq!(elements[1]["value"]["name"], "RED");
+    assert_eq!(elements[2]["value"]["tag"], "I");
+    assert_eq!(elements[2]["value"]["value"], 7);
+    assert_eq!(elements[3]["value"]["tag"], "[");
+    assert_eq!(elements[3]["value"]["values"].as_array().unwrap().len(), 2);
+    assert_eq!(elements[3]["value"]["values"][0]["value"], 3);
+    assert_eq!(elements[4]["value"]["value"], "hello");
+    assert_eq!(elements[5]["value"]["tag"], "@");
+    assert_eq!(elements[5]["value"]["annotation"]["type"], "demo.Nested");
+    assert_eq!(
+        elements[5]["value"]["annotation"]["elements"][0]["value"]["value"],
+        1
+    );
+    assert_eq!(value["annotations_digest"].as_str().unwrap().len(), 16);
+
+    let type_annotations = value["type_annotations"].as_array().unwrap();
+    assert_eq!(type_annotations.len(), 1);
+    assert_eq!(type_annotations[0]["target_type"], 0x10);
+    assert_eq!(type_annotations[0]["target_type_name"], "supertype");
+    assert_eq!(type_annotations[0]["target"]["supertype_index"], 0);
+    assert_eq!(type_annotations[0]["type"], "demo.Nested");
+
+    let field = &value["fields"][0];
+    assert_eq!(field["name"], "marked");
+    assert_eq!(field["annotations"][0]["type"], "demo.FieldMarker");
+    assert!(field["annotations_digest"].is_string());
+
+    let methods = value["methods"].as_array().unwrap();
+    let run = methods
+        .iter()
+        .find(|method| method["name"] == "run")
+        .unwrap();
+    assert_eq!(run["annotations"][0]["type"], "demo.Marker");
+    let code_type_annotations = run["code"]["type_annotations"].as_array().unwrap();
+    assert_eq!(code_type_annotations.len(), 1);
+    assert_eq!(code_type_annotations[0]["target_type"], 0x40);
+    assert_eq!(
+        code_type_annotations[0]["target_type_name"],
+        "local_variable"
+    );
+    assert_eq!(
+        code_type_annotations[0]["target"]["table"][0]["start_pc"],
+        0
+    );
+    assert_eq!(code_type_annotations[0]["type_path"][0]["kind"], "array");
+    assert_eq!(
+        code_type_annotations[0]["type_path"][1]["kind"],
+        "type_argument"
+    );
+    assert_eq!(
+        code_type_annotations[0]["type_path"][1]["argument_index"],
+        1
+    );
+
+    let params = run["parameter_annotations"].as_array().unwrap();
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0]["parameter"], 0);
+    assert_eq!(params[0]["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(params[0]["annotations"][0]["type"], "demo.ParamMarker");
+    assert_eq!(params[1]["parameter"], 1);
+    assert_eq!(params[1]["annotations"].as_array().unwrap().len(), 1);
+    assert_eq!(params[1]["annotations"][0]["type"], "demo.ParamMarker");
+    assert!(run["parameter_annotations_digest"].is_string());
+
+    let method_parameters = &run["method_parameters"];
+    assert_eq!(method_parameters["count"], 2);
+    assert_eq!(method_parameters["matches_descriptor"], true);
+    assert_eq!(method_parameters["parameters"][0]["name"], "count");
+    assert_eq!(method_parameters["parameters"][0]["final"], true);
+    assert_eq!(
+        method_parameters["parameters"][1]["name"],
+        serde_json::Value::Null
+    );
+    assert_eq!(method_parameters["parameters"][1]["synthetic"], true);
+    assert_eq!(method_parameters["digest"].as_str().unwrap().len(), 16);
+
+    let value_method = methods
+        .iter()
+        .find(|method| method["name"] == "value")
+        .unwrap();
+    assert_eq!(value_method["annotation_default"]["tag"], "I");
+    assert_eq!(value_method["annotation_default"]["value"], 42);
+    assert!(value_method["annotation_default_digest"].is_string());
+
+    assert_eq!(value, parse_class(&build_annotation_class()).unwrap());
+}
+
+#[test]
+fn parses_module_attributes_with_deterministic_summaries() {
+    let value = parse_class(&build_module_class()).unwrap();
+    let module = &value["module"];
+    assert_eq!(module["name"], "demo.module");
+    assert_eq!(module["flags"], 0x0020);
+    assert_eq!(module["open"], true);
+    assert_eq!(module["version"], "1.0");
+    assert_eq!(module["requires"][0]["module"], "java.base");
+    assert_eq!(module["requires"][0]["mandated"], true);
+    assert_eq!(module["requires"][0]["version"], "17");
+    assert_eq!(module["exports"][0]["package"], "demo.api");
+    assert_eq!(module["exports"][0]["to"][0], "demo.Main");
+    assert_eq!(module["opens"][0]["package"], "demo.internal");
+    assert_eq!(module["opens"][0]["synthetic"], true);
+    assert_eq!(module["uses"][0], "demo.Main");
+    assert_eq!(module["provides"][0]["service"], "demo.Main");
+    assert_eq!(module["provides"][0]["with"][0], "demo.Main");
+    assert_eq!(module["digest"].as_str().unwrap().len(), 16);
+    assert_eq!(
+        value["module_packages"],
+        serde_json::json!(["demo.api", "demo.internal"])
+    );
+    assert!(value["module_packages_digest"].is_string());
+    assert_eq!(value["module_main_class"], "demo.Main");
+}
+
+#[test]
+fn rejects_malformed_annotations_modules_and_method_parameters() {
+    // Invalid element tag.
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let marker = pool.utf8("Ldemo/Marker;");
+        let name = pool.utf8("x");
+        let mut pair = vec![b'Q'];
+        pair.extend_from_slice(&0u16.to_be_bytes());
+        let payload = {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&1u16.to_be_bytes());
+            payload.extend_from_slice(&annotation_bytes(marker, &[(name, pair)]));
+            payload
+        };
+        class.add_attribute(&mut pool, "RuntimeVisibleAnnotations", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+
+    // Annotation nesting depth cap.
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let marker = pool.utf8("Ldemo/Marker;");
+        let name = pool.utf8("n");
+        let mut current = annotation_bytes(marker, &[]);
+        for _ in 0..(MAX_ANNOTATION_DEPTH + 4) {
+            current = annotation_bytes(marker, &[(name, element_annotation(&current))]);
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&current);
+        class.add_attribute(&mut pool, "RuntimeVisibleAnnotations", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+
+    // Annotation array node cap.
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let marker = pool.utf8("Ldemo/Marker;");
+        let count = pool.utf8("values");
+        let integer = pool.integer(1);
+        let mut array = vec![b'['];
+        array.extend_from_slice(&(MAX_ANNOTATION_NODES as u16 + 1).to_be_bytes());
+        for _ in 0..=MAX_ANNOTATION_NODES {
+            array.extend_from_slice(&element_tag(b'I', integer));
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&annotation_bytes(marker, &[(count, array)]));
+        class.add_attribute(&mut pool, "RuntimeVisibleAnnotations", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+
+    // Invalid type annotation target/path.
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let marker = pool.utf8("Ldemo/Marker;");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.push(0x7f);
+        payload.extend_from_slice(&annotation_bytes(marker, &[]));
+        class.add_attribute(&mut pool, "RuntimeVisibleTypeAnnotations", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let marker = pool.utf8("Ldemo/Marker;");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.push(0x13);
+        payload.push(1);
+        payload.push(4); // invalid type path kind
+        payload.push(0);
+        payload.extend_from_slice(&annotation_bytes(marker, &[]));
+        class.add_attribute(&mut pool, "RuntimeVisibleTypeAnnotations", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+
+    // Malformed MethodParameters length and invalid module references.
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(&0xffffu16.to_be_bytes());
+        class.methods.push(encode_member(
+            0x0001,
+            pool.utf8("run"),
+            pool.utf8("(I)V"),
+            &[(pool.utf8("MethodParameters"), payload.clone())],
+        ));
+        assert!(parse_class(&class.encode(&pool)).is_err());
+
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let bad_module = pool.utf8("not.a.module");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&bad_module.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        for _ in 0..5 {
+            payload.extend_from_slice(&0u16.to_be_bytes());
+        }
+        class.add_attribute(&mut pool, "Module", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+
+    // ModulePackages / Module entry count caps.
+    {
+        let mut pool = Pool::new();
+        let mut class = simple_class(&mut pool, "demo/Bad", "java/lang/Object");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(MAX_MODULE_ENTRIES as u16 + 1).to_be_bytes());
+        class.add_attribute(&mut pool, "ModulePackages", payload);
+        assert!(parse_class(&class.encode(&pool)).is_err());
+    }
+}
+
 #[test]
 fn rejects_malformed_bytecode_and_trailing_data() {
     let valid = build_code_class(&[0xb1]);

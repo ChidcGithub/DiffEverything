@@ -18,6 +18,36 @@ parsers and are dispatched through the normal structured-diff pipeline
 | exFAT | OEM `"EXFAT   "` + `0x55AA` + zero MustBeZero bytes + sane shift/BPB geometry; `.exfat` extension fallback | Boot/BPB fields (volume length, FAT offset/length, cluster heap, cluster count, root cluster, serial, revision, flags, shifts, FAT count, percent-in-use), bounded active-FAT summary (free/used/EOF/bad/reserved/invalid links, cycle detection), bounded root cluster chain and directory entry sets (file 0x85, stream 0xC0, filename 0xC1 UTF-16LE, volume label 0x83) with attributes, timestamps, set checksum validation and digests, image SHA-256 | None | Invalid boot fields/geometry return an error and fall back to binary diff; bounded FAT/root scans mark `truncated`/`cycle` |
 | Android LP / `super.img` | Geometry magic `0x616c4467` (little-endian) at offset 4096 or backup 8192 with struct size and SHA-256 checksum, or validated metadata header magic `0x414c5030` at offset 12288; `.lp`/`.super.img` extension fallback | Primary/backup geometry, metadata slot offsets (`12288 + metadata_max_size * slot` and backup region), v1.0 128-byte / v1.2 256-byte metadata header with header/table SHA-256 checksums, table descriptors/offsets/entry sizes, partition entries (name/attributes/extent range/group), extent entries (sectors/target type/data/source), group entries (name/flags/max size), block-device entries (first sector/alignment/size/name/flags), image SHA-256 | None | Bad magic/checksum/version/header size/table bounds or out-of-range references invalidate a slot (backup slot tried) and fall back to binary diff if no valid metadata slot exists |
 
+## Post-2.0.0-pre3 Depth Extension Update
+
+The parsers above remain bounded pure-Rust metadata parsers, and the
+`post-2.0.0-pre3` format-depth batch adds bounded content traversal without
+changing their fail-closed rules:
+
+- **FAT12/16/32**: recursively walks subdirectories and hashes file payloads
+  through FAT chains (depth 16, 1,024 entries, 512 KiB/file, 4 MiB total).
+- **NTFS**: decodes signed non-resident `$DATA` runlists, merges
+  `$ATTRIBUTE_LIST` extension records and traverses bounded
+  `$INDEX_ROOT`/`$INDEX_ALLOCATION` entries (with MFT `$FILE_NAME` parent
+  fallback), hashing resident/non-resident payloads within caps.
+- **HFS+/HFSX**: traverses catalog B-tree leaves, resolves extents-overflow
+  extents, compares decmpfs compression metadata and hashes bounded data and
+  resource forks; HFS classic remains metadata-only.
+- **UDF / exFAT**: recursively walk subdirectories and hash file payloads
+  (UDF via FID ICBs/File Entry allocation descriptors; exFAT via FAT chains and
+  NoFatChain contiguous runs) with path/cycle/depth/entry/byte caps.
+- **RAR**: stored-method entries (RAR4/RAR5 method 0) add bounded content
+  SHA-256/previews and explicit content status markers
+  (`encrypted`/`split_volume`/`unsupported_compression`/`unavailable`); no
+  decompressor or external tool is used.
+- **Android LP**: adds checked extent byte ranges and overflow/bounds summaries;
+  partition payloads remain unread (`payload_analysis: metadata_only`).
+
+Remaining out-of-scope items include compressed RAR methods, full UDF indirect
+entries/decompression, HFS classic catalog traversal, exFAT up-case/allocation
+bitmaps, NTFS named-stream traversal and payload caps beyond the documented
+bounds.
+
 ## RAR: External Tool Decision
 
 `unrar`, `7z` and `rar` were evaluated as an optional listing/extraction

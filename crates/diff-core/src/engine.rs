@@ -2101,6 +2101,7 @@ impl DiffEngine {
             &right_tokens,
             self.options.max_hunks,
         );
+        let lossy = self.warn_lossy_decoding(label, &left_decoded, &right_decoded, ctx);
         ctx.summary.tokens_added += result.added_tokens;
         ctx.summary.tokens_removed += result.removed_tokens;
         let status = if result.added_tokens == 0 && result.removed_tokens == 0 {
@@ -2108,7 +2109,7 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        let detail_truncated = result.truncated && !self.hunk_cap_is_display_only();
+        let detail_truncated = (result.truncated && !self.hunk_cap_is_display_only()) || lossy;
         Some(mark_truncation(
             DiffNode::new(
                 label,
@@ -2405,6 +2406,7 @@ impl DiffEngine {
                 self.options.max_hunks,
             )
         };
+        let lossy = self.warn_lossy_decoding(label, &left_decoded, &right_decoded, ctx);
         ctx.summary.tree_added += result.added_nodes;
         ctx.summary.tree_removed += result.removed_nodes;
         ctx.summary.tree_modified += result.modified_nodes;
@@ -2418,7 +2420,7 @@ impl DiffEngine {
         } else {
             DiffStatus::Different
         };
-        let detail_truncated = result.truncated && !self.hunk_cap_is_display_only();
+        let detail_truncated = (result.truncated && !self.hunk_cap_is_display_only()) || lossy;
         Some(mark_truncation(
             DiffNode::new(
                 label,
@@ -2447,6 +2449,26 @@ impl DiffEngine {
         ))
     }
 
+    /// Emits additive warnings for lossy text decoding and reports whether
+    /// either side lost bytes. Callers can propagate the signal through the
+    /// existing completeness flag without changing the report schema.
+    fn warn_lossy_decoding(
+        &self,
+        label: &str,
+        left: &text::DecodedText,
+        right: &text::DecodedText,
+        ctx: &mut Ctx,
+    ) -> bool {
+        let mut lossy = false;
+        for (side, decoded) in [("left", left), ("right", right)] {
+            if let Some(warning) = decoded.lossy_warning(side) {
+                ctx.warn(format!("{}: {warning}", display_label(label)));
+                lossy = true;
+            }
+        }
+        lossy
+    }
+
     fn compare_text_bytes(
         &self,
         label: &str,
@@ -2457,9 +2479,13 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> DiffNode {
         // Valid UTF-8 is by far the common case and does not need an owned
-        // decode copy of both files just to diff them.
-        if let (Ok(left_text), Ok(right_text)) =
-            (std::str::from_utf8(left), std::str::from_utf8(right))
+        // decode copy of both files just to diff them. ASCII-heavy BOM-less
+        // UTF-16 is also valid UTF-8 at the byte level (NUL high bytes), so
+        // leave NUL-containing input to the shared text decoder.
+        if !left.contains(&0)
+            && !right.contains(&0)
+            && let (Ok(left_text), Ok(right_text)) =
+                (std::str::from_utf8(left), std::str::from_utf8(right))
         {
             return self.compare_text_strings(
                 label, left_text, right_text, "UTF-8", "UTF-8", format, kind, ctx,
@@ -2467,7 +2493,8 @@ impl DiffEngine {
         }
         let left_decoded = text::decode_text(left);
         let right_decoded = text::decode_text(right);
-        self.compare_text_strings(
+        let lossy = self.warn_lossy_decoding(label, &left_decoded, &right_decoded, ctx);
+        let node = self.compare_text_strings(
             label,
             &left_decoded.text,
             &right_decoded.text,
@@ -2476,7 +2503,15 @@ impl DiffEngine {
             format,
             kind,
             ctx,
-        )
+        );
+        if lossy {
+            let completeness = node
+                .completeness
+                .merge(ComparisonCompleteness::DetailTruncated);
+            node.with_completeness(completeness)
+        } else {
+            node
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8282,6 +8317,7 @@ fn extract_document_text(kind: FileKind, bytes: &[u8]) -> std::result::Result<St
         FileKind::Pptx => documents::extract_pptx_text(bytes),
         FileKind::Odt => crate::diff::documents_extra::extract_odt_text(bytes),
         FileKind::Odp => crate::diff::documents_extra::extract_odp_text(bytes),
+        FileKind::Epub => crate::diff::documents_extra::extract_epub_text(bytes),
         other => Err(format!("no document text extractor for {}", other.label())),
     }
 }

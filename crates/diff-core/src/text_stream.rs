@@ -28,6 +28,8 @@ struct FileStats {
     lines: usize,
     final_newline: bool,
     valid_utf8: bool,
+    contains_nul: bool,
+    has_utf8_bom: bool,
 }
 
 #[derive(Default)]
@@ -176,6 +178,10 @@ fn scan_pair(
     let mut prefix = 0u64;
     let mut prefix_done = false;
     let mut changed_bytes = left_length.abs_diff(right_length);
+    let mut left_contains_nul = false;
+    let mut right_contains_nul = false;
+    let mut left_has_utf8_bom = false;
+    let mut right_has_utf8_bom = false;
 
     while offset < max_length {
         let left_start = left_utf8.carry;
@@ -218,6 +224,12 @@ fn scan_pair(
         // Feed line counters before UTF-8 validation may move carry bytes.
         left_counter.feed(left_new);
         right_counter.feed(right_new);
+        left_contains_nul |= memchr::memchr(0, left_new).is_some();
+        right_contains_nul |= memchr::memchr(0, right_new).is_some();
+        if offset == 0 {
+            left_has_utf8_bom = left_new.starts_with(&[0xEF, 0xBB, 0xBF]);
+            right_has_utf8_bom = right_new.starts_with(&[0xEF, 0xBB, 0xBF]);
+        }
         left_utf8.process(&mut left_buffer, left_end);
         right_utf8.process(&mut right_buffer, right_end);
         offset += CHUNK_BYTES as u64;
@@ -240,11 +252,15 @@ fn scan_pair(
             lines: left_counter.lines(),
             final_newline: left_final_newline,
             valid_utf8: left_utf8.valid,
+            contains_nul: left_contains_nul,
+            has_utf8_bom: left_has_utf8_bom,
         },
         right: FileStats {
             lines: right_counter.lines(),
             final_newline: right_final_newline,
             valid_utf8: right_utf8.valid,
+            contains_nul: right_contains_nul,
+            has_utf8_bom: right_has_utf8_bom,
         },
         prefix,
         changed_bytes,
@@ -475,7 +491,17 @@ fn try_text_window_inner(
     context: usize,
 ) -> io::Result<Option<TextWindow>> {
     let scan = scan_pair(left, right, left_length, right_length)?;
-    if !scan.left.valid_utf8 || !scan.right.valid_utf8 {
+    // Fall back to the full decoding path for BOM-prefixed or NUL-containing
+    // input: UTF-16 (including BOM-less files) is not plain UTF-8 even when
+    // its bytes happen to form valid UTF-8, and the full path preserves the
+    // decoder's encoding labels and lossiness warnings.
+    if !scan.left.valid_utf8
+        || !scan.right.valid_utf8
+        || scan.left.contains_nul
+        || scan.right.contains_nul
+        || scan.left.has_utf8_bom
+        || scan.right.has_utf8_bom
+    {
         return Ok(None);
     }
 

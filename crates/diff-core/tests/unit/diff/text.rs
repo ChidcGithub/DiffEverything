@@ -433,3 +433,116 @@ fn word_spans_reconstruct_changed_lines() {
         assert!(line.spans.iter().any(|span| span.changed));
     }
 }
+
+#[test]
+fn lossy_decoding_exposes_additive_warning_signal() {
+    let (valid, warning) = decode_text_with_warning(b"clean text\n", "left");
+    assert!(!valid.lossy);
+    assert!(warning.is_none());
+
+    let (lossy, warning) = decode_text_with_warning(&[0xEF, 0xBB, 0xBF, b'o', 0xFF, b'k'], "left");
+    assert!(lossy.lossy);
+    let warning = warning.expect("lossy decoding warning");
+    assert!(warning.contains("left"), "{warning}");
+    assert!(warning.contains("UTF-8 (BOM)"), "{warning}");
+    assert!(warning.contains("lossy"), "{warning}");
+    assert_eq!(
+        lossy.lossy_warning("right").as_deref(),
+        Some(
+            "right: UTF-8 (BOM) decoding was lossy; invalid byte sequences were replaced and comparison may be incomplete"
+        )
+    );
+}
+
+#[test]
+fn engine_warns_and_marks_completeness_for_lossy_text_decoding() {
+    use crate::engine::{DiffEngine, DiffOptions};
+    use crate::model::ComparisonCompleteness;
+
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.txt");
+    let right_path = dir.path().join("right.txt");
+    std::fs::write(&left_path, [0xEF, 0xBB, 0xBF, b'o', 0xFF, b'k', b'\n']).unwrap();
+    std::fs::write(&right_path, b"ok\n").unwrap();
+
+    let report = DiffEngine::new(DiffOptions::default())
+        .compare(&left_path, &right_path)
+        .unwrap();
+    assert_eq!(report.status, crate::model::DiffStatus::Different);
+    assert_eq!(report.completeness, ComparisonCompleteness::DetailTruncated);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("left") && warning.contains("lossy")),
+        "{:?}",
+        report.warnings
+    );
+    match &report.root.body {
+        crate::model::DiffBody::Text(diff) => {
+            assert_eq!(diff.encoding_left, "UTF-8 (BOM)");
+            assert_eq!(diff.encoding_right, "UTF-8");
+        }
+        other => panic!("expected text diff, got {other:?}"),
+    }
+
+    let clean_left = dir.path().join("clean-left.txt");
+    let clean_right = dir.path().join("clean-right.txt");
+    std::fs::write(&clean_left, b"ok\n").unwrap();
+    std::fs::write(&clean_right, b"OK\n").unwrap();
+    let clean = DiffEngine::new(DiffOptions::default())
+        .compare(&clean_left, &clean_right)
+        .unwrap();
+    assert_eq!(clean.completeness, ComparisonCompleteness::Complete);
+    assert!(
+        !clean
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("lossy")),
+        "{:?}",
+        clean.warnings
+    );
+}
+
+#[test]
+fn engine_decodes_bomless_utf16_unknown_extensions_instead_of_utf8_nul_text() {
+    use crate::engine::{DiffEngine, DiffOptions};
+    use crate::model::{ComparisonCompleteness, DiffBody, DiffStatus};
+
+    let encode = |text: &str| -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.unknownext");
+    let right_path = dir.path().join("right.unknownext");
+    std::fs::write(&left_path, encode("alpha\nbeta\n")).unwrap();
+    std::fs::write(&right_path, encode("alpha\nBETA\n")).unwrap();
+
+    let report = DiffEngine::new(DiffOptions::default())
+        .compare(&left_path, &right_path)
+        .unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    assert_eq!(report.completeness, ComparisonCompleteness::Complete);
+    assert_eq!(report.left.kind, crate::model::FileKind::Text);
+    match &report.root.body {
+        DiffBody::Text(diff) => {
+            assert_eq!(diff.encoding_left, "UTF-16LE");
+            assert_eq!(diff.encoding_right, "UTF-16LE");
+            assert_eq!(diff.added_lines, 1);
+            assert_eq!(diff.removed_lines, 1);
+            let lines: Vec<_> = diff
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .map(|line| line.text.as_str())
+                .collect();
+            assert!(lines.contains(&"beta"), "{lines:?}");
+            assert!(lines.contains(&"BETA"), "{lines:?}");
+        }
+        other => panic!("expected text diff, got {other:?}"),
+    }
+}

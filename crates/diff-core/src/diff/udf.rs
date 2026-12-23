@@ -25,6 +25,14 @@ const UDF_MAX_UNALLOCATED_EXTENTS: usize = 64;
 const UDF_MAX_DIRECTORY_ENTRIES: usize = 1024;
 const UDF_MAX_DIRECTORY_BYTES: usize = 256 * 1024;
 const UDF_MAX_EXTENTS: usize = 64;
+const UDF_MAX_TOTAL_ENTRIES: usize = 4096;
+const UDF_MAX_DEPTH: usize = 8;
+const UDF_MAX_DIRECTORIES: usize = 128;
+const UDF_MAX_CHUNKS: usize = 4096;
+const UDF_MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const UDF_MAX_FILE_PAYLOAD_BYTES: usize = 512 * 1024;
+const UDF_PREVIEW_BYTES: usize = 64;
+const UDF_MAX_PATH_BYTES: usize = 1024;
 
 const TAG_IDENT_PVD: u16 = 0x0001;
 const TAG_IDENT_AVDP: u16 = 0x0002;
@@ -1219,12 +1227,27 @@ fn partition_block_offset(
     usize::try_from(offset).ok()
 }
 
-fn parse_udf_directory_entries(data: &[u8]) -> (Vec<Value>, bool) {
+#[derive(Debug, Clone)]
+struct UdfFidEntry {
+    map: Map<String, Value>,
+    name: String,
+    directory: bool,
+    deleted: bool,
+    parent: bool,
+    icb: Option<UdfLongAd>,
+}
+
+struct UdfDirectoryParse {
+    entries: Vec<UdfFidEntry>,
+    truncated: bool,
+}
+
+fn parse_udf_directory_entries(data: &[u8], entry_limit: usize) -> UdfDirectoryParse {
     let mut entries = Vec::new();
     let mut offset = 0usize;
     let mut truncated = false;
     while offset < data.len() {
-        if entries.len() >= UDF_MAX_DIRECTORY_ENTRIES {
+        if entries.len() >= entry_limit {
             truncated = true;
             break;
         }
@@ -1294,7 +1317,7 @@ fn parse_udf_directory_entries(data: &[u8]) -> (Vec<Value>, bool) {
         let parent = file_characteristics & 0x08 != 0;
         let metadata = file_characteristics & 0x10 != 0;
         let mut entry = Map::new();
-        entry.insert("name".to_string(), Value::String(name));
+        entry.insert("name".to_string(), Value::String(name.clone()));
         entry.insert(
             "file_version_number".to_string(),
             json!(file_version_number),
@@ -1310,7 +1333,7 @@ fn parse_udf_directory_entries(data: &[u8]) -> (Vec<Value>, bool) {
         entry.insert("metadata".to_string(), Value::Bool(metadata));
         entry.insert(
             "icb".to_string(),
-            icb.map(|value| value.to_json()).unwrap_or(Value::Null),
+            icb.as_ref().map(UdfLongAd::to_json).unwrap_or(Value::Null),
         );
         entry.insert(
             "implementation_use_hex".to_string(),
@@ -1320,17 +1343,690 @@ fn parse_udf_directory_entries(data: &[u8]) -> (Vec<Value>, bool) {
             "raw_sha256".to_string(),
             Value::String(hex(&Sha256::digest(record))),
         );
-        entries.push(Value::Object(entry));
+        entries.push(UdfFidEntry {
+            map: entry,
+            name,
+            directory,
+            deleted,
+            parent,
+            icb,
+        });
         offset = offset.saturating_add(record_length);
     }
-    (entries, truncated)
+    UdfDirectoryParse { entries, truncated }
+}
+
+struct UdfDataRead {
+    data: Vec<u8>,
+    truncated: bool,
+    cycle: bool,
+    extents: Vec<Value>,
+    chunks: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_udf_file_data(
+    bytes: &[u8],
+    block: &[u8],
+    file_entry: &UdfFileEntryLayout,
+    icb_partition_ref: u16,
+    lvd: &UdfLvdInfo,
+    partitions: &[UdfPartitionSummary],
+    logical_block_size: u32,
+    max_bytes: usize,
+    max_chunks: usize,
+) -> UdfDataRead {
+    let declared = file_entry.information_length;
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let target_length_u64 = declared.min(max_u64);
+    let Ok(target_length_usize) = usize::try_from(target_length_u64) else {
+        return UdfDataRead {
+            data: Vec::new(),
+            truncated: true,
+            cycle: false,
+            extents: Vec::new(),
+            chunks: 0,
+        };
+    };
+    let mut truncated = file_entry.alloc_descs_truncated || declared > target_length_u64;
+    let mut cycle = false;
+    let mut data = Vec::new();
+    let mut extent_values = Vec::new();
+    let mut visited_blocks: BTreeSet<(u16, u32)> = BTreeSet::new();
+    let mut chunks = 0usize;
+
+    match file_entry.allocation_type {
+        3 => {
+            if target_length_usize > 0 && max_chunks == 0 {
+                truncated = true;
+            } else {
+                let start = file_entry.alloc_desc_offset;
+                let available = block.len().saturating_sub(start);
+                let take = target_length_usize.min(available);
+                if take < target_length_usize {
+                    truncated = true;
+                }
+                if let Some(slice) = block.get(start..start.saturating_add(take)) {
+                    data.extend_from_slice(slice);
+                }
+                if take > 0 {
+                    chunks = 1;
+                }
+            }
+        }
+        0..=2 => {
+            for allocation in &file_entry.allocations {
+                if data.len() >= target_length_usize {
+                    break;
+                }
+                if allocation.extent_type != 0 {
+                    truncated = true;
+                    break;
+                }
+                if chunks >= max_chunks {
+                    truncated = true;
+                    break;
+                }
+                chunks += 1;
+                let partition_ref = if allocation.kind == "short_ad" {
+                    icb_partition_ref
+                } else {
+                    allocation.partition_ref
+                };
+                let Some(partition) = resolve_partition(partitions, lvd, partition_ref) else {
+                    truncated = true;
+                    break;
+                };
+                if !visited_blocks.insert((partition_ref, allocation.logical_block)) {
+                    cycle = true;
+                    break;
+                }
+                let Some(partition_start) =
+                    u64::from(partition.start_location).checked_mul(UDF_SECTOR_SIZE as u64)
+                else {
+                    truncated = true;
+                    break;
+                };
+                let Some(relative) =
+                    u64::from(allocation.logical_block).checked_mul(u64::from(logical_block_size))
+                else {
+                    truncated = true;
+                    break;
+                };
+                let Some(absolute) = partition_start.checked_add(relative) else {
+                    truncated = true;
+                    break;
+                };
+                let Ok(absolute) = usize::try_from(absolute) else {
+                    truncated = true;
+                    break;
+                };
+                let remaining = target_length_usize.saturating_sub(data.len());
+                let Ok(extent_length) = usize::try_from(allocation.length) else {
+                    truncated = true;
+                    break;
+                };
+                let take = extent_length.min(remaining);
+                let Some(slice) = bytes.get(absolute..absolute.saturating_add(take)) else {
+                    truncated = true;
+                    break;
+                };
+                data.extend_from_slice(slice);
+                let mut extent_json = Map::new();
+                extent_json.insert(
+                    "kind".to_string(),
+                    Value::String(allocation.kind.to_string()),
+                );
+                extent_json.insert("logical_block".to_string(), json!(allocation.logical_block));
+                extent_json.insert("partition_ref".to_string(), json!(partition_ref));
+                extent_json.insert("extent_length".to_string(), json!(allocation.length));
+                extent_json.insert("copied_bytes".to_string(), json!(take));
+                extent_values.push(Value::Object(extent_json));
+            }
+            if data.len() < target_length_usize {
+                truncated = true;
+            }
+        }
+        _ => {
+            truncated = true;
+        }
+    }
+
+    UdfDataRead {
+        data,
+        truncated,
+        cycle,
+        extents: extent_values,
+        chunks,
+    }
+}
+
+fn read_udf_icb_block<'a>(
+    bytes: &'a [u8],
+    lvd: &UdfLvdInfo,
+    partitions: &[UdfPartitionSummary],
+    logical_block_size: u32,
+    icb: &UdfLongAd,
+) -> Result<(&'a [u8], UdfTag), String> {
+    if icb.extent_type != 0 {
+        return Err(format!(
+            "udf: ICB extent type {} is not a recorded allocation",
+            icb.extent_type
+        ));
+    }
+    let partition = resolve_partition(partitions, lvd, icb.partition_ref)
+        .ok_or_else(|| "udf: ICB partition reference is not defined".to_string())?;
+    let offset = partition_block_offset(
+        bytes.len(),
+        &partition,
+        logical_block_size,
+        icb.logical_block,
+    )
+    .ok_or_else(|| "udf: ICB block is out of bounds".to_string())?;
+    let block = read_slice(bytes, offset, logical_block_size as usize)
+        .ok_or_else(|| "udf: ICB block is out of bounds".to_string())?;
+    let tag = validate_udf_tag(block, icb.logical_block)?;
+    Ok((block, tag))
+}
+
+fn udf_icb_key(
+    lvd: &UdfLvdInfo,
+    partitions: &[UdfPartitionSummary],
+    icb: &UdfLongAd,
+) -> (u16, u32) {
+    let partition = resolve_partition(partitions, lvd, icb.partition_ref)
+        .map(|found| found.number)
+        .unwrap_or(icb.partition_ref);
+    (partition, icb.logical_block)
+}
+
+fn validate_udf_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("empty_name");
+    }
+    if name == "." || name == ".." {
+        return Err("dot_segment");
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err("path_separator");
+    }
+    if name.contains('\0') {
+        return Err("nul_character");
+    }
+    if name.chars().any(|character| (character as u32) < 0x20) {
+        return Err("control_character");
+    }
+    Ok(())
+}
+
+fn udf_preview_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for &byte in bytes.iter().take(UDF_PREVIEW_BYTES) {
+        if (0x20..=0x7e).contains(&byte) {
+            text.push(char::from(byte));
+        } else {
+            text.push('.');
+        }
+    }
+    text
+}
+
+struct UdfContext<'a> {
+    bytes: &'a [u8],
+    lvd: &'a UdfLvdInfo,
+    partitions: &'a [UdfPartitionSummary],
+    logical_block_size: u32,
+}
+
+struct UdfTraversal {
+    entries_seen: usize,
+    directories_seen: usize,
+    chunks_read: usize,
+    payload_bytes_read: usize,
+    visited_directories: BTreeSet<(u16, u32)>,
+    flat_entries: Vec<Value>,
+    rejected: Vec<Value>,
+    truncated: bool,
+    cycle: bool,
+    depth_truncated: bool,
+    entries_truncated: bool,
+    directories_truncated: bool,
+    payload_truncated: bool,
+    chunks_truncated: bool,
+}
+
+fn udf_file_payload_error(error: &str, declared_size: u64) -> Value {
+    json!({
+        "available": false,
+        "declared_size": declared_size,
+        "bytes_read": 0,
+        "sha256": null,
+        "preview_hex": null,
+        "preview_text": null,
+        "truncated": true,
+        "cycle": false,
+        "chunks": 0,
+        "extents": [],
+        "error": error,
+    })
+}
+
+fn process_udf_file_entry(
+    icb: &UdfLongAd,
+    path: &str,
+    map: &mut Map<String, Value>,
+    state: &mut UdfTraversal,
+    context: &UdfContext<'_>,
+) {
+    let mut declared_size = 0u64;
+    let result: Result<Value, String> = (|| {
+        let (block, tag) = read_udf_icb_block(
+            context.bytes,
+            context.lvd,
+            context.partitions,
+            context.logical_block_size,
+            icb,
+        )?;
+        if tag.identifier != TAG_IDENT_FE && tag.identifier != TAG_IDENT_EFE {
+            return Err(format!(
+                "udf: expected file entry tag, found 0x{:04x}",
+                tag.identifier
+            ));
+        }
+        let file_entry = parse_udf_file_entry(block, &tag)?;
+        let declared = file_entry.information_length;
+        declared_size = declared;
+        let remaining_total = UDF_MAX_PAYLOAD_BYTES.saturating_sub(state.payload_bytes_read);
+        let budget_u64 = declared
+            .min(UDF_MAX_FILE_PAYLOAD_BYTES as u64)
+            .min(remaining_total as u64);
+        let target = usize::try_from(budget_u64).unwrap_or(0);
+        let max_chunks = UDF_MAX_CHUNKS.saturating_sub(state.chunks_read);
+        let data_read = if budget_u64 > 0 && max_chunks == 0 {
+            state.chunks_truncated = true;
+            UdfDataRead {
+                data: Vec::new(),
+                truncated: true,
+                cycle: false,
+                extents: Vec::new(),
+                chunks: 0,
+            }
+        } else {
+            read_udf_file_data(
+                context.bytes,
+                block,
+                &file_entry,
+                icb.partition_ref,
+                context.lvd,
+                context.partitions,
+                context.logical_block_size,
+                target,
+                max_chunks,
+            )
+        };
+        let truncated = budget_u64 < declared
+            || data_read.truncated
+            || (data_read.data.len() as u64) < budget_u64;
+        if budget_u64 < declared {
+            state.payload_truncated = true;
+        }
+        if data_read.cycle {
+            state.cycle = true;
+        }
+        state.chunks_read = state.chunks_read.saturating_add(data_read.chunks);
+        if state.chunks_read >= UDF_MAX_CHUNKS && data_read.truncated {
+            state.chunks_truncated = true;
+        }
+        state.payload_bytes_read = state
+            .payload_bytes_read
+            .saturating_add(data_read.data.len());
+        if truncated {
+            state.truncated = true;
+        }
+        let digest = hex(&Sha256::digest(&data_read.data));
+        let preview_len = data_read.data.len().min(UDF_PREVIEW_BYTES);
+        let preview = data_read.data.get(..preview_len).unwrap_or(&[]);
+        let preview_hex = hex(preview);
+        let preview_text = udf_preview_text(preview);
+        let bytes_read = data_read.data.len();
+        let chunks = data_read.chunks;
+        let cycle = data_read.cycle;
+        let extents = data_read.extents;
+        map.insert("file_entry".to_string(), file_entry.value);
+        state.flat_entries.push(json!({
+            "path": path,
+            "kind": "file",
+            "declared_size": declared,
+            "bytes_read": bytes_read,
+            "sha256": digest.clone(),
+            "preview_hex": preview_hex.clone(),
+            "truncated": truncated,
+            "cycle": cycle,
+        }));
+        Ok(json!({
+            "available": true,
+            "declared_size": declared,
+            "bytes_read": bytes_read,
+            "sha256": digest,
+            "preview_hex": preview_hex,
+            "preview_text": preview_text,
+            "truncated": truncated,
+            "cycle": cycle,
+            "chunks": chunks,
+            "extents": extents,
+        }))
+    })();
+    match result {
+        Ok(payload) => {
+            map.insert("payload".to_string(), payload);
+        }
+        Err(error) => {
+            state.truncated = true;
+            let payload = udf_file_payload_error(&error, declared_size);
+            map.insert("payload".to_string(), payload);
+            state.flat_entries.push(json!({
+                "path": path,
+                "kind": "file",
+                "available": false,
+                "error": error,
+                "truncated": true,
+            }));
+        }
+    }
+}
+
+fn process_udf_directory_entry(
+    icb: &UdfLongAd,
+    path: &str,
+    depth: usize,
+    map: &mut Map<String, Value>,
+    state: &mut UdfTraversal,
+    context: &UdfContext<'_>,
+) {
+    let mut children = Vec::new();
+    let children_truncated: bool;
+    let mut depth_limited = false;
+    let mut directory_cycle = false;
+    let mut directory_error: Option<String> = None;
+    let mut directory_entry_count = 0usize;
+    let mut directory_data_bytes = 0usize;
+    let mut directory_extents: Vec<Value> = Vec::new();
+
+    let key = udf_icb_key(context.lvd, context.partitions, icb);
+    if depth >= UDF_MAX_DEPTH {
+        children_truncated = true;
+        depth_limited = true;
+        state.depth_truncated = true;
+        state.truncated = true;
+    } else if state.directories_seen >= UDF_MAX_DIRECTORIES {
+        children_truncated = true;
+        state.directories_truncated = true;
+        state.truncated = true;
+    } else if !state.visited_directories.insert(key) {
+        directory_cycle = true;
+        children_truncated = true;
+        state.cycle = true;
+        state.truncated = true;
+    } else {
+        let remaining_entries = UDF_MAX_TOTAL_ENTRIES.saturating_sub(state.entries_seen);
+        if remaining_entries == 0 {
+            children_truncated = true;
+            state.entries_truncated = true;
+            state.truncated = true;
+        } else {
+            state.directories_seen = state.directories_seen.saturating_add(1);
+            match read_udf_icb_block(
+                context.bytes,
+                context.lvd,
+                context.partitions,
+                context.logical_block_size,
+                icb,
+            ) {
+                Err(error) => {
+                    directory_error = Some(error);
+                    children_truncated = true;
+                    state.truncated = true;
+                }
+                Ok((block, tag)) => {
+                    if tag.identifier != TAG_IDENT_FE && tag.identifier != TAG_IDENT_EFE {
+                        directory_error = Some(format!(
+                            "udf: expected directory file entry tag, found 0x{:04x}",
+                            tag.identifier
+                        ));
+                        children_truncated = true;
+                        state.truncated = true;
+                    } else {
+                        match parse_udf_file_entry(block, &tag) {
+                            Err(error) => {
+                                directory_error = Some(error);
+                                children_truncated = true;
+                                state.truncated = true;
+                            }
+                            Ok(file_entry) => {
+                                let file_type = file_entry
+                                    .value
+                                    .get("file_type")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                if file_type != 4 && file_type != 13 {
+                                    directory_error = Some(format!(
+                                        "udf: directory FID points to file type {file_type}"
+                                    ));
+                                    children_truncated = true;
+                                    state.truncated = true;
+                                    map.insert("file_entry".to_string(), file_entry.value);
+                                } else {
+                                    let max_chunks =
+                                        UDF_MAX_CHUNKS.saturating_sub(state.chunks_read);
+                                    let data_read =
+                                        if max_chunks == 0 && file_entry.information_length > 0 {
+                                            state.chunks_truncated = true;
+                                            UdfDataRead {
+                                                data: Vec::new(),
+                                                truncated: true,
+                                                cycle: false,
+                                                extents: Vec::new(),
+                                                chunks: 0,
+                                            }
+                                        } else {
+                                            read_udf_file_data(
+                                                context.bytes,
+                                                block,
+                                                &file_entry,
+                                                icb.partition_ref,
+                                                context.lvd,
+                                                context.partitions,
+                                                context.logical_block_size,
+                                                UDF_MAX_DIRECTORY_BYTES,
+                                                max_chunks,
+                                            )
+                                        };
+                                    let UdfDataRead {
+                                        data,
+                                        truncated: data_truncated,
+                                        cycle: data_cycle,
+                                        extents,
+                                        chunks,
+                                    } = data_read;
+                                    state.chunks_read = state.chunks_read.saturating_add(chunks);
+                                    if state.chunks_read >= UDF_MAX_CHUNKS && data_truncated {
+                                        state.chunks_truncated = true;
+                                    }
+                                    directory_extents = extents;
+                                    let parse =
+                                        parse_udf_directory_entries(&data, remaining_entries);
+                                    directory_entry_count = parse.entries.len();
+                                    directory_data_bytes = data.len();
+                                    state.entries_seen =
+                                        state.entries_seen.saturating_add(parse.entries.len());
+                                    directory_cycle = data_cycle;
+                                    children_truncated =
+                                        data_truncated || parse.truncated || data_cycle;
+                                    if data_cycle {
+                                        state.cycle = true;
+                                    }
+                                    if data_truncated {
+                                        state.truncated = true;
+                                    }
+                                    if parse.truncated {
+                                        state.entries_truncated = true;
+                                        state.truncated = true;
+                                    }
+                                    if children_truncated {
+                                        state.truncated = true;
+                                    }
+                                    map.insert("file_entry".to_string(), file_entry.value);
+                                    children = traverse_udf_entries(
+                                        parse.entries,
+                                        path,
+                                        depth + 1,
+                                        state,
+                                        context,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    map.insert(
+        "children_truncated".to_string(),
+        Value::Bool(children_truncated),
+    );
+    map.insert("depth_limited".to_string(), Value::Bool(depth_limited));
+    map.insert("directory_cycle".to_string(), Value::Bool(directory_cycle));
+    map.insert(
+        "directory_entry_count".to_string(),
+        json!(directory_entry_count),
+    );
+    map.insert(
+        "directory_data_bytes".to_string(),
+        json!(directory_data_bytes),
+    );
+    map.insert(
+        "directory_extents".to_string(),
+        Value::Array(directory_extents),
+    );
+    map.insert("children".to_string(), Value::Array(children));
+    if let Some(error) = directory_error {
+        map.insert("directory_error".to_string(), Value::String(error));
+    }
+    state.flat_entries.push(json!({
+        "path": path,
+        "kind": "directory",
+        "entry_count": directory_entry_count,
+        "data_bytes": directory_data_bytes,
+        "truncated": children_truncated,
+        "cycle": directory_cycle,
+    }));
+}
+
+fn traverse_udf_entries(
+    entries: Vec<UdfFidEntry>,
+    parent_path: &str,
+    depth: usize,
+    state: &mut UdfTraversal,
+    context: &UdfContext<'_>,
+) -> Vec<Value> {
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let UdfFidEntry {
+            mut map,
+            name,
+            directory,
+            deleted,
+            parent,
+            icb,
+        } = entry;
+        if parent || name == "." || name == ".." {
+            results.push(Value::Object(map));
+            continue;
+        }
+        let path_result = validate_udf_name(&name).and_then(|_| {
+            let candidate = if parent_path.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent_path}/{name}")
+            };
+            if candidate.len() > UDF_MAX_PATH_BYTES {
+                Err("path_too_long")
+            } else {
+                Ok(candidate)
+            }
+        });
+        let path = match path_result {
+            Ok(path) => path,
+            Err(reason) => {
+                map.insert("path_valid".to_string(), Value::Bool(false));
+                map.insert("path_error".to_string(), Value::String(reason.to_string()));
+                state.rejected.push(json!({
+                    "parent": parent_path,
+                    "name": name,
+                    "reason": reason,
+                }));
+                results.push(Value::Object(map));
+                continue;
+            }
+        };
+        map.insert("path_valid".to_string(), Value::Bool(true));
+        map.insert("path".to_string(), Value::String(path.clone()));
+        if deleted {
+            map.insert(
+                "traversal_skipped".to_string(),
+                Value::String("deleted".to_string()),
+            );
+            results.push(Value::Object(map));
+            continue;
+        }
+        let Some(icb) = icb else {
+            state.truncated = true;
+            if directory {
+                map.insert(
+                    "directory_error".to_string(),
+                    Value::String("udf: FID has no ICB".to_string()),
+                );
+                map.insert("children_truncated".to_string(), Value::Bool(true));
+                map.insert("children".to_string(), Value::Array(Vec::new()));
+                state.flat_entries.push(json!({
+                    "path": path,
+                    "kind": "directory",
+                    "entry_count": 0,
+                    "data_bytes": 0,
+                    "truncated": true,
+                    "cycle": false,
+                }));
+            } else {
+                let error = "udf: FID has no ICB";
+                map.insert("payload".to_string(), udf_file_payload_error(error, 0));
+                state.flat_entries.push(json!({
+                    "path": path,
+                    "kind": "file",
+                    "available": false,
+                    "error": error,
+                    "truncated": true,
+                }));
+            }
+            results.push(Value::Object(map));
+            continue;
+        };
+        if directory {
+            process_udf_directory_entry(&icb, &path, depth, &mut map, state, context);
+        } else {
+            process_udf_file_entry(&icb, &path, &mut map, state, context);
+        }
+        results.push(Value::Object(map));
+    }
+    results
 }
 
 fn try_parse_udf_root(
     bytes: &[u8],
     lvd: &UdfLvdInfo,
     partitions: &[UdfPartitionSummary],
-) -> Result<Value, String> {
+) -> Result<(Value, Value), String> {
     let contents_use = &lvd.contents_use;
     if contents_use.length == 0 {
         return Err("udf: logical volume contents-use long_ad has zero length".to_string());
@@ -1391,125 +2087,133 @@ fn try_parse_udf_root(
         ));
     }
     let file_entry = parse_udf_file_entry(root_block, &root_tag)?;
-    let information_length = file_entry.information_length;
-    let max_directory_bytes = u64::try_from(UDF_MAX_DIRECTORY_BYTES).unwrap_or(u64::MAX);
-    let target_length = information_length.min(max_directory_bytes);
-    let Ok(target_length_usize) = usize::try_from(target_length) else {
-        return Err("udf: root directory length does not fit in address space".to_string());
+    let directory_mode = match file_entry.allocation_type {
+        0 => "short_ad",
+        1 => "long_ad",
+        2 => "extended_ad",
+        3 => "in_icb",
+        _ => "unknown",
     };
-    let mut directory_truncated =
-        file_entry.alloc_descs_truncated || information_length > target_length;
-    let mut directory_cycle = false;
-    let mut directory_data = Vec::new();
-    let mut visited_blocks: BTreeSet<(u16, u32)> = BTreeSet::new();
-    let mut extent_values = Vec::new();
+    let data_read = read_udf_file_data(
+        bytes,
+        root_block,
+        &file_entry,
+        root_icb.partition_ref,
+        lvd,
+        partitions,
+        logical_block_size,
+        UDF_MAX_DIRECTORY_BYTES,
+        UDF_MAX_CHUNKS,
+    );
+    let UdfDataRead {
+        data: directory_data,
+        truncated: data_truncated,
+        cycle: directory_cycle,
+        extents: extent_values,
+        chunks: directory_chunks,
+    } = data_read;
+    let directory_data_bytes = directory_data.len();
+    let directory_data_sha256 = hex(&Sha256::digest(&directory_data));
+    let parsed = parse_udf_directory_entries(&directory_data, UDF_MAX_DIRECTORY_ENTRIES);
+    let root_entry_count = parsed.entries.len();
+    let directory_truncated = data_truncated || parsed.truncated;
 
-    match file_entry.allocation_type {
-        3 => {
-            let start = file_entry.alloc_desc_offset;
-            let available = root_block.len().saturating_sub(start);
-            let take = target_length_usize.min(available);
-            if take < target_length_usize {
-                directory_truncated = true;
-            }
-            if let Some(slice) = root_block.get(start..start + take) {
-                directory_data.extend_from_slice(slice);
-            }
-        }
-        0..=2 => {
-            for allocation in &file_entry.allocations {
-                if directory_data.len() >= target_length_usize {
-                    break;
-                }
-                if allocation.extent_type != 0 {
-                    directory_truncated = true;
-                    break;
-                }
-                let partition_ref = if allocation.kind == "short_ad" {
-                    root_icb.partition_ref
-                } else {
-                    allocation.partition_ref
-                };
-                let Some(partition) = resolve_partition(partitions, lvd, partition_ref) else {
-                    directory_truncated = true;
-                    break;
-                };
-                if !visited_blocks.insert((partition_ref, allocation.logical_block)) {
-                    directory_cycle = true;
-                    break;
-                }
-                let Some(partition_start) =
-                    u64::from(partition.start_location).checked_mul(UDF_SECTOR_SIZE as u64)
-                else {
-                    directory_truncated = true;
-                    break;
-                };
-                let Some(relative) =
-                    u64::from(allocation.logical_block).checked_mul(u64::from(logical_block_size))
-                else {
-                    directory_truncated = true;
-                    break;
-                };
-                let Some(absolute) = partition_start.checked_add(relative) else {
-                    directory_truncated = true;
-                    break;
-                };
-                let Ok(absolute) = usize::try_from(absolute) else {
-                    directory_truncated = true;
-                    break;
-                };
-                let remaining = target_length_usize.saturating_sub(directory_data.len());
-                let Ok(extent_length) = usize::try_from(allocation.length) else {
-                    directory_truncated = true;
-                    break;
-                };
-                let take = extent_length.min(remaining);
-                let Some(slice) = bytes.get(absolute..absolute.saturating_add(take)) else {
-                    directory_truncated = true;
-                    break;
-                };
-                directory_data.extend_from_slice(slice);
-                let mut extent_json = Map::new();
-                extent_json.insert(
-                    "kind".to_string(),
-                    Value::String(allocation.kind.to_string()),
-                );
-                extent_json.insert("logical_block".to_string(), json!(allocation.logical_block));
-                extent_json.insert("partition_ref".to_string(), json!(partition_ref));
-                extent_json.insert("extent_length".to_string(), json!(allocation.length));
-                extent_json.insert("copied_bytes".to_string(), json!(take));
-                extent_values.push(Value::Object(extent_json));
-            }
-            if directory_data.len() < target_length_usize {
-                directory_truncated = true;
-            }
-        }
-        _ => {
-            directory_truncated = true;
-        }
-    }
+    let mut state = UdfTraversal {
+        entries_seen: parsed.entries.len(),
+        directories_seen: 1,
+        chunks_read: directory_chunks,
+        payload_bytes_read: 0,
+        visited_directories: BTreeSet::from([udf_icb_key(lvd, partitions, &root_icb)]),
+        flat_entries: Vec::new(),
+        rejected: Vec::new(),
+        truncated: false,
+        cycle: false,
+        depth_truncated: false,
+        entries_truncated: false,
+        directories_truncated: false,
+        payload_truncated: false,
+        chunks_truncated: false,
+    };
+    let context = UdfContext {
+        bytes,
+        lvd,
+        partitions,
+        logical_block_size,
+    };
+    let entries = traverse_udf_entries(parsed.entries, "", 0, &mut state, &context);
 
-    let (entries, entries_truncated) = parse_udf_directory_entries(&directory_data);
-    Ok(json!({
+    state.flat_entries.sort_by(|left, right| {
+        let left_path = left.get("path").and_then(Value::as_str).unwrap_or("");
+        let right_path = right.get("path").and_then(Value::as_str).unwrap_or("");
+        left_path.cmp(right_path)
+    });
+    state.rejected.sort_by(|left, right| {
+        let key = |value: &Value| {
+            format!(
+                "{}|{}|{}",
+                value.get("parent").and_then(Value::as_str).unwrap_or(""),
+                value.get("name").and_then(Value::as_str).unwrap_or(""),
+                value.get("reason").and_then(Value::as_str).unwrap_or(""),
+            )
+        };
+        key(left).cmp(&key(right))
+    });
+    let file_count = state
+        .flat_entries
+        .iter()
+        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"))
+        .count();
+    let directory_count = state
+        .flat_entries
+        .iter()
+        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("directory"))
+        .count();
+    let filesystem_truncated = state.truncated;
+
+    let root = json!({
         "available": true,
         "file_set_descriptor": fsd_value,
         "root_icb": root_icb.to_json(),
         "file_entry": file_entry.value,
-        "directory_mode": match file_entry.allocation_type {
-            0 => "short_ad",
-            1 => "long_ad",
-            2 => "extended_ad",
-            3 => "in_icb",
-            _ => "unknown",
-        },
+        "directory_mode": directory_mode,
         "directory_extents": extent_values,
-        "directory_entry_count": entries.len(),
+        "directory_entry_count": root_entry_count,
         "directory_entries": entries,
-        "directory_data_bytes": directory_data.len(),
-        "directory_data_sha256": hex(&Sha256::digest(&directory_data)),
-        "directory_truncated": directory_truncated || entries_truncated,
+        "directory_data_bytes": directory_data_bytes,
+        "directory_data_sha256": directory_data_sha256,
+        "directory_truncated": directory_truncated,
         "directory_cycle": directory_cycle,
-    }))
+    });
+    let filesystem = json!({
+        "entries": state.flat_entries,
+        "entry_count": file_count + directory_count,
+        "file_count": file_count,
+        "directory_count": directory_count,
+        "entries_visited": state.entries_seen,
+        "directories_visited": state.directories_seen,
+        "payload_bytes_read": state.payload_bytes_read,
+        "chunks_read": state.chunks_read,
+        "rejected_path_count": state.rejected.len(),
+        "rejected_paths": state.rejected,
+        "cycle": state.cycle,
+        "depth_truncated": state.depth_truncated,
+        "entries_truncated": state.entries_truncated,
+        "directories_truncated": state.directories_truncated,
+        "payload_truncated": state.payload_truncated,
+        "chunks_truncated": state.chunks_truncated,
+        "truncated": filesystem_truncated,
+        "limits": {
+            "max_depth": UDF_MAX_DEPTH,
+            "max_total_entries": UDF_MAX_TOTAL_ENTRIES,
+            "max_directories": UDF_MAX_DIRECTORIES,
+            "max_chunks": UDF_MAX_CHUNKS,
+            "max_payload_bytes": UDF_MAX_PAYLOAD_BYTES,
+            "max_file_payload_bytes": UDF_MAX_FILE_PAYLOAD_BYTES,
+            "max_directory_bytes": UDF_MAX_DIRECTORY_BYTES,
+            "preview_bytes": UDF_PREVIEW_BYTES,
+        },
+    });
+    Ok((root, filesystem))
 }
 
 // ---------------------------------------------------------------------------
@@ -1662,18 +2366,43 @@ pub fn parse_udf(bytes: &[u8]) -> Result<Value, String> {
         .and_then(|value| value.get("implementation_identifier"))
         .cloned();
 
-    let root = match lvd_info.as_ref() {
+    let (root, filesystem) = match lvd_info.as_ref() {
         Some(info) => match try_parse_udf_root(bytes, info, &partitions_summary) {
-            Ok(value) => value,
-            Err(error) => json!({
-                "available": false,
-                "error": error,
-            }),
+            Ok((root, filesystem)) => (root, filesystem),
+            Err(error) => (
+                json!({
+                    "available": false,
+                    "error": error,
+                }),
+                json!({
+                    "available": false,
+                    "entries": [],
+                    "entry_count": 0,
+                    "file_count": 0,
+                    "directory_count": 0,
+                    "truncated": true,
+                    "error": error,
+                }),
+            ),
         },
-        None => json!({
-            "available": false,
-            "error": "udf: logical volume descriptor is missing",
-        }),
+        None => {
+            let error = "udf: logical volume descriptor is missing";
+            (
+                json!({
+                    "available": false,
+                    "error": error,
+                }),
+                json!({
+                    "available": false,
+                    "entries": [],
+                    "entry_count": 0,
+                    "file_count": 0,
+                    "directory_count": 0,
+                    "truncated": true,
+                    "error": error,
+                }),
+            )
+        }
     };
 
     Ok(json!({
@@ -1712,6 +2441,7 @@ pub fn parse_udf(bytes: &[u8]) -> Result<Value, String> {
         "domain_identifier": domain_identifier,
         "implementation_identifier": implementation_identifier,
         "root": root,
+        "filesystem": filesystem,
         "truncated": vds_truncated,
     }))
 }

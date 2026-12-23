@@ -1301,6 +1301,27 @@ pub struct DecodedText {
     pub lossy: bool,
 }
 
+impl DecodedText {
+    /// Additive warning describing lossy decoding, suitable for report
+    /// warnings. `None` means every input byte was decoded faithfully.
+    pub fn lossy_warning(&self, side: &str) -> Option<String> {
+        self.lossy.then(|| {
+            format!(
+                "{side}: {} decoding was lossy; invalid byte sequences were replaced and comparison may be incomplete",
+                self.encoding
+            )
+        })
+    }
+}
+
+/// Decode bytes and return the additive lossiness warning alongside the
+/// decoded text. Existing callers can keep using [`decode_text`] unchanged.
+pub fn decode_text_with_warning(bytes: &[u8], side: &str) -> (DecodedText, Option<String>) {
+    let decoded = decode_text(bytes);
+    let warning = decoded.lossy_warning(side);
+    (decoded, warning)
+}
+
 /// Decode bytes using BOM detection, UTF-8, then statistical detection.
 /// This is what lets Windows/GBK/UTF-16 files compare as text rather than
 /// noise.

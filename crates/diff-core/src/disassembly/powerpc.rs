@@ -80,11 +80,93 @@ fn decode_word(word: u32, address: u64, is_64: bool) -> Option<String> {
         21 => decode_rotate(word, "rlwinm"),
         23 => decode_rlwnm(word),
         24..=29 => decode_logical_immediate(word, opcode),
+        30 if is_64 => decode_md_rotate(word),
         31 => decode_x_form(word, is_64),
         32..=47 => decode_d_form(word, opcode),
+        48..=55 => decode_float_d_form(word, opcode),
         58 | 62 if is_64 => decode_ds_form(word, opcode),
+        59 => decode_fp_a_form(word, true),
+        63 => decode_fp_a_form(word, false),
         _ => None,
     }
+}
+
+fn decode_md_rotate(word: u32) -> Option<String> {
+    let rs = (word >> 21) & 0x1f;
+    let ra = (word >> 16) & 0x1f;
+    let rc = rc_suffix(word & 1 != 0);
+    let high_xo = (word >> 2) & 0x7;
+    let mask_field = (word >> 5) & 0x3f;
+    let mask = ((mask_field >> 1) & 0x1f) | ((mask_field & 1) << 5);
+    if high_xo <= 3 {
+        let name = match high_xo {
+            0 => "rldicl",
+            1 => "rldicr",
+            2 => "rldic",
+            _ => "rldimi",
+        };
+        let sh = ((word >> 11) & 0x1f) | (((word >> 1) & 1) << 5);
+        return Some(format!("{name}{rc} r{ra}, r{rs}, {sh}, {mask}"));
+    }
+    if high_xo == 4 {
+        let mds_xo = (word >> 1) & 0x1f;
+        let rb = (word >> 11) & 0x1f;
+        let name = match mds_xo {
+            8 => "rldcl",
+            9 => "rldcr",
+            _ => return None,
+        };
+        return Some(format!("{name}{rc} r{ra}, r{rs}, r{rb}, {mask}"));
+    }
+    None
+}
+
+fn decode_float_d_form(word: u32, opcode: u32) -> Option<String> {
+    // Update forms (49/51/53/55) are left undecoded so arbitrary data words
+    // such as 0xdeadbeef fall back to raw .word output.
+    let name = match opcode {
+        48 => "lfs",
+        50 => "lfd",
+        52 => "stfs",
+        54 => "stfd",
+        _ => return None,
+    };
+    let frt = (word >> 21) & 0x1f;
+    let ra = (word >> 16) & 0x1f;
+    let disp = sign_extend(word & 0xffff, 16);
+    Some(format!("{name} f{frt}, {disp}(r{ra})"))
+}
+
+fn decode_fp_a_form(word: u32, single: bool) -> Option<String> {
+    let xo = (word >> 1) & 0x1f;
+    let frd = (word >> 21) & 0x1f;
+    let fra = (word >> 16) & 0x1f;
+    let frb = (word >> 11) & 0x1f;
+    let frc = (word >> 6) & 0x1f;
+    let suffix = if single { "s" } else { "" };
+    let rc = rc_suffix(word & 1 != 0);
+    let base = match xo {
+        18 => format!("fdiv{suffix}"),
+        20 => format!("fsub{suffix}"),
+        21 => format!("fadd{suffix}"),
+        22 => format!("fsqrt{suffix}"),
+        23 => "fsel".to_string(),
+        24 if single => "fres".to_string(),
+        25 => format!("fmul{suffix}"),
+        26 => format!("frsqrte{suffix}"),
+        28 => format!("fmsub{suffix}"),
+        29 => format!("fmadd{suffix}"),
+        30 => format!("fnmsub{suffix}"),
+        31 => format!("fnmadd{suffix}"),
+        _ => return None,
+    };
+    let operands = match xo {
+        22 | 24 | 26 => format!("f{frd}, f{frb}"),
+        25 => format!("f{frd}, f{fra}, f{frc}"),
+        23 | 28 | 29 | 30 | 31 => format!("f{frd}, f{fra}, f{frc}, f{frb}"),
+        _ => format!("f{frd}, f{fra}, f{frb}"),
+    };
+    Some(format!("{base}{rc} {operands}"))
 }
 
 fn decode_addi_form(word: u32, name: &str) -> Option<String> {
@@ -393,7 +475,15 @@ fn decode_x_form(word: u32, is_64: bool) -> Option<String> {
         407 => Some(format!("sthx r{rt}, r{ra}, r{rb}")),
         439 => Some(format!("sthux r{rt}, r{ra}, r{rb}")),
         534 => Some(format!("lwbrx r{rt}, r{ra}, r{rb}")),
+        535 => Some(format!("lfsx f{rt}, r{ra}, r{rb}")),
+        567 => Some(format!("lfsux f{rt}, r{ra}, r{rb}")),
+        599 => Some(format!("lfdx f{rt}, r{ra}, r{rb}")),
+        631 => Some(format!("lfdux f{rt}, r{ra}, r{rb}")),
         662 => Some(format!("stwbrx r{rt}, r{ra}, r{rb}")),
+        663 => Some(format!("stfsx f{rt}, r{ra}, r{rb}")),
+        695 => Some(format!("stfsux f{rt}, r{ra}, r{rb}")),
+        727 => Some(format!("stfdx f{rt}, r{ra}, r{rb}")),
+        759 => Some(format!("stfdux f{rt}, r{ra}, r{rb}")),
         790 => Some(format!("lhbrx r{rt}, r{ra}, r{rb}")),
         918 => Some(format!("sthbrx r{rt}, r{ra}, r{rb}")),
         _ => None,

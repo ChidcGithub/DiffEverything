@@ -2,6 +2,11 @@ use serde_json::{Map, Value, json};
 
 const MAGIC: u32 = 0xcafe_babe;
 const MAX_BOOTSTRAP_DEPTH: usize = 64;
+const MAX_ANNOTATION_DEPTH: usize = 32;
+const MAX_ANNOTATION_NODES: usize = 8192;
+const MAX_MODULE_ENTRIES: usize = 4096;
+const MAX_TYPE_PATH_LENGTH: usize = 256;
+const MAX_LOCAL_VARIABLE_TARGETS: usize = 4096;
 
 /// Parse a JVM `.class` file into a deterministic semantic model.
 ///
@@ -52,6 +57,8 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
         let attribute_count = reader.u16()?;
         let mut constant_value = None;
         let mut signature = None;
+        let mut annotations = Vec::new();
+        let mut type_annotations = Vec::new();
         for _ in 0..attribute_count {
             let (attribute_name, payload) = read_attribute(&mut reader, &constant_pool)?;
             match attribute_name.as_str() {
@@ -71,9 +78,43 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
                     ensure_exhausted(&attr, "Signature")?;
                     signature = Some(cp_utf8(&constant_pool, signature_index)?);
                 }
+                "RuntimeVisibleAnnotations" => {
+                    annotations.extend(parse_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_visible",
+                        "RuntimeVisibleAnnotations",
+                    )?);
+                }
+                "RuntimeInvisibleAnnotations" => {
+                    annotations.extend(parse_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_invisible",
+                        "RuntimeInvisibleAnnotations",
+                    )?);
+                }
+                "RuntimeVisibleTypeAnnotations" => {
+                    type_annotations.extend(parse_type_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_visible",
+                        "RuntimeVisibleTypeAnnotations",
+                    )?);
+                }
+                "RuntimeInvisibleTypeAnnotations" => {
+                    type_annotations.extend(parse_type_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_invisible",
+                        "RuntimeInvisibleTypeAnnotations",
+                    )?);
+                }
                 _ => {}
             }
         }
+        sort_json_values(&mut annotations);
+        sort_json_values(&mut type_annotations);
         let mut field = Map::new();
         field.insert("name".to_string(), Value::String(name));
         field.insert("descriptor".to_string(), Value::String(descriptor));
@@ -84,6 +125,7 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
         if let Some(signature) = signature {
             field.insert("signature".to_string(), Value::String(signature));
         }
+        insert_annotation_fields(&mut field, annotations, type_annotations);
         fields.push(Value::Object(field));
     }
 
@@ -101,6 +143,12 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
         let mut code = None;
         let mut exceptions = Vec::new();
         let mut signature = None;
+        let mut annotations = Vec::new();
+        let mut type_annotations = Vec::new();
+        let mut parameter_annotations: std::collections::BTreeMap<usize, Vec<Value>> =
+            std::collections::BTreeMap::new();
+        let mut annotation_default = None;
+        let mut method_parameters = None;
         for _ in 0..attribute_count {
             let (attribute_name, payload) = read_attribute(&mut reader, &constant_pool)?;
             match attribute_name.as_str() {
@@ -126,8 +174,92 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
                     ensure_exhausted(&attr, "Signature")?;
                     signature = Some(cp_utf8(&constant_pool, signature_index)?);
                 }
+                "RuntimeVisibleAnnotations" => {
+                    annotations.extend(parse_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_visible",
+                        "RuntimeVisibleAnnotations",
+                    )?);
+                }
+                "RuntimeInvisibleAnnotations" => {
+                    annotations.extend(parse_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_invisible",
+                        "RuntimeInvisibleAnnotations",
+                    )?);
+                }
+                "RuntimeVisibleTypeAnnotations" => {
+                    type_annotations.extend(parse_type_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_visible",
+                        "RuntimeVisibleTypeAnnotations",
+                    )?);
+                }
+                "RuntimeInvisibleTypeAnnotations" => {
+                    type_annotations.extend(parse_type_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_invisible",
+                        "RuntimeInvisibleTypeAnnotations",
+                    )?);
+                }
+                "RuntimeVisibleParameterAnnotations" => {
+                    let entries = parse_parameter_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_visible",
+                        "RuntimeVisibleParameterAnnotations",
+                    )?;
+                    merge_parameter_annotations(&mut parameter_annotations, entries);
+                }
+                "RuntimeInvisibleParameterAnnotations" => {
+                    let entries = parse_parameter_annotations_attribute(
+                        payload,
+                        &constant_pool,
+                        "runtime_invisible",
+                        "RuntimeInvisibleParameterAnnotations",
+                    )?;
+                    merge_parameter_annotations(&mut parameter_annotations, entries);
+                }
+                "AnnotationDefault" => {
+                    if annotation_default.is_some() {
+                        return Err("duplicate Java AnnotationDefault attribute".to_string());
+                    }
+                    let mut attr = Reader::new(payload);
+                    let mut nodes = 0usize;
+                    annotation_default = Some(parse_element_value(
+                        &mut attr,
+                        &constant_pool,
+                        0,
+                        &mut nodes,
+                    )?);
+                    ensure_exhausted(&attr, "AnnotationDefault")?;
+                }
+                "MethodParameters" => {
+                    if method_parameters.is_some() {
+                        return Err("duplicate Java MethodParameters attribute".to_string());
+                    }
+                    method_parameters = Some(parse_method_parameters(
+                        payload,
+                        &constant_pool,
+                        &descriptor,
+                    )?);
+                }
                 _ => {}
             }
+        }
+        sort_json_values(&mut annotations);
+        sort_json_values(&mut type_annotations);
+        let mut parameter_annotations_value = Vec::new();
+        for (parameter, mut entries) in parameter_annotations {
+            sort_json_values(&mut entries);
+            parameter_annotations_value.push(json!({
+                "parameter": parameter,
+                "annotations": entries,
+            }));
         }
         method_data.push(MethodData {
             access_flags: access,
@@ -136,6 +268,11 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
             code,
             exceptions,
             signature,
+            annotations,
+            type_annotations,
+            parameter_annotations: parameter_annotations_value,
+            annotation_default,
+            method_parameters,
         });
     }
 
@@ -148,6 +285,11 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
     let mut permitted_subclasses = None;
     let mut record_components = None;
     let mut bootstrap_methods = None;
+    let mut class_annotations = Vec::new();
+    let mut class_type_annotations = Vec::new();
+    let mut module_value = None;
+    let mut module_packages = None;
+    let mut module_main_class = None;
     for _ in 0..class_attribute_count {
         let (attribute_name, payload) = read_attribute(&mut reader, &constant_pool)?;
         match attribute_name.as_str() {
@@ -156,6 +298,59 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
                 let signature_index = attr.u16()?;
                 ensure_exhausted(&attr, "Signature")?;
                 class_signature = Some(cp_utf8(&constant_pool, signature_index)?);
+            }
+            "RuntimeVisibleAnnotations" => {
+                class_annotations.extend(parse_annotations_attribute(
+                    payload,
+                    &constant_pool,
+                    "runtime_visible",
+                    "RuntimeVisibleAnnotations",
+                )?);
+            }
+            "RuntimeInvisibleAnnotations" => {
+                class_annotations.extend(parse_annotations_attribute(
+                    payload,
+                    &constant_pool,
+                    "runtime_invisible",
+                    "RuntimeInvisibleAnnotations",
+                )?);
+            }
+            "RuntimeVisibleTypeAnnotations" => {
+                class_type_annotations.extend(parse_type_annotations_attribute(
+                    payload,
+                    &constant_pool,
+                    "runtime_visible",
+                    "RuntimeVisibleTypeAnnotations",
+                )?);
+            }
+            "RuntimeInvisibleTypeAnnotations" => {
+                class_type_annotations.extend(parse_type_annotations_attribute(
+                    payload,
+                    &constant_pool,
+                    "runtime_invisible",
+                    "RuntimeInvisibleTypeAnnotations",
+                )?);
+            }
+            "Module" => {
+                if module_value.is_some() {
+                    return Err("duplicate Java Module attribute".to_string());
+                }
+                module_value = Some(parse_module_attribute(payload, &constant_pool)?);
+            }
+            "ModulePackages" => {
+                if module_packages.is_some() {
+                    return Err("duplicate Java ModulePackages attribute".to_string());
+                }
+                module_packages = Some(parse_module_packages(payload, &constant_pool)?);
+            }
+            "ModuleMainClass" => {
+                if module_main_class.is_some() {
+                    return Err("duplicate Java ModuleMainClass attribute".to_string());
+                }
+                let mut attr = Reader::new(payload);
+                let main_index = attr.u16()?;
+                ensure_exhausted(&attr, "ModuleMainClass")?;
+                module_main_class = Some(class_name(&constant_pool, main_index)?);
             }
             "InnerClasses" => {
                 inner_classes = Some(parse_inner_classes(payload, &constant_pool)?);
@@ -253,13 +448,28 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
                         "catch_type": catch_type,
                     }));
                 }
-                json!({
-                    "size": code_data.bytecode.len(),
-                    "digest": format!("{:016x}", digest),
-                    "max_stack": code_data.max_stack,
-                    "max_locals": code_data.max_locals,
-                    "exception_table": exception_table,
-                })
+                let mut code_object = Map::new();
+                code_object.insert("size".to_string(), Value::from(code_data.bytecode.len()));
+                code_object.insert(
+                    "digest".to_string(),
+                    Value::String(format!("{:016x}", digest)),
+                );
+                code_object.insert("max_stack".to_string(), Value::from(code_data.max_stack));
+                code_object.insert("max_locals".to_string(), Value::from(code_data.max_locals));
+                code_object.insert("exception_table".to_string(), Value::Array(exception_table));
+                if !code_data.type_annotations.is_empty() {
+                    code_object.insert(
+                        "type_annotations_digest".to_string(),
+                        Value::String(canonical_digest(&Value::Array(
+                            code_data.type_annotations.clone(),
+                        ))),
+                    );
+                    code_object.insert(
+                        "type_annotations".to_string(),
+                        Value::Array(code_data.type_annotations.clone()),
+                    );
+                }
+                Value::Object(code_object)
             }
             None => Value::Null,
         };
@@ -276,6 +486,29 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
         }
         if let Some(signature) = method.signature {
             object.insert("signature".to_string(), Value::String(signature));
+        }
+        insert_annotation_fields(&mut object, method.annotations, method.type_annotations);
+        if !method.parameter_annotations.is_empty() {
+            object.insert(
+                "parameter_annotations_digest".to_string(),
+                Value::String(canonical_digest(&Value::Array(
+                    method.parameter_annotations.clone(),
+                ))),
+            );
+            object.insert(
+                "parameter_annotations".to_string(),
+                Value::Array(method.parameter_annotations),
+            );
+        }
+        if let Some(annotation_default) = method.annotation_default {
+            object.insert(
+                "annotation_default_digest".to_string(),
+                Value::String(canonical_digest(&annotation_default)),
+            );
+            object.insert("annotation_default".to_string(), annotation_default);
+        }
+        if let Some(method_parameters) = method.method_parameters {
+            object.insert("method_parameters".to_string(), method_parameters);
         }
         methods.push(Value::Object(object));
     }
@@ -347,6 +580,26 @@ pub fn parse_class(bytes: &[u8]) -> Result<Value, String> {
         root.insert(
             "bootstrap_methods".to_string(),
             Value::Array(bootstrap_values),
+        );
+    }
+    sort_json_values(&mut class_annotations);
+    sort_json_values(&mut class_type_annotations);
+    insert_annotation_fields(&mut root, class_annotations, class_type_annotations);
+    if let Some(module_value) = module_value {
+        root.insert("module".to_string(), module_value);
+    }
+    if let Some(module_packages) = module_packages {
+        let package_values: Vec<Value> = module_packages.into_iter().map(Value::String).collect();
+        root.insert(
+            "module_packages_digest".to_string(),
+            Value::String(canonical_digest(&Value::Array(package_values.clone()))),
+        );
+        root.insert("module_packages".to_string(), Value::Array(package_values));
+    }
+    if let Some(module_main_class) = module_main_class {
+        root.insert(
+            "module_main_class".to_string(),
+            Value::String(module_main_class),
         );
     }
     Ok(Value::Object(root))
@@ -540,6 +793,696 @@ fn validate_constant_pool(pool: &[Option<CpEntry>]) -> Result<(), String> {
     Ok(())
 }
 
+fn canonical_digest(value: &Value) -> String {
+    let serialized = serde_json::to_string(value).unwrap_or_default();
+    format!("{:016x}", fnv1a64(serialized.as_bytes()))
+}
+
+fn insert_annotation_fields(
+    map: &mut Map<String, Value>,
+    annotations: Vec<Value>,
+    type_annotations: Vec<Value>,
+) {
+    if !annotations.is_empty() {
+        map.insert(
+            "annotations_digest".to_string(),
+            Value::String(canonical_digest(&Value::Array(annotations.clone()))),
+        );
+        map.insert("annotations".to_string(), Value::Array(annotations));
+    }
+    if !type_annotations.is_empty() {
+        map.insert(
+            "type_annotations_digest".to_string(),
+            Value::String(canonical_digest(&Value::Array(type_annotations.clone()))),
+        );
+        map.insert(
+            "type_annotations".to_string(),
+            Value::Array(type_annotations),
+        );
+    }
+}
+
+fn descriptor_class_name(descriptor: &str) -> Option<String> {
+    let inner = descriptor.strip_prefix('L')?.strip_suffix(';')?;
+    if inner.is_empty() || inner.contains('.') || inner.contains('[') || inner.contains(';') {
+        return None;
+    }
+    Some(inner.replace('/', "."))
+}
+
+fn parse_annotations_attribute(
+    payload: &[u8],
+    pool: &[Option<CpEntry>],
+    visibility: &str,
+    attribute: &str,
+) -> Result<Vec<Value>, String> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u16()? as usize;
+    if count > MAX_ANNOTATION_NODES {
+        return Err(format!("Java {attribute} annotation limit exceeded"));
+    }
+    let mut nodes = 0usize;
+    let mut annotations = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut object = match parse_annotation(&mut reader, pool, 0, &mut nodes)? {
+            Value::Object(object) => object,
+            _ => return Err("internal Java annotation shape error".to_string()),
+        };
+        object.insert(
+            "visibility".to_string(),
+            Value::String(visibility.to_string()),
+        );
+        annotations.push(Value::Object(object));
+    }
+    ensure_exhausted(&reader, attribute)?;
+    sort_json_values(&mut annotations);
+    Ok(annotations)
+}
+
+fn parse_annotation(
+    reader: &mut Reader<'_>,
+    pool: &[Option<CpEntry>],
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<Value, String> {
+    if depth > MAX_ANNOTATION_DEPTH {
+        return Err("Java annotation nesting too deep".to_string());
+    }
+    *nodes = nodes
+        .checked_add(1)
+        .ok_or_else(|| "Java annotation node count overflow".to_string())?;
+    if *nodes > MAX_ANNOTATION_NODES {
+        return Err("Java annotation limit exceeded".to_string());
+    }
+    let type_index = reader.u16()?;
+    let descriptor = cp_utf8(pool, type_index)?;
+    validate_field_descriptor(&descriptor)?;
+    let type_name = descriptor_class_name(&descriptor)
+        .ok_or_else(|| "invalid Java annotation type descriptor".to_string())?;
+    let pair_count = reader.u16()? as usize;
+    if pair_count > MAX_ANNOTATION_NODES {
+        return Err("Java annotation element limit exceeded".to_string());
+    }
+    let mut elements = Vec::with_capacity(pair_count.min(MAX_ANNOTATION_NODES));
+    for _ in 0..pair_count {
+        *nodes = nodes
+            .checked_add(1)
+            .ok_or_else(|| "Java annotation node count overflow".to_string())?;
+        if *nodes > MAX_ANNOTATION_NODES {
+            return Err("Java annotation limit exceeded".to_string());
+        }
+        let name = cp_utf8(pool, reader.u16()?)?;
+        if name.is_empty() {
+            return Err("empty Java annotation element name".to_string());
+        }
+        let value = parse_element_value(reader, pool, depth + 1, nodes)?;
+        elements.push(json!({"name": name, "value": value}));
+    }
+    elements.sort_by(|left, right| {
+        left["name"]
+            .as_str()
+            .cmp(&right["name"].as_str())
+            .then_with(|| {
+                serde_json::to_string(left)
+                    .unwrap_or_default()
+                    .cmp(&serde_json::to_string(right).unwrap_or_default())
+            })
+    });
+    Ok(json!({
+        "type": type_name,
+        "descriptor": descriptor,
+        "elements": elements,
+    }))
+}
+
+fn parse_element_value(
+    reader: &mut Reader<'_>,
+    pool: &[Option<CpEntry>],
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<Value, String> {
+    if depth > MAX_ANNOTATION_DEPTH {
+        return Err("Java annotation nesting too deep".to_string());
+    }
+    *nodes = nodes
+        .checked_add(1)
+        .ok_or_else(|| "Java annotation node count overflow".to_string())?;
+    if *nodes > MAX_ANNOTATION_NODES {
+        return Err("Java annotation limit exceeded".to_string());
+    }
+    let tag = reader.u8()?;
+    match tag {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => {
+            let value_index = reader.u16()?;
+            annotation_constant_value(pool, value_index, tag)
+        }
+        b's' => {
+            let value_index = reader.u16()?;
+            let text = cp_utf8(pool, value_index)?;
+            Ok(json!({"tag": "s", "value": text}))
+        }
+        b'e' => {
+            let type_index = reader.u16()?;
+            let descriptor = cp_utf8(pool, type_index)?;
+            validate_field_descriptor(&descriptor)?;
+            let type_name = descriptor_class_name(&descriptor)
+                .ok_or_else(|| "invalid Java annotation enum descriptor".to_string())?;
+            let const_name = cp_utf8(pool, reader.u16()?)?;
+            if const_name.is_empty() {
+                return Err("empty Java annotation enum constant name".to_string());
+            }
+            Ok(json!({
+                "tag": "e",
+                "type": type_name,
+                "descriptor": descriptor,
+                "name": const_name,
+            }))
+        }
+        b'c' => {
+            let descriptor = cp_utf8(pool, reader.u16()?)?;
+            if descriptor != "V" {
+                validate_field_descriptor(&descriptor)?;
+            }
+            Ok(json!({"tag": "c", "descriptor": descriptor}))
+        }
+        b'@' => {
+            let annotation = parse_annotation(reader, pool, depth + 1, nodes)?;
+            Ok(json!({"tag": "@", "annotation": annotation}))
+        }
+        b'[' => {
+            let count = reader.u16()? as usize;
+            if count > MAX_ANNOTATION_NODES {
+                return Err("Java annotation array limit exceeded".to_string());
+            }
+            let mut values = Vec::with_capacity(count.min(MAX_ANNOTATION_NODES));
+            for _ in 0..count {
+                values.push(parse_element_value(reader, pool, depth + 1, nodes)?);
+            }
+            Ok(json!({"tag": "[", "values": values}))
+        }
+        other => Err(format!("invalid Java annotation element tag 0x{other:02x}")),
+    }
+}
+
+fn annotation_constant_value(
+    pool: &[Option<CpEntry>],
+    index: u16,
+    tag: u8,
+) -> Result<Value, String> {
+    let entry = cp_entry(pool, index)?;
+    let tag_text = char::from(tag).to_string();
+    match tag {
+        b'B' | b'C' | b'I' | b'S' | b'Z' => match entry {
+            CpEntry::Integer(value) => {
+                let value = *value;
+                let valid = match tag {
+                    b'B' => (-128..=127).contains(&value),
+                    b'C' => (0..=0xffff).contains(&value),
+                    b'S' => (-32768..=32767).contains(&value),
+                    b'Z' => value == 0 || value == 1,
+                    _ => true,
+                };
+                if !valid {
+                    return Err(format!(
+                        "invalid Java annotation constant #{index} for tag {tag_text}"
+                    ));
+                }
+                Ok(json!({"tag": tag_text, "value": value}))
+            }
+            _ => Err(format!(
+                "invalid Java annotation constant #{index} for tag {tag_text}"
+            )),
+        },
+        b'J' => match entry {
+            CpEntry::Long(value) => Ok(json!({"tag": "J", "value": value})),
+            _ => Err(format!("invalid Java annotation long constant #{index}")),
+        },
+        b'F' => match entry {
+            CpEntry::Float(bits) => Ok(json!({"tag": "F", "bits": format!("{bits:08x}")})),
+            _ => Err(format!("invalid Java annotation float constant #{index}")),
+        },
+        b'D' => match entry {
+            CpEntry::Double(bits) => Ok(json!({"tag": "D", "bits": format!("{bits:016x}")})),
+            _ => Err(format!("invalid Java annotation double constant #{index}")),
+        },
+        _ => Err(format!("invalid Java annotation tag {tag_text}")),
+    }
+}
+
+fn parse_type_annotations_attribute(
+    payload: &[u8],
+    pool: &[Option<CpEntry>],
+    visibility: &str,
+    attribute: &str,
+) -> Result<Vec<Value>, String> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u16()? as usize;
+    if count > MAX_ANNOTATION_NODES {
+        return Err(format!("Java {attribute} annotation limit exceeded"));
+    }
+    let mut nodes = 0usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let target_type = reader.u8()?;
+        let (target_name, target) = parse_type_annotation_target(&mut reader, target_type)?;
+        let path_length = reader.u8()? as usize;
+        if path_length > MAX_TYPE_PATH_LENGTH {
+            return Err("Java type annotation path too long".to_string());
+        }
+        let mut type_path = Vec::with_capacity(path_length);
+        for _ in 0..path_length {
+            let kind = reader.u8()?;
+            let argument_index = reader.u8()?;
+            let kind_name = match kind {
+                0 => "array",
+                1 => "inner_type",
+                2 => "wildcard_bound",
+                3 => "type_argument",
+                _ => return Err("invalid Java type annotation path kind".to_string()),
+            };
+            if kind != 3 && argument_index != 0 {
+                return Err("invalid Java type annotation path argument index".to_string());
+            }
+            type_path.push(json!({
+                "kind": kind_name,
+                "argument_index": argument_index,
+            }));
+        }
+        let mut object = match parse_annotation(&mut reader, pool, 0, &mut nodes)? {
+            Value::Object(object) => object,
+            _ => return Err("internal Java annotation shape error".to_string()),
+        };
+        object.insert(
+            "visibility".to_string(),
+            Value::String(visibility.to_string()),
+        );
+        object.insert("target_type".to_string(), Value::from(target_type));
+        object.insert(
+            "target_type_name".to_string(),
+            Value::String(target_name.to_string()),
+        );
+        object.insert("target".to_string(), target);
+        object.insert("type_path".to_string(), Value::Array(type_path));
+        entries.push(Value::Object(object));
+    }
+    ensure_exhausted(&reader, attribute)?;
+    sort_json_values(&mut entries);
+    Ok(entries)
+}
+
+fn parse_type_annotation_target(
+    reader: &mut Reader<'_>,
+    target_type: u8,
+) -> Result<(&'static str, Value), String> {
+    match target_type {
+        0x00 => {
+            let index = reader.u8()?;
+            Ok(("type_parameter", json!({"type_parameter_index": index})))
+        }
+        0x01 => {
+            let type_parameter_index = reader.u8()?;
+            let bound_index = reader.u8()?;
+            Ok((
+                "type_parameter_bound",
+                json!({
+                    "type_parameter_index": type_parameter_index,
+                    "bound_index": bound_index,
+                }),
+            ))
+        }
+        0x10 => {
+            let index = reader.u16()?;
+            Ok(("supertype", json!({"supertype_index": index})))
+        }
+        0x11 => {
+            let index = reader.u8()?;
+            Ok((
+                "type_parameter_method",
+                json!({"type_parameter_index": index}),
+            ))
+        }
+        0x12 => {
+            let type_parameter_index = reader.u8()?;
+            let bound_index = reader.u8()?;
+            Ok((
+                "type_parameter_bound_method",
+                json!({
+                    "type_parameter_index": type_parameter_index,
+                    "bound_index": bound_index,
+                }),
+            ))
+        }
+        0x13 => Ok(("field", json!({}))),
+        0x14 => Ok(("method_return", json!({}))),
+        0x15 => Ok(("method_receiver", json!({}))),
+        0x16 => {
+            let index = reader.u8()?;
+            Ok(("formal_parameter", json!({"formal_parameter_index": index})))
+        }
+        0x17 => {
+            let index = reader.u16()?;
+            Ok(("throws", json!({"throws_type_index": index})))
+        }
+        0x40 | 0x41 => {
+            let name = if target_type == 0x40 {
+                "local_variable"
+            } else {
+                "resource_variable"
+            };
+            let count = reader.u16()? as usize;
+            if count > MAX_LOCAL_VARIABLE_TARGETS {
+                return Err("Java type annotation local variable table limit exceeded".to_string());
+            }
+            let mut table = Vec::with_capacity(count);
+            for _ in 0..count {
+                let start_pc = reader.u16()?;
+                let length = reader.u16()?;
+                let index = reader.u16()?;
+                table.push(json!({
+                    "start_pc": start_pc,
+                    "length": length,
+                    "index": index,
+                }));
+            }
+            Ok((name, json!({"table": table})))
+        }
+        0x42 => {
+            let index = reader.u16()?;
+            Ok(("catch", json!({"exception_table_index": index})))
+        }
+        0x43..=0x46 => {
+            let name = match target_type {
+                0x43 => "instanceof",
+                0x44 => "new",
+                0x45 => "constructor_reference",
+                _ => "method_reference",
+            };
+            let offset = reader.u16()?;
+            Ok((name, json!({"offset": offset})))
+        }
+        0x47..=0x4b => {
+            let name = match target_type {
+                0x47 => "cast",
+                0x48 => "constructor_invocation_type_argument",
+                0x49 => "method_invocation_type_argument",
+                0x4a => "constructor_reference_type_argument",
+                _ => "method_reference_type_argument",
+            };
+            let offset = reader.u16()?;
+            let type_argument_index = reader.u8()?;
+            Ok((
+                name,
+                json!({
+                    "offset": offset,
+                    "type_argument_index": type_argument_index,
+                }),
+            ))
+        }
+        other => Err(format!(
+            "invalid Java type annotation target type 0x{other:02x}"
+        )),
+    }
+}
+
+fn parse_parameter_annotations_attribute(
+    payload: &[u8],
+    pool: &[Option<CpEntry>],
+    visibility: &str,
+    attribute: &str,
+) -> Result<Vec<(usize, Vec<Value>)>, String> {
+    let mut reader = Reader::new(payload);
+    let parameter_count = reader.u8()? as usize;
+    let mut nodes = 0usize;
+    let mut parameters = Vec::with_capacity(parameter_count);
+    for parameter in 0..parameter_count {
+        let annotation_count = reader.u16()? as usize;
+        if annotation_count > MAX_ANNOTATION_NODES {
+            return Err(format!("Java {attribute} annotation limit exceeded"));
+        }
+        let mut annotations = Vec::with_capacity(annotation_count.min(MAX_ANNOTATION_NODES));
+        for _ in 0..annotation_count {
+            let mut object = match parse_annotation(&mut reader, pool, 0, &mut nodes)? {
+                Value::Object(object) => object,
+                _ => return Err("internal Java annotation shape error".to_string()),
+            };
+            object.insert(
+                "visibility".to_string(),
+                Value::String(visibility.to_string()),
+            );
+            annotations.push(Value::Object(object));
+        }
+        sort_json_values(&mut annotations);
+        parameters.push((parameter, annotations));
+    }
+    ensure_exhausted(&reader, attribute)?;
+    Ok(parameters)
+}
+
+fn merge_parameter_annotations(
+    target: &mut std::collections::BTreeMap<usize, Vec<Value>>,
+    entries: Vec<(usize, Vec<Value>)>,
+) {
+    for (parameter, annotations) in entries {
+        target.entry(parameter).or_default().extend(annotations);
+    }
+}
+
+fn parse_method_parameters(
+    payload: &[u8],
+    pool: &[Option<CpEntry>],
+    descriptor: &str,
+) -> Result<Value, String> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u8()? as usize;
+    let mut parameters = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name_index = reader.u16()?;
+        let name = if name_index == 0 {
+            Value::Null
+        } else {
+            let name = cp_utf8(pool, name_index)?;
+            if name.is_empty() {
+                return Err("empty Java MethodParameters name".to_string());
+            }
+            Value::String(name)
+        };
+        let access_flags = reader.u16()?;
+        parameters.push(json!({
+            "name": name,
+            "access_flags": access_flags,
+            "final": access_flags & 0x0010 != 0,
+            "synthetic": access_flags & 0x1000 != 0,
+            "mandated": access_flags & 0x8000 != 0,
+        }));
+    }
+    ensure_exhausted(&reader, "MethodParameters")?;
+    let expected = method_descriptor_parameter_count(descriptor);
+    let mut object = Map::new();
+    object.insert("count".to_string(), Value::from(count));
+    object.insert(
+        "matches_descriptor".to_string(),
+        Value::Bool(count == expected),
+    );
+    object.insert("parameters".to_string(), Value::Array(parameters));
+    let digest = canonical_digest(&Value::Object(object.clone()));
+    object.insert("digest".to_string(), Value::String(digest));
+    Ok(Value::Object(object))
+}
+
+fn method_descriptor_parameter_count(descriptor: &str) -> usize {
+    let bytes = descriptor.as_bytes();
+    let mut position = 1usize;
+    let mut count = 0usize;
+    while position < bytes.len() && bytes.get(position) != Some(&b')') {
+        match parse_field_type(bytes, position) {
+            Ok(next) => {
+                position = next;
+                count = count.saturating_add(1);
+            }
+            Err(_) => break,
+        }
+    }
+    count
+}
+
+fn cp_module_name(pool: &[Option<CpEntry>], index: u16) -> Result<String, String> {
+    match cp_entry(pool, index)? {
+        CpEntry::Module { name_index } => {
+            let name = cp_utf8(pool, *name_index)?;
+            if name.is_empty() {
+                return Err(format!("invalid Java Module constant #{index}"));
+            }
+            Ok(name)
+        }
+        _ => Err(format!("invalid Java Module constant #{index}")),
+    }
+}
+
+fn cp_package_name(pool: &[Option<CpEntry>], index: u16) -> Result<String, String> {
+    match cp_entry(pool, index)? {
+        CpEntry::Package { name_index } => {
+            let name = cp_utf8(pool, *name_index)?;
+            if name.is_empty() {
+                return Err(format!("invalid Java Package constant #{index}"));
+            }
+            Ok(name.replace('/', "."))
+        }
+        _ => Err(format!("invalid Java Package constant #{index}")),
+    }
+}
+
+fn parse_module_attribute(payload: &[u8], pool: &[Option<CpEntry>]) -> Result<Value, String> {
+    let mut reader = Reader::new(payload);
+    let name = cp_module_name(pool, reader.u16()?)?;
+    let flags = reader.u16()?;
+    let version_index = reader.u16()?;
+    let version = if version_index == 0 {
+        Value::Null
+    } else {
+        Value::String(cp_utf8(pool, version_index)?)
+    };
+    let requires_count = reader.u16()? as usize;
+    if requires_count > MAX_MODULE_ENTRIES {
+        return Err("Java Module requires limit exceeded".to_string());
+    }
+    let mut requires = Vec::with_capacity(requires_count);
+    for _ in 0..requires_count {
+        let module = cp_module_name(pool, reader.u16()?)?;
+        let requires_flags = reader.u16()?;
+        let requires_version_index = reader.u16()?;
+        let requires_version = if requires_version_index == 0 {
+            Value::Null
+        } else {
+            Value::String(cp_utf8(pool, requires_version_index)?)
+        };
+        requires.push(json!({
+            "module": module,
+            "flags": requires_flags,
+            "transitive": requires_flags & 0x0020 != 0,
+            "static": requires_flags & 0x0040 != 0,
+            "synthetic": requires_flags & 0x1000 != 0,
+            "mandated": requires_flags & 0x8000 != 0,
+            "version": requires_version,
+        }));
+    }
+    let exports_count = reader.u16()? as usize;
+    if exports_count > MAX_MODULE_ENTRIES {
+        return Err("Java Module exports limit exceeded".to_string());
+    }
+    let mut exports = Vec::with_capacity(exports_count);
+    for _ in 0..exports_count {
+        let package = cp_package_name(pool, reader.u16()?)?;
+        let exports_flags = reader.u16()?;
+        let to_count = reader.u16()? as usize;
+        if to_count > MAX_MODULE_ENTRIES {
+            return Err("Java Module exports target limit exceeded".to_string());
+        }
+        let mut to = Vec::with_capacity(to_count);
+        for _ in 0..to_count {
+            to.push(Value::String(class_name(pool, reader.u16()?)?));
+        }
+        sort_json_values(&mut to);
+        exports.push(json!({
+            "package": package,
+            "flags": exports_flags,
+            "synthetic": exports_flags & 0x1000 != 0,
+            "mandated": exports_flags & 0x8000 != 0,
+            "to": to,
+        }));
+    }
+    let opens_count = reader.u16()? as usize;
+    if opens_count > MAX_MODULE_ENTRIES {
+        return Err("Java Module opens limit exceeded".to_string());
+    }
+    let mut opens = Vec::with_capacity(opens_count);
+    for _ in 0..opens_count {
+        let package = cp_package_name(pool, reader.u16()?)?;
+        let opens_flags = reader.u16()?;
+        let to_count = reader.u16()? as usize;
+        if to_count > MAX_MODULE_ENTRIES {
+            return Err("Java Module opens target limit exceeded".to_string());
+        }
+        let mut to = Vec::with_capacity(to_count);
+        for _ in 0..to_count {
+            to.push(Value::String(class_name(pool, reader.u16()?)?));
+        }
+        sort_json_values(&mut to);
+        opens.push(json!({
+            "package": package,
+            "flags": opens_flags,
+            "synthetic": opens_flags & 0x1000 != 0,
+            "mandated": opens_flags & 0x8000 != 0,
+            "to": to,
+        }));
+    }
+    let uses_count = reader.u16()? as usize;
+    if uses_count > MAX_MODULE_ENTRIES {
+        return Err("Java Module uses limit exceeded".to_string());
+    }
+    let mut uses = Vec::with_capacity(uses_count);
+    for _ in 0..uses_count {
+        uses.push(Value::String(class_name(pool, reader.u16()?)?));
+    }
+    sort_json_values(&mut uses);
+    let provides_count = reader.u16()? as usize;
+    if provides_count > MAX_MODULE_ENTRIES {
+        return Err("Java Module provides limit exceeded".to_string());
+    }
+    let mut provides = Vec::with_capacity(provides_count);
+    for _ in 0..provides_count {
+        let service = class_name(pool, reader.u16()?)?;
+        let with_count = reader.u16()? as usize;
+        if with_count > MAX_MODULE_ENTRIES {
+            return Err("Java Module provides implementation limit exceeded".to_string());
+        }
+        let mut providers = Vec::with_capacity(with_count);
+        for _ in 0..with_count {
+            providers.push(Value::String(class_name(pool, reader.u16()?)?));
+        }
+        sort_json_values(&mut providers);
+        provides.push(json!({
+            "service": service,
+            "with": providers,
+        }));
+    }
+    ensure_exhausted(&reader, "Module")?;
+    sort_json_values(&mut requires);
+    sort_json_values(&mut exports);
+    sort_json_values(&mut opens);
+    sort_json_values(&mut provides);
+    let mut object = Map::new();
+    object.insert("name".to_string(), Value::String(name));
+    object.insert("flags".to_string(), Value::from(flags));
+    object.insert("open".to_string(), Value::Bool(flags & 0x0020 != 0));
+    object.insert("synthetic".to_string(), Value::Bool(flags & 0x1000 != 0));
+    object.insert("mandated".to_string(), Value::Bool(flags & 0x8000 != 0));
+    object.insert("version".to_string(), version);
+    object.insert("requires".to_string(), Value::Array(requires));
+    object.insert("exports".to_string(), Value::Array(exports));
+    object.insert("opens".to_string(), Value::Array(opens));
+    object.insert("uses".to_string(), Value::Array(uses));
+    object.insert("provides".to_string(), Value::Array(provides));
+    let digest = canonical_digest(&Value::Object(object.clone()));
+    object.insert("digest".to_string(), Value::String(digest));
+    Ok(Value::Object(object))
+}
+
+fn parse_module_packages(payload: &[u8], pool: &[Option<CpEntry>]) -> Result<Vec<String>, String> {
+    let mut reader = Reader::new(payload);
+    let count = reader.u16()? as usize;
+    if count > MAX_MODULE_ENTRIES {
+        return Err("Java ModulePackages limit exceeded".to_string());
+    }
+    let mut packages = Vec::with_capacity(count);
+    for _ in 0..count {
+        packages.push(cp_package_name(pool, reader.u16()?)?);
+    }
+    ensure_exhausted(&reader, "ModulePackages")?;
+    packages.sort();
+    packages.dedup();
+    Ok(packages)
+}
+
 fn parse_code_attribute(
     payload: &[u8],
     constant_pool: &[Option<CpEntry>],
@@ -576,15 +1519,37 @@ fn parse_code_attribute(
         });
     }
     let nested_attribute_count = reader.u16()?;
+    let mut type_annotations = Vec::new();
     for _ in 0..nested_attribute_count {
-        read_attribute(&mut reader, constant_pool)?;
+        let (attribute_name, payload) = read_attribute(&mut reader, constant_pool)?;
+        match attribute_name.as_str() {
+            "RuntimeVisibleTypeAnnotations" => {
+                type_annotations.extend(parse_type_annotations_attribute(
+                    payload,
+                    constant_pool,
+                    "runtime_visible",
+                    "RuntimeVisibleTypeAnnotations",
+                )?);
+            }
+            "RuntimeInvisibleTypeAnnotations" => {
+                type_annotations.extend(parse_type_annotations_attribute(
+                    payload,
+                    constant_pool,
+                    "runtime_invisible",
+                    "RuntimeInvisibleTypeAnnotations",
+                )?);
+            }
+            _ => {}
+        }
     }
     ensure_exhausted(&reader, "Code")?;
+    sort_json_values(&mut type_annotations);
     Ok(CodeData {
         max_stack,
         max_locals,
         bytecode,
         exception_table,
+        type_annotations,
     })
 }
 
@@ -1578,6 +2543,11 @@ struct MethodData {
     code: Option<CodeData>,
     exceptions: Vec<String>,
     signature: Option<String>,
+    annotations: Vec<Value>,
+    type_annotations: Vec<Value>,
+    parameter_annotations: Vec<Value>,
+    annotation_default: Option<Value>,
+    method_parameters: Option<Value>,
 }
 
 struct CodeData {
@@ -1585,6 +2555,7 @@ struct CodeData {
     max_locals: u16,
     bytecode: Vec<u8>,
     exception_table: Vec<RawExceptionEntry>,
+    type_annotations: Vec<Value>,
 }
 
 struct RawExceptionEntry {

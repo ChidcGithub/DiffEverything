@@ -1816,3 +1816,911 @@ fn oversized_pptx_media_marks_the_presentation_incomplete() {
     .unwrap();
     assert!(diff.input_truncated, "{diff:?}");
 }
+
+fn docx_with_resources(link: &str, accent: &str, bold: bool) -> Vec<u8> {
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="ListBullet"/></w:pPr><w:r><w:t>Bullet item</w:t></w:r></w:p>
+    <w:p><w:hyperlink r:id="rIdLink"><w:r><w:t>Example</w:t></w:r></w:hyperlink></w:p>
+    <w:sectPr>
+      <w:headerReference w:type="default" r:id="rIdHeader"/>
+      <w:footerReference w:type="first" r:id="rIdFooter"/>
+      <w:pgSz w:w="12240" w:h="15840"/>
+    </w:sectPr>
+  </w:body>
+</w:document>"#;
+    let bold_xml = if bold { "<w:b/>" } else { "" };
+    let styles = format!(
+        r#"<?xml version="1.0"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>
+    <w:pPr><w:spacing w:before="240"/><w:outlineLvl w:val="0"/></w:pPr>
+    <w:rPr>{bold_xml}<w:color w:themeColor="accent1"/><w:rFonts w:asciiTheme="minorHAnsi"/><w:sz w:val="32"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="ListBullet">
+    <w:name w:val="List Bullet"/><w:basedOn w:val="Normal"/>
+    <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+  </w:style>
+</w:styles>"#
+    );
+    let theme = format!(
+        r#"<?xml version="1.0"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Test">
+  <a:themeElements>
+    <a:clrScheme name="Test">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:accent1><a:srgbClr val="{accent}"/></a:accent1>
+    </a:clrScheme>
+    <a:fontScheme name="Test">
+      <a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>"#
+    );
+    let numbering = r#"<?xml version="1.0"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>"#;
+    let relationships = format!(
+        r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+  <Relationship Id="rIdHeader" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rIdFooter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+  <Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="{link}" TargetMode="External"/>
+</Relationships>"#
+    );
+    let header = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Header text</w:t></w:r></w:p></w:hdr>"#;
+    let footer = r#"<?xml version="1.0"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Footer text</w:t></w:r></w:p></w:ftr>"#;
+    build_zip(&[
+        ("word/document.xml", document),
+        ("word/styles.xml", styles.as_str()),
+        ("word/theme/theme1.xml", theme.as_str()),
+        ("word/numbering.xml", numbering),
+        ("word/_rels/document.xml.rels", relationships.as_str()),
+        ("word/header1.xml", header),
+        ("word/footer1.xml", footer),
+    ])
+}
+
+#[test]
+fn docx_resolves_styles_theme_numbering_hyperlinks_and_sections() {
+    let bytes = docx_with_resources("https://old.example", "4472C4", true);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_docx(&package, 100, 100).unwrap();
+    let title = parsed
+        .blocks
+        .iter()
+        .find(|block| block.text == "Title")
+        .expect("title block");
+    assert_eq!(title.kind, "heading");
+    let title_style = title.style.as_deref().unwrap_or("");
+    for expected in [
+        "style=Heading1",
+        "style-name:heading 1",
+        "outline-level:0",
+        "style-format:",
+        "spacing-before:240",
+        "b",
+        "color:4472C4",
+        "theme-color:accent1=4472C4",
+        "font:Calibri",
+        "theme-font:asciiTheme=Calibri",
+        "sz:16.00pt",
+    ] {
+        assert!(
+            title_style.contains(expected),
+            "missing {expected} in {title_style}"
+        );
+    }
+
+    let bullet = parsed
+        .blocks
+        .iter()
+        .find(|block| block.text == "Bullet item")
+        .expect("bullet block");
+    assert_eq!(bullet.kind, "list-item");
+    let bullet_style = bullet.style.as_deref().unwrap_or("");
+    for expected in [
+        "num-id:1",
+        "list-level:0",
+        "numbering-format:bullet",
+        "numbering-text:•",
+        "numbering-start:1",
+    ] {
+        assert!(
+            bullet_style.contains(expected),
+            "missing {expected} in {bullet_style}"
+        );
+    }
+
+    let example = parsed
+        .blocks
+        .iter()
+        .find(|block| block.text == "Example")
+        .expect("hyperlink block");
+    assert!(
+        example
+            .style
+            .as_deref()
+            .unwrap_or("")
+            .contains("link:https://old.example"),
+        "{:?}",
+        example.style
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("style/Heading1/name")
+            .map(String::as_str),
+        Some("heading 1")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("style/Heading1/outline-level")
+            .map(String::as_str),
+        Some("0")
+    );
+    let heading_format = parsed
+        .metadata
+        .get("style/Heading1/format")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        heading_format.contains("spacing-before:240"),
+        "{heading_format}"
+    );
+    assert!(heading_format.contains("b"), "{heading_format}");
+    assert!(heading_format.contains("font:Calibri"), "{heading_format}");
+    assert_eq!(
+        parsed.metadata.get("theme/font/minor").map(String::as_str),
+        Some("Calibri")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("theme/color/accent1")
+            .map(String::as_str),
+        Some("4472C4")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("numbering/1/0/format")
+            .map(String::as_str),
+        Some("bullet")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("numbering/1/0/text")
+            .map(String::as_str),
+        Some("•")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("section[1]/header/default")
+            .map(String::as_str),
+        Some("word/header1.xml")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("section[1]/footer/first")
+            .map(String::as_str),
+        Some("word/footer1.xml")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("section[1]/page-size")
+            .map(String::as_str),
+        Some("12240x15840")
+    );
+    assert_eq!(
+        parsed
+            .metadata
+            .get("hyperlink[1]/target")
+            .map(String::as_str),
+        Some("https://old.example")
+    );
+    assert_eq!(
+        parsed.metadata.get("hyperlink[1]/text").map(String::as_str),
+        Some("Example")
+    );
+    assert!(
+        parsed
+            .blocks
+            .iter()
+            .any(|block| block.path == "header[1]/p[1]" && block.text == "Header text"),
+        "{:?}",
+        parsed.blocks
+    );
+    assert!(
+        parsed
+            .blocks
+            .iter()
+            .any(|block| block.path == "footer[1]/p[1]" && block.text == "Footer text"),
+        "{:?}",
+        parsed.blocks
+    );
+
+    let right_bytes = docx_with_resources("https://new.example", "ED7D31", false);
+    let diff = compare_docx_documents(&bytes, &right_bytes, 100, 100).unwrap();
+    for path in [
+        "metadata/hyperlink[1]/target",
+        "metadata/theme/color/accent1",
+        "metadata/style/Heading1/format",
+    ] {
+        assert!(
+            diff.metadata.iter().any(|field| field.path == path),
+            "missing {path} in {:?}",
+            diff.metadata
+        );
+    }
+    let example_change = diff
+        .blocks
+        .iter()
+        .find(|block| block.right.as_deref() == Some("Example"))
+        .expect("hyperlink style change");
+    let style = example_change.style.as_ref().expect("link style change");
+    assert!(
+        style
+            .right
+            .as_deref()
+            .unwrap_or("")
+            .contains("link:https://new.example"),
+        "{style:?}"
+    );
+}
+
+#[test]
+fn docx_rejects_malformed_xml_and_caps_sections() {
+    let malformed = build_zip(&[("word/document.xml", "<w:document><<")]);
+    let package = Package::new(&malformed).unwrap();
+    assert!(parse_docx(&package, 100, 100).is_err());
+
+    let sections: String = (0..WORD_MAX_SECTIONS + 2)
+        .map(|_| "<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>")
+        .collect();
+    let document = format!(
+        "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{sections}</w:body></w:document>"
+    );
+    let bytes = build_zip(&[("word/document.xml", &document)]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_docx(&package, 100_000, 100).unwrap();
+    assert!(parsed.truncated);
+    assert_eq!(
+        parsed.metadata.get("sections/count").map(String::as_str),
+        Some("1024")
+    );
+}
+
+#[test]
+fn odt_and_odp_block_parser_matches_entity_whitespace_and_hidden_content() {
+    let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<office:body><office:text>
+<text:tracked-changes><text:changed-region><text:deletion><text:p>Deleted</text:p></text:deletion></text:changed-region></text:tracked-changes>
+<text:p>Hello<text:s text:c="3"/>world<text:tab/>tab<text:line-break/>line &amp; more<office:annotation><dc:creator>Bob</dc:creator><text:p>Hidden comment</text:p></office:annotation></text:p>
+<text:h text:style-name="Heading_20_1">Title &lt;x&gt;</text:h>
+</office:text></office:body></office:document-content>"#;
+    let bytes = build_zip(&[("content.xml", content)]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_odf_document(&package, "odt", 100).unwrap();
+    assert_eq!(parsed.blocks.len(), 2, "{:?}", parsed.blocks);
+    assert_eq!(parsed.blocks[0].path, "body/p[1]");
+    assert_eq!(parsed.blocks[0].text, "Hello   world\ttab\nline & more");
+    assert_eq!(parsed.blocks[1].path, "body/p[2]");
+    assert_eq!(parsed.blocks[1].kind, "heading");
+    assert_eq!(parsed.blocks[1].text, "Title <x>");
+    assert!(
+        parsed
+            .blocks
+            .iter()
+            .all(|block| !block.text.contains("Deleted") && !block.text.contains("Hidden"))
+    );
+
+    let malformed = build_zip(&[("content.xml", "<content>&bogus;</content>")]);
+    let package = Package::new(&malformed).unwrap();
+    assert!(parse_odf_document(&package, "odt", 100).is_err());
+
+    let odp = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:presentation><draw:page draw:name="Slide"><draw:frame><draw:text-box><text:p>Slide<text:s text:c="2"/>one &amp; two</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document-content>"#;
+    let bytes = build_zip(&[("content.xml", odp)]);
+    let package = Package::new(&bytes).unwrap();
+    let parsed = parse_odf_document(&package, "odp", 100).unwrap();
+    assert_eq!(parsed.blocks.len(), 1, "{:?}", parsed.blocks);
+    assert_eq!(parsed.blocks[0].path, "slide[1]/p[1]");
+    assert_eq!(parsed.blocks[0].text, "Slide  one & two");
+}
+
+#[test]
+fn mixed_epub_and_docx_blocks_use_shared_mapping() {
+    let epub_container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let epub_opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Mixed</dc:title></metadata><manifest><item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#;
+    let chapter = r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Shared body</p></body></html>"#;
+    let epub = build_zip(&[
+        ("META-INF/container.xml", epub_container),
+        ("OEBPS/content.opf", epub_opf),
+        ("OEBPS/chapter1.xhtml", chapter),
+    ]);
+    let document = r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Shared body</w:t></w:r></w:p></w:body></w:document>"#;
+    let docx = build_zip(&[("word/document.xml", document)]);
+    let diff = compare_mixed_documents(
+        crate::model::FileKind::Epub,
+        &epub,
+        crate::model::FileKind::Docx,
+        &docx,
+        100,
+        100,
+    )
+    .unwrap();
+    assert_eq!(diff.format, "epub-to-docx");
+    assert!(diff.blocks.is_empty(), "{:?}", diff.blocks);
+
+    let changed = document.replace("Shared body", "Changed body");
+    let changed_docx = build_zip(&[("word/document.xml", &changed)]);
+    let diff = compare_mixed_documents(
+        crate::model::FileKind::Epub,
+        &epub,
+        crate::model::FileKind::Docx,
+        &changed_docx,
+        100,
+        100,
+    )
+    .unwrap();
+    assert!(
+        diff.blocks.iter().any(|block| {
+            block.change == ChangeKind::Changed
+                && block.left.as_deref() == Some("Shared body")
+                && block.right.as_deref() == Some("Changed body")
+        }),
+        "{:?}",
+        diff.blocks
+    );
+}
+
+fn build_zip_owned(files: &[(String, String)]) -> Vec<u8> {
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_str()))
+        .collect();
+    build_zip(&borrowed)
+}
+
+fn pptx_metadata_deck(
+    slide_size: &str,
+    comment: &str,
+    layout_text: &str,
+    chart_value: &str,
+    workbook: &str,
+) -> Vec<u8> {
+    let presentation = format!(
+        r#"<?xml version="1.0"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">
+  <p:sldSz cx="{slide_size}" cy="6858000" type="screen16x9"/>
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+  <p:extLst><p:ext uri="{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}">
+    <p14:sectionLst>
+      <p14:section name="Intro" id="{{11111111-1111-1111-1111-111111111111}}">
+        <p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst>
+      </p14:section>
+    </p14:sectionLst>
+  </p:ext></p:extLst>
+</p:presentation>"#
+    );
+    let presentation_rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#;
+    let slide = r#"<?xml version="1.0"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp>
+    <p:nvSpPr><p:cNvPr id="1" name="Title 1"/></p:nvSpPr>
+    <p:txBody><a:p><a:r><a:t>Same slide</a:t></a:r></a:p></p:txBody>
+  </p:sp></p:spTree></p:cSld>
+</p:sld>"#;
+    let comments = format!(
+        r#"<?xml version="1.0"?>
+<p:comments xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cmLst><p:cm authorId="0" idx="1" dt="2024-01-01"><p:pos x="0" y="0"/><p:text>{comment}</p:text></p:cm></p:cmLst>
+</p:comments>"#
+    );
+    let comment_authors = r#"<?xml version="1.0"?>
+<p:cmAuthorLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cmAuthor id="0" name="Alice"/>
+</p:cmAuthorLst>"#;
+    let modern_comments = r#"<?xml version="1.0"?>
+<p188:comments xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p188:cmLst><p188:cm authorId="{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}" created="2024-02-02">
+    <p188:txBody><a:p><a:r><a:t>Modern note</a:t></a:r></a:p></p188:txBody>
+  </p188:cm></p188:cmLst>
+</p188:comments>"#;
+    let authors = r#"<?xml version="1.0"?>
+<p188:authorLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main">
+  <p188:author id="{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}" name="Bob"/>
+</p188:authorLst>"#;
+    let layout = format!(
+        r#"<?xml version="1.0"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld name="Title Layout"><p:spTree><p:sp>
+    <p:nvSpPr><p:cNvPr id="1" name="Title 1"/><p:cNvSpPr/>
+      <p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+    <p:txBody><a:p><a:r><a:rPr sz="3200" b="1"><a:latin typeface="Calibri"/></a:rPr><a:t>{layout_text}</a:t></a:r></a:p></p:txBody>
+  </p:sp></p:spTree></p:cSld>
+</p:sldLayout>"#
+    );
+    let layout_rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#;
+    let master = r#"<?xml version="1.0"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld name="Master One"><p:spTree><p:sp><p:txBody><a:p><a:r><a:rPr sz="1200"/><a:t>Master text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sldMaster>"#;
+    let chart = format!(
+        r#"<?xml version="1.0"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+              xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart>
+    <c:title><c:tx><c:rich><a:p><a:r><a:t>Chart Title</a:t></a:r></a:p></c:rich></c:tx></c:title>
+    <c:plotArea><c:barChart>
+      <c:ser>
+        <c:idx val="0"/><c:order val="0"/>
+        <c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Series A</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:cat><c:strRef><c:f>Sheet1!$A$2:$A$3</c:f><c:strCache><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f><c:numCache><c:pt idx="0"><c:v>{chart_value}</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:val>
+      </c:ser>
+      <c:axId val="1"/><c:axId val="2"/>
+    </c:barChart></c:plotArea>
+    <c:externalData r:id="rIdWb"/>
+  </c:chart>
+</c:chartSpace>"#
+    );
+    let chart_rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdWb" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/workbook1.xlsx"/>
+</Relationships>"#;
+    build_zip_owned(&[
+        ("ppt/presentation.xml".to_string(), presentation),
+        (
+            "ppt/_rels/presentation.xml.rels".to_string(),
+            presentation_rels.to_string(),
+        ),
+        ("ppt/slides/slide1.xml".to_string(), slide.to_string()),
+        ("ppt/comments/comment1.xml".to_string(), comments),
+        (
+            "ppt/commentAuthors.xml".to_string(),
+            comment_authors.to_string(),
+        ),
+        (
+            "ppt/comments/modernComment_1.xml".to_string(),
+            modern_comments.to_string(),
+        ),
+        ("ppt/authors.xml".to_string(), authors.to_string()),
+        ("ppt/slideLayouts/slideLayout1.xml".to_string(), layout),
+        (
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".to_string(),
+            layout_rels.to_string(),
+        ),
+        (
+            "ppt/slideMasters/slideMaster1.xml".to_string(),
+            master.to_string(),
+        ),
+        ("ppt/charts/chart1.xml".to_string(), chart),
+        (
+            "ppt/charts/_rels/chart1.xml.rels".to_string(),
+            chart_rels.to_string(),
+        ),
+        (
+            "ppt/embeddings/workbook1.xlsx".to_string(),
+            workbook.to_string(),
+        ),
+    ])
+}
+
+#[test]
+fn pptx_extracts_metadata_sections_comments_layouts_and_semantic_charts() {
+    let deck = pptx_metadata_deck(
+        "12192000",
+        "Old comment",
+        "Click to add title",
+        "10",
+        "workbook-old",
+    );
+    let metadata = extract_pptx_metadata(&deck).unwrap();
+    assert_eq!(
+        metadata.get("presentation/slide-size").map(String::as_str),
+        Some("12192000x6858000")
+    );
+    assert_eq!(
+        metadata
+            .get("presentation/slide-size-type")
+            .map(String::as_str),
+        Some("screen16x9")
+    );
+    assert_eq!(
+        metadata.get("sections/count").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        metadata.get("section[1]/name").map(String::as_str),
+        Some("Intro")
+    );
+    assert_eq!(
+        metadata.get("section[1]/slide-ids").map(String::as_str),
+        Some("256")
+    );
+    assert_eq!(
+        metadata.get("section[1]/slide-indices").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        metadata.get("comment[1]/author").map(String::as_str),
+        Some("Alice")
+    );
+    assert_eq!(
+        metadata.get("comment[1]/text").map(String::as_str),
+        Some("Old comment")
+    );
+    assert_eq!(
+        metadata.get("comment[1]/date").map(String::as_str),
+        Some("2024-01-01")
+    );
+    assert_eq!(
+        metadata.get("comment[2]/author").map(String::as_str),
+        Some("Bob")
+    );
+    assert_eq!(
+        metadata.get("comment[2]/text").map(String::as_str),
+        Some("Modern note")
+    );
+    assert_eq!(
+        metadata.get("layout[1]/name").map(String::as_str),
+        Some("Title Layout")
+    );
+    let layout_text = metadata.get("layout[1]/text").cloned().unwrap_or_default();
+    assert!(layout_text.contains("Click to add title"), "{layout_text}");
+    let layout_styles = metadata
+        .get("layout[1]/styles")
+        .cloned()
+        .unwrap_or_default();
+    assert!(layout_styles.contains("font:Calibri"), "{layout_styles}");
+    assert!(layout_styles.contains("sz:32.00pt"), "{layout_styles}");
+    assert!(layout_styles.contains("b"), "{layout_styles}");
+    let layout_rels = metadata
+        .get("layout[1]/relationships")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        layout_rels.contains("rId1:image=../media/image1.png"),
+        "{layout_rels}"
+    );
+    assert!(metadata.contains_key("master[1]/text"));
+    assert_eq!(
+        metadata.get("chart[1]/types").map(String::as_str),
+        Some("barChart")
+    );
+    assert_eq!(
+        metadata.get("chart[1]/title").map(String::as_str),
+        Some("Chart Title")
+    );
+    assert_eq!(
+        metadata.get("chart[1]/series-count").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        metadata.get("chart[1]/series[1]/name").map(String::as_str),
+        Some("Series A")
+    );
+    assert_eq!(
+        metadata
+            .get("chart[1]/series[1]/categories")
+            .map(String::as_str),
+        Some("Q1|Q2")
+    );
+    assert_eq!(
+        metadata
+            .get("chart[1]/series[1]/values")
+            .map(String::as_str),
+        Some("10|20")
+    );
+    assert_eq!(
+        metadata
+            .get("chart[1]/series[1]/category-formula")
+            .map(String::as_str),
+        Some("Sheet1!$A$2:$A$3")
+    );
+    assert_eq!(
+        metadata
+            .get("chart[1]/series[1]/value-formula")
+            .map(String::as_str),
+        Some("Sheet1!$B$2:$B$3")
+    );
+    assert_eq!(
+        metadata.get("chart[1]/workbook-path").map(String::as_str),
+        Some("ppt/embeddings/workbook1.xlsx")
+    );
+    assert_eq!(
+        metadata
+            .get("chart[1]/workbook-present")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        metadata.get("chart[1]/workbook-size").map(String::as_str),
+        Some("12")
+    );
+    assert!(
+        metadata
+            .get("chart[1]/workbook-sha256")
+            .is_some_and(|hash| hash.len() == 64)
+    );
+
+    let right = pptx_metadata_deck(
+        "9144000",
+        "New comment",
+        "New layout text",
+        "99",
+        "workbook-new",
+    );
+    let diff = compare_pptx_documents(&deck, &right, 100, 100).unwrap();
+    let metadata_slide = diff
+        .slides
+        .iter()
+        .find(|slide| slide.title.as_deref() == Some("presentation metadata"))
+        .expect("presentation metadata slide");
+    let shape = |path: &str| {
+        metadata_slide
+            .shapes
+            .iter()
+            .find(|shape| shape.path == path)
+            .unwrap_or_else(|| panic!("missing metadata path {path}: {:?}", metadata_slide.shapes))
+    };
+    let size = shape("metadata/presentation/slide-size");
+    let size_change = size.geometry.as_ref().expect("slide size change");
+    assert_eq!(size_change.left.as_deref(), Some("12192000x6858000"));
+    assert_eq!(size_change.right.as_deref(), Some("9144000x6858000"));
+    let chart_values = shape("metadata/chart[1]/series[1]/values");
+    let values_change = chart_values.geometry.as_ref().expect("chart values change");
+    assert_eq!(values_change.left.as_deref(), Some("10|20"));
+    assert_eq!(values_change.right.as_deref(), Some("99|20"));
+    let workbook_hash = shape("metadata/chart[1]/workbook-sha256");
+    assert_ne!(
+        workbook_hash
+            .geometry
+            .as_ref()
+            .and_then(|change| change.left.clone()),
+        workbook_hash
+            .geometry
+            .as_ref()
+            .and_then(|change| change.right.clone())
+    );
+    assert!(
+        metadata_slide
+            .shapes
+            .iter()
+            .any(|shape| shape.path == "metadata/comment[1]/text")
+    );
+    assert!(
+        metadata_slide
+            .shapes
+            .iter()
+            .any(|shape| shape.path == "metadata/layout[1]/text")
+    );
+}
+
+#[test]
+fn pptx_rejects_malformed_metadata_and_caps_chart_series() {
+    let malformed = build_zip(&[
+        (
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+        ),
+        ("ppt/presentation.xml", "<p:presentation><<"),
+    ]);
+    assert!(extract_pptx_metadata(&malformed).is_err());
+
+    let series: String = (0..PPTX_MAX_CHART_SERIES + 2)
+        .map(|index| {
+            format!(
+                "<c:ser><c:tx><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>S{index}</c:v></c:pt></c:strCache></c:strRef></c:tx><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser>"
+            )
+        })
+        .collect();
+    let chart = format!(
+        "<?xml version=\"1.0\"?><c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:plotArea><c:barChart>{series}</c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    );
+    let deck = build_zip(&[("ppt/charts/chart1.xml", &chart)]);
+    let metadata = extract_pptx_metadata(&deck).unwrap();
+    assert_eq!(
+        metadata.get("chart[1]/truncated").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        metadata.get("chart[1]/series-count").map(String::as_str),
+        Some("64")
+    );
+    assert!(!metadata.contains_key("chart[1]/series[65]/name"));
+    let diff = compare_pptx_documents(&deck, &deck, 100, 100).unwrap();
+    assert!(diff.truncated, "{diff:?}");
+}
+
+fn pdf_with_xmp_and_descriptor(title: &str, author: &str, weight: &str, embedded: bool) -> Vec<u8> {
+    let xmp = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+           xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/"
+           xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <rdf:RDF><rdf:Description rdf:about="" xmp:CreatorTool="ToolOne">
+    <dc:title><rdf:Alt><rdf:li xml:lang="x-default">{title}</rdf:li></rdf:Alt></dc:title>
+    <dc:creator><rdf:Seq><rdf:li>{author}</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>
+    <pdf:Producer>PDFMaker &amp; Co</pdf:Producer>
+  </rdf:Description></rdf:RDF>
+</x:xmpmeta>"#
+    );
+    let font_file = if embedded { "/FontFile2 8 0 R" } else { "" };
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /OldDescriptor /Flags 32 /FontWeight {weight} /FontFamily (Family) /ItalicAngle 0 /Ascent 700 /Descent -200 /CapHeight 600 /StemV 80 {font_file} >>"
+    );
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /OldFont /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>".to_vec(),
+        pdf_stream("", b"BT /F1 12 Tf 72 720 Td (Font test) Tj ET"),
+        descriptor.into_bytes(),
+        pdf_stream("", xmp.as_bytes()),
+        pdf_stream("", b"font-bytes"),
+    ];
+    pdf_from_objects(&objects, 1, None)
+}
+
+#[test]
+fn pdf_compares_xmp_metadata_and_font_descriptors() {
+    let left = pdf_with_xmp_and_descriptor("Old Title", "Alice", "400", true);
+    let parsed = parse_pdf(&left).unwrap();
+    assert_eq!(
+        parsed.metadata.get("xmp/title").map(String::as_str),
+        Some("Old Title")
+    );
+    assert_eq!(
+        parsed.metadata.get("xmp/creator").map(String::as_str),
+        Some("Alice | Bob")
+    );
+    assert_eq!(
+        parsed.metadata.get("xmp/Producer").map(String::as_str),
+        Some("PDFMaker & Co")
+    );
+    assert_eq!(
+        parsed.metadata.get("xmp/CreatorTool").map(String::as_str),
+        Some("ToolOne")
+    );
+    assert_eq!(
+        parsed.metadata.get("font[1]/name").map(String::as_str),
+        Some("OldFont")
+    );
+    assert_eq!(
+        parsed.metadata.get("font[1]/subtype").map(String::as_str),
+        Some("Type1")
+    );
+    assert_eq!(
+        parsed.metadata.get("font[1]/encoding").map(String::as_str),
+        Some("WinAnsiEncoding")
+    );
+    assert_eq!(
+        parsed.metadata.get("font[1]/embedded").map(String::as_str),
+        Some("true")
+    );
+    let descriptor = parsed
+        .metadata
+        .get("font[1]/descriptor")
+        .cloned()
+        .unwrap_or_default();
+    for expected in [
+        "name:OldDescriptor",
+        "family:Family",
+        "weight:400",
+        "flags:32",
+        "ascent:700",
+        "descent:-200",
+        "cap-height:600",
+        "stem-v:80",
+        "embedded:FontFile2",
+    ] {
+        assert!(
+            descriptor.contains(expected),
+            "missing {expected} in {descriptor}"
+        );
+    }
+
+    let right = pdf_with_xmp_and_descriptor("New Title", "Carol", "700", false);
+    let diff = compare_pdf_documents(&left, &right).unwrap();
+    for path in [
+        "metadata/xmp/title",
+        "metadata/xmp/creator",
+        "metadata/font[1]/descriptor",
+        "metadata/font[1]/embedded",
+    ] {
+        assert!(
+            diff.metadata.iter().any(|field| field.path == path),
+            "missing {path} in {:?}",
+            diff.metadata
+        );
+    }
+    let title = diff
+        .metadata
+        .iter()
+        .find(|field| field.path == "metadata/xmp/title")
+        .expect("xmp title change");
+    assert_eq!(title.left.as_deref(), Some("Old Title"));
+    assert_eq!(title.right.as_deref(), Some("New Title"));
+}
+
+#[test]
+fn pdf_rejects_malformed_xmp_and_bounds_xmp_fields() {
+    let malformed_objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        pdf_stream("", b"BT /F1 12 Tf 72 720 Td (Body) Tj ET"),
+        pdf_stream("", b"<x:xmpmeta><<"),
+    ];
+    let malformed = pdf_from_objects(&malformed_objects, 1, None);
+    assert!(parse_pdf(&malformed).is_err());
+
+    let mut xmp = String::from(
+        "<?xml version=\"1.0\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:RDF><rdf:Description rdf:about=\"\">",
+    );
+    for index in 0..(PDF_MAX_XMP_FIELDS + 8) {
+        xmp.push_str(&format!("<p{index}>v{index}</p{index}>"));
+    }
+    xmp.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>");
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        pdf_stream("", b"BT /F1 12 Tf 72 720 Td (Body) Tj ET"),
+        pdf_stream("", xmp.as_bytes()),
+    ];
+    let bounded = pdf_from_objects(&objects, 1, None);
+    let parsed = parse_pdf(&bounded).unwrap();
+    assert_eq!(
+        parsed.metadata.get("xmp/truncated").map(String::as_str),
+        Some("true")
+    );
+    assert!(
+        parsed
+            .metadata
+            .keys()
+            .filter(|key| key.starts_with("xmp/p"))
+            .count()
+            <= PDF_MAX_XMP_FIELDS
+    );
+    assert!(!parsed.metadata.contains_key("xmp/p512"));
+}

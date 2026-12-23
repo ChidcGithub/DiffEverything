@@ -27,6 +27,7 @@ const MAX_DECODED_ROWS_PER_BATCH: usize = 1024;
 const MAX_DECODED_VALUES_PER_BATCH: usize = 16_384;
 const MAX_DECODED_COLUMNS: usize = 256;
 const MAX_DECODED_VALUE_BYTES: usize = 256;
+const MAX_DECODED_DICTIONARY_VALUES: usize = 4096;
 
 /// Detection helper for the Arrow IPC file magic (`ARROW1` followed by the
 /// two alignment padding bytes).
@@ -682,70 +683,160 @@ fn column_type_parts(field: &Value) -> (u8, String) {
     (type_id, type_name)
 }
 
-fn column_layout_counts(field: &Value) -> Option<(usize, usize)> {
-    if field.get("dictionary").is_some() {
-        return Some((1, 2));
-    }
-    let type_id = column_type_parts(field).0;
-    let ty = field.get("type")?;
-    match type_id {
-        1 => Some((1, 0)),
-        2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 18 => Some((1, 2)),
-        4 | 5 | 19 | 20 => Some((1, 3)),
-        12 | 21 | 17 => {
-            let children = field
-                .get("children")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if children.len() != 1 {
-                return None;
-            }
-            let (nodes, buffers) = column_layout_counts(&children[0])?;
-            Some((nodes.checked_add(1)?, buffers.checked_add(2)?))
-        }
-        16 => {
-            let children = field
-                .get("children")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if children.len() != 1 {
-                return None;
-            }
-            let (nodes, buffers) = column_layout_counts(&children[0])?;
-            Some((nodes.checked_add(1)?, buffers.checked_add(1)?))
-        }
-        13 => {
-            let (nodes, buffers) = column_children_counts(field)?;
-            Some((nodes.checked_add(1)?, buffers.checked_add(1)?))
-        }
-        14 => {
-            let dense = ty.get("mode").and_then(Value::as_str) == Some("dense");
-            let (nodes, buffers) = column_children_counts(field)?;
-            Some((
-                nodes.checked_add(1)?,
-                buffers.checked_add(if dense { 2 } else { 1 })?,
-            ))
-        }
-        _ => None,
-    }
+#[derive(Clone, Debug)]
+struct FieldLayout {
+    nodes: usize,
+    buffers: usize,
+    self_buffers: usize,
+    children: Vec<FieldLayout>,
 }
 
-fn column_children_counts(field: &Value) -> Option<(usize, usize)> {
+fn build_field_layout(
+    field: &Value,
+    variadic_counts: &[i64],
+    variadic_cursor: &mut usize,
+    ignore_dictionary: bool,
+) -> Option<FieldLayout> {
+    if !ignore_dictionary && field.get("dictionary").is_some() {
+        return Some(FieldLayout {
+            nodes: 1,
+            buffers: 2,
+            self_buffers: 2,
+            children: Vec::new(),
+        });
+    }
+    let (type_id, _) = column_type_parts(field);
+    let ty = field.get("type")?;
     let children = field
         .get("children")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let mut nodes = 0usize;
-    let mut buffers = 0usize;
-    for child in children {
-        let (child_nodes, child_buffers) = column_layout_counts(child)?;
-        nodes = nodes.checked_add(child_nodes)?;
-        buffers = buffers.checked_add(child_buffers)?;
+    match type_id {
+        1 => Some(FieldLayout {
+            nodes: 1,
+            buffers: 0,
+            self_buffers: 0,
+            children: Vec::new(),
+        }),
+        2 | 3 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 18 => Some(FieldLayout {
+            nodes: 1,
+            buffers: 2,
+            self_buffers: 2,
+            children: Vec::new(),
+        }),
+        4 | 5 | 19 | 20 => Some(FieldLayout {
+            nodes: 1,
+            buffers: 3,
+            self_buffers: 3,
+            children: Vec::new(),
+        }),
+        23 | 24 => {
+            if !children.is_empty() {
+                return None;
+            }
+            let variadic = match variadic_counts.get(*variadic_cursor) {
+                Some(&count) if count >= 0 => {
+                    *variadic_cursor = (*variadic_cursor).checked_add(1)?;
+                    usize::try_from(count).ok()?
+                }
+                Some(_) => return None,
+                None => 0,
+            };
+            if variadic > MAX_BUFFERS_PER_BATCH {
+                return None;
+            }
+            let self_buffers = 2usize.checked_add(variadic)?;
+            Some(FieldLayout {
+                nodes: 1,
+                buffers: self_buffers,
+                self_buffers,
+                children: Vec::new(),
+            })
+        }
+        12 | 17 | 21 | 25 | 26 => {
+            if children.len() != 1 {
+                return None;
+            }
+            let self_buffers = if matches!(type_id, 25 | 26) { 3 } else { 2 };
+            let child = build_field_layout(&children[0], variadic_counts, variadic_cursor, false)?;
+            Some(FieldLayout {
+                nodes: child.nodes.checked_add(1)?,
+                buffers: child.buffers.checked_add(self_buffers)?,
+                self_buffers,
+                children: vec![child],
+            })
+        }
+        16 => {
+            if children.len() != 1 {
+                return None;
+            }
+            let child = build_field_layout(&children[0], variadic_counts, variadic_cursor, false)?;
+            Some(FieldLayout {
+                nodes: child.nodes.checked_add(1)?,
+                buffers: child.buffers.checked_add(1)?,
+                self_buffers: 1,
+                children: vec![child],
+            })
+        }
+        13 => {
+            let mut nodes = 1usize;
+            let mut buffers = 1usize;
+            let mut child_layouts = Vec::with_capacity(children.len());
+            for child in children {
+                let layout = build_field_layout(child, variadic_counts, variadic_cursor, false)?;
+                nodes = nodes.checked_add(layout.nodes)?;
+                buffers = buffers.checked_add(layout.buffers)?;
+                child_layouts.push(layout);
+            }
+            Some(FieldLayout {
+                nodes,
+                buffers,
+                self_buffers: 1,
+                children: child_layouts,
+            })
+        }
+        14 => {
+            let dense = ty.get("mode").and_then(Value::as_str) == Some("dense");
+            let self_buffers = if dense { 2usize } else { 1usize };
+            let mut nodes = 1usize;
+            let mut buffers = self_buffers;
+            let mut child_layouts = Vec::with_capacity(children.len());
+            for child in children {
+                let layout = build_field_layout(child, variadic_counts, variadic_cursor, false)?;
+                nodes = nodes.checked_add(layout.nodes)?;
+                buffers = buffers.checked_add(layout.buffers)?;
+                child_layouts.push(layout);
+            }
+            Some(FieldLayout {
+                nodes,
+                buffers,
+                self_buffers,
+                children: child_layouts,
+            })
+        }
+        22 => {
+            if children.len() != 2 {
+                return None;
+            }
+            let mut nodes = 1usize;
+            let mut buffers = 0usize;
+            let mut child_layouts = Vec::with_capacity(2);
+            for child in children {
+                let layout = build_field_layout(child, variadic_counts, variadic_cursor, false)?;
+                nodes = nodes.checked_add(layout.nodes)?;
+                buffers = buffers.checked_add(layout.buffers)?;
+                child_layouts.push(layout);
+            }
+            Some(FieldLayout {
+                nodes,
+                buffers,
+                self_buffers: 0,
+                children: child_layouts,
+            })
+        }
+        _ => None,
     }
-    Some((nodes, buffers))
 }
 
 fn column_summary(field: &Value, node: Option<&Value>, reason: &str) -> Value {
@@ -1374,7 +1465,1660 @@ fn decode_flat_column(
     Ok(Value::Object(object))
 }
 
-fn decode_record_batch_columns(schema: Option<&Value>, record_batch: &Value, body: &[u8]) -> Value {
+#[derive(Clone, Default)]
+struct DictionaryEntry {
+    decoded: bool,
+    values: Vec<Value>,
+    total_length: usize,
+    truncated: bool,
+}
+
+fn node_meta(node: &Value) -> Result<(usize, i64), String> {
+    let total_i64 = node
+        .get("length")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Arrow IPC: field node is missing length".to_string())?;
+    if total_i64 < 0 {
+        return Err("Arrow IPC: negative field node length".to_string());
+    }
+    let total = usize::try_from(total_i64)
+        .map_err(|_| "Arrow IPC: field node length exceeds address space".to_string())?;
+    let null_count = node.get("null_count").and_then(Value::as_i64).unwrap_or(0);
+    Ok((total, null_count))
+}
+
+fn column_buffer<'a>(body: &'a [u8], buffers: &[Value], index: usize) -> Result<&'a [u8], String> {
+    let buffer = buffers
+        .get(index)
+        .ok_or_else(|| "Arrow IPC: column buffer metadata is missing".to_string())?;
+    read_column_buffer(body, buffer)
+}
+
+type ChildBufferSlice<'a> = (&'a [Value], &'a [Value]);
+
+fn child_slices<'a>(
+    nodes: &'a [Value],
+    buffers: &'a [Value],
+    layout: &FieldLayout,
+) -> Result<Vec<ChildBufferSlice<'a>>, String> {
+    let mut result = Vec::with_capacity(layout.children.len());
+    let mut node_cursor = 1usize;
+    let mut buffer_cursor = layout.self_buffers;
+    for child in &layout.children {
+        let node_end = node_cursor
+            .checked_add(child.nodes)
+            .ok_or_else(|| "Arrow IPC: nested field node count overflow".to_string())?;
+        let buffer_end = buffer_cursor
+            .checked_add(child.buffers)
+            .ok_or_else(|| "Arrow IPC: nested column buffer count overflow".to_string())?;
+        let child_nodes = nodes
+            .get(node_cursor..node_end)
+            .ok_or_else(|| "Arrow IPC: missing nested field node metadata".to_string())?;
+        let child_buffers = buffers
+            .get(buffer_cursor..buffer_end)
+            .ok_or_else(|| "Arrow IPC: missing nested column buffer metadata".to_string())?;
+        result.push((child_nodes, child_buffers));
+        node_cursor = node_end;
+        buffer_cursor = buffer_end;
+    }
+    Ok(result)
+}
+
+fn column_values_array(column: &Value) -> Vec<Value> {
+    column
+        .get("values")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn column_total_length(column: &Value) -> Result<usize, String> {
+    let length = column
+        .get("length")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "Arrow IPC: decoded column is missing length".to_string())?;
+    usize::try_from(length)
+        .map_err(|_| "Arrow IPC: decoded column length exceeds address space".to_string())
+}
+
+fn column_is_truncated(column: &Value) -> bool {
+    column
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || column
+            .get("sampled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+fn omitted_value_marker(reason: &str) -> Value {
+    json!({ "$omitted": reason })
+}
+
+fn read_offset_value(
+    bytes: &[u8],
+    offset: usize,
+    width: usize,
+    big_endian: bool,
+) -> Result<usize, String> {
+    let value = read_column_signed(bytes, offset, width, big_endian)?;
+    if value < 0 {
+        return Err(format!("Arrow IPC: negative offset {value}"));
+    }
+    usize::try_from(value).map_err(|_| "Arrow IPC: offset exceeds address space".to_string())
+}
+
+fn append_child_slice(
+    elements: &mut Vec<Value>,
+    child_values: &[Value],
+    start: usize,
+    end: usize,
+    budget: &mut usize,
+) -> bool {
+    if start > end {
+        return false;
+    }
+    let available_end = end.min(child_values.len());
+    let mut omitted = false;
+    if start > available_end {
+        if start < end {
+            elements.push(omitted_value_marker("child value beyond decode limit"));
+            omitted = true;
+        }
+        return omitted;
+    }
+    for value in &child_values[start..available_end] {
+        if *budget == 0 {
+            omitted = true;
+            break;
+        }
+        *budget -= 1;
+        elements.push(value.clone());
+    }
+    if available_end < end {
+        omitted = true;
+    }
+    if omitted {
+        elements.push(omitted_value_marker("nested value omitted by decode limit"));
+    }
+    omitted
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_column_object(
+    field: &Value,
+    type_id: u8,
+    type_name: String,
+    total: usize,
+    null_count: i64,
+    values: Vec<Value>,
+    nulls_decoded: usize,
+    validity_present: bool,
+    truncated: bool,
+    sampled: bool,
+    children: Vec<Value>,
+    encoding: Option<&'static str>,
+) -> Value {
+    let decoded_count = values.len();
+    let mut object = Map::new();
+    object.insert(
+        "name".to_string(),
+        Value::String(
+            field
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+    );
+    object.insert("type".to_string(), Value::String(type_name));
+    object.insert("type_id".to_string(), Value::from(type_id));
+    object.insert("decoded".to_string(), Value::Bool(true));
+    object.insert("length".to_string(), Value::from(total as u64));
+    object.insert("null_count".to_string(), Value::from(null_count));
+    object.insert(
+        "decoded_count".to_string(),
+        Value::from(decoded_count as u64),
+    );
+    object.insert(
+        "decoded_null_count".to_string(),
+        Value::from(nulls_decoded as u64),
+    );
+    object.insert(
+        "validity_present".to_string(),
+        Value::Bool(validity_present),
+    );
+    object.insert("values".to_string(), Value::Array(values));
+    if !children.is_empty() {
+        object.insert("children".to_string(), Value::Array(children));
+    }
+    if truncated {
+        object.insert("truncated".to_string(), Value::Bool(true));
+    }
+    if sampled {
+        object.insert("sampled".to_string(), Value::Bool(true));
+    }
+    if let Some(encoding) = encoding {
+        object.insert("encoding".to_string(), Value::String(encoding.to_string()));
+    }
+    Value::Object(object)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_child_columns(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<(Vec<Value>, Vec<Vec<Value>>), String> {
+    let empty = Vec::new();
+    let child_fields = field
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if child_fields.len() != layout.children.len() {
+        return Err("Arrow IPC: nested field children do not match layout".to_string());
+    }
+    let slices = child_slices(nodes, buffers, layout)?;
+    let mut child_columns = Vec::with_capacity(child_fields.len());
+    let mut child_values = Vec::with_capacity(child_fields.len());
+    for (index, child_field) in child_fields.iter().enumerate() {
+        let (child_nodes, child_buffers) = slices[index];
+        let column = decode_column_node(
+            child_field,
+            &layout.children[index],
+            child_nodes,
+            child_buffers,
+            body,
+            big_endian,
+            max_rows,
+            budget,
+            dictionaries,
+            depth + 1,
+        )?;
+        child_values.push(column_values_array(&column));
+        child_columns.push(column);
+    }
+    Ok((child_columns, child_values))
+}
+
+fn dictionary_index_type(dictionary: &Value) -> Result<(usize, bool), String> {
+    let index_type = dictionary.get("index_type");
+    let raw_width = index_type
+        .and_then(|value| value.get("bit_width"))
+        .and_then(Value::as_i64)
+        .unwrap_or(32);
+    let bit_width = if raw_width == 0 { 32 } else { raw_width };
+    let width = match bit_width {
+        8 => 1usize,
+        16 => 2,
+        32 => 4,
+        64 => 8,
+        other => {
+            return Err(format!(
+                "Arrow IPC: unsupported dictionary index bit width {other}"
+            ));
+        }
+    };
+    let signed = index_type
+        .and_then(|value| value.get("signed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok((width, signed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_dictionary_column(
+    field: &Value,
+    layout: &FieldLayout,
+    total: usize,
+    null_count: i64,
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > MAX_NESTING {
+        return Err(format!(
+            "Arrow IPC: column nesting exceeds limit {MAX_NESTING}"
+        ));
+    }
+    if layout.self_buffers < 2 {
+        return Err("Arrow IPC: dictionary column layout is invalid".to_string());
+    }
+    let dictionary = field
+        .get("dictionary")
+        .ok_or_else(|| "Arrow IPC: dictionary encoding metadata is missing".to_string())?;
+    let id = dictionary
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Arrow IPC: dictionary encoding is missing id".to_string())?;
+    let entry = dictionaries
+        .get(&id)
+        .ok_or_else(|| format!("Arrow IPC: dictionary {id} is not available"))?;
+    if !entry.decoded {
+        return Err(format!(
+            "Arrow IPC: dictionary {id} payload was not decoded"
+        ));
+    }
+    let validity = column_buffer(body, buffers, 0)?;
+    let data = column_buffer(body, buffers, 1)?;
+    validate_validity_length(validity, total)?;
+    let (width, signed) = dictionary_index_type(dictionary)?;
+    let required = total
+        .checked_mul(width)
+        .ok_or_else(|| "Arrow IPC: dictionary index buffer size overflow".to_string())?;
+    if data.len() < required {
+        return Err("Arrow IPC: dictionary index data buffer is truncated".to_string());
+    }
+    let limit = total.min(max_rows).min(*budget);
+    let mut values = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let mut value_truncated = entry.truncated;
+    for row in 0..limit {
+        if !validity_bit(validity, row, null_count)? {
+            nulls_decoded += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let offset = row
+            .checked_mul(width)
+            .ok_or_else(|| "Arrow IPC: dictionary index offset overflow".to_string())?;
+        let raw = if signed {
+            let signed_value = read_column_signed(data, offset, width, big_endian)?;
+            if signed_value < 0 {
+                return Err(format!("Arrow IPC: negative dictionary index at row {row}"));
+            }
+            signed_value as u64
+        } else {
+            read_column_uint(data, offset, width, big_endian)?
+        };
+        let index = usize::try_from(raw)
+            .map_err(|_| "Arrow IPC: dictionary index exceeds address space".to_string())?;
+        if index >= entry.total_length {
+            return Err(format!(
+                "Arrow IPC: dictionary index {index} out of bounds for dictionary length {}",
+                entry.total_length
+            ));
+        }
+        if let Some(value) = entry.values.get(index) {
+            values.push(value.clone());
+        } else {
+            value_truncated = true;
+            values.push(omitted_value_marker("dictionary value beyond decode limit"));
+        }
+    }
+    let decoded_count = values.len();
+    *budget = budget.saturating_sub(decoded_count);
+    let (type_id, type_name) = column_type_parts(field);
+    let truncated = limit < total || value_truncated;
+    let mut column = build_column_object(
+        field,
+        type_id,
+        type_name,
+        total,
+        null_count,
+        values,
+        nulls_decoded,
+        true,
+        truncated,
+        limit < total,
+        Vec::new(),
+        None,
+    );
+    if let Some(object) = column.as_object_mut() {
+        object.insert("dictionary_id".to_string(), Value::from(id));
+        object.insert("dictionary_encoded".to_string(), Value::Bool(true));
+        object.insert(
+            "dictionary_length".to_string(),
+            Value::from(entry.total_length as u64),
+        );
+        object.insert(
+            "dictionary_truncated".to_string(),
+            Value::Bool(entry.truncated),
+        );
+        object.insert("dictionary".to_string(), dictionary.clone());
+    }
+    Ok(column)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_list_column(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    type_id: u8,
+    type_name: String,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if layout.self_buffers < 2 {
+        return Err("Arrow IPC: list column layout is invalid".to_string());
+    }
+    let limit = total.min(max_rows).min(*budget);
+    *budget = budget.saturating_sub(limit);
+    let validity = column_buffer(body, buffers, 0)?;
+    let offsets = column_buffer(body, buffers, 1)?;
+    validate_validity_length(validity, total)?;
+    let width = if type_id == 21 { 8usize } else { 4usize };
+    let needed = total
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(width))
+        .ok_or_else(|| "Arrow IPC: list offsets buffer size overflow".to_string())?;
+    if offsets.len() < needed {
+        return Err("Arrow IPC: list offsets buffer is truncated".to_string());
+    }
+    let (child_columns, child_value_lists) = decode_child_columns(
+        field,
+        layout,
+        nodes,
+        buffers,
+        body,
+        big_endian,
+        usize::MAX,
+        budget,
+        dictionaries,
+        depth,
+    )?;
+    let child_total = column_total_length(
+        child_columns
+            .first()
+            .ok_or_else(|| "Arrow IPC: list column is missing its child".to_string())?,
+    )?;
+    let child_values = child_value_lists.first().map(Vec::as_slice).unwrap_or(&[]);
+    let mut values = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let mut value_truncated = false;
+    let mut emitted_budget = MAX_DECODED_VALUES_PER_BATCH;
+    for row in 0..limit {
+        if !validity_bit(validity, row, null_count)? {
+            nulls_decoded += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let start_pos = row
+            .checked_mul(width)
+            .ok_or_else(|| "Arrow IPC: list offset position overflow".to_string())?;
+        let end_pos = row
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(width))
+            .ok_or_else(|| "Arrow IPC: list offset position overflow".to_string())?;
+        let start = read_offset_value(offsets, start_pos, width, big_endian)?;
+        let end = read_offset_value(offsets, end_pos, width, big_endian)?;
+        if start > end || end > child_total {
+            return Err(format!(
+                "Arrow IPC: invalid list offsets [{start}, {end}) for row {row}"
+            ));
+        }
+        let mut elements = Vec::new();
+        if append_child_slice(&mut elements, child_values, start, end, &mut emitted_budget) {
+            value_truncated = true;
+        }
+        values.push(Value::Array(elements));
+    }
+    let truncated =
+        limit < total || value_truncated || child_columns.iter().any(column_is_truncated);
+    Ok(build_column_object(
+        field,
+        type_id,
+        type_name,
+        total,
+        null_count,
+        values,
+        nulls_decoded,
+        true,
+        truncated,
+        limit < total,
+        child_columns,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_fixed_size_list_column(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if layout.self_buffers < 1 {
+        return Err("Arrow IPC: fixed-size list layout is invalid".to_string());
+    }
+    let ty = field
+        .get("type")
+        .ok_or_else(|| "Arrow IPC: schema field is missing type".to_string())?;
+    let list_size_i64 = ty.get("list_size").and_then(Value::as_i64).unwrap_or(0);
+    if list_size_i64 < 0 {
+        return Err("Arrow IPC: negative fixed-size list size".to_string());
+    }
+    let list_size = usize::try_from(list_size_i64)
+        .map_err(|_| "Arrow IPC: fixed-size list size exceeds address space".to_string())?;
+    let required_child_rows = total
+        .checked_mul(list_size)
+        .ok_or_else(|| "Arrow IPC: fixed-size list child length overflow".to_string())?;
+    let limit = total.min(max_rows).min(*budget);
+    *budget = budget.saturating_sub(limit);
+    let validity = column_buffer(body, buffers, 0)?;
+    validate_validity_length(validity, total)?;
+    let (child_columns, child_value_lists) = decode_child_columns(
+        field,
+        layout,
+        nodes,
+        buffers,
+        body,
+        big_endian,
+        usize::MAX,
+        budget,
+        dictionaries,
+        depth,
+    )?;
+    let child_total = column_total_length(
+        child_columns
+            .first()
+            .ok_or_else(|| "Arrow IPC: fixed-size list is missing its child".to_string())?,
+    )?;
+    if child_total < required_child_rows {
+        return Err(format!(
+            "Arrow IPC: fixed-size list child length {child_total} is smaller than required {required_child_rows}"
+        ));
+    }
+    let child_values = child_value_lists.first().map(Vec::as_slice).unwrap_or(&[]);
+    let mut values = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let mut value_truncated = false;
+    let mut emitted_budget = MAX_DECODED_VALUES_PER_BATCH;
+    for row in 0..limit {
+        if !validity_bit(validity, row, null_count)? {
+            nulls_decoded += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let start = row
+            .checked_mul(list_size)
+            .ok_or_else(|| "Arrow IPC: fixed-size list offset overflow".to_string())?;
+        let end = start
+            .checked_add(list_size)
+            .ok_or_else(|| "Arrow IPC: fixed-size list offset overflow".to_string())?;
+        let mut elements = Vec::new();
+        if append_child_slice(&mut elements, child_values, start, end, &mut emitted_budget) {
+            value_truncated = true;
+        }
+        values.push(Value::Array(elements));
+    }
+    let truncated =
+        limit < total || value_truncated || child_columns.iter().any(column_is_truncated);
+    Ok(build_column_object(
+        field,
+        16,
+        "fixed_size_list".to_string(),
+        total,
+        null_count,
+        values,
+        nulls_decoded,
+        true,
+        truncated,
+        limit < total,
+        child_columns,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_struct_column(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if layout.self_buffers < 1 {
+        return Err("Arrow IPC: struct layout is invalid".to_string());
+    }
+    let limit = total.min(max_rows).min(*budget);
+    *budget = budget.saturating_sub(limit);
+    let validity = column_buffer(body, buffers, 0)?;
+    validate_validity_length(validity, total)?;
+    let (child_columns, child_value_lists) = decode_child_columns(
+        field,
+        layout,
+        nodes,
+        buffers,
+        body,
+        big_endian,
+        limit,
+        budget,
+        dictionaries,
+        depth,
+    )?;
+    for (index, child_column) in child_columns.iter().enumerate() {
+        let child_total = column_total_length(child_column)?;
+        if child_total != total {
+            return Err(format!(
+                "Arrow IPC: struct child {index} length {child_total} does not match struct length {total}"
+            ));
+        }
+    }
+    let empty = Vec::new();
+    let child_fields = field
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let child_names: Vec<String> = child_fields
+        .iter()
+        .enumerate()
+        .map(|(index, child)| {
+            child
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("field_{index}"))
+        })
+        .collect();
+    let mut values = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let mut value_truncated = false;
+    let mut emitted_budget = MAX_DECODED_VALUES_PER_BATCH;
+    for row in 0..limit {
+        if !validity_bit(validity, row, null_count)? {
+            nulls_decoded += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let mut object = Map::new();
+        let mut omitted = false;
+        for (index, child_values) in child_value_lists.iter().enumerate() {
+            if emitted_budget == 0 {
+                omitted = true;
+                break;
+            }
+            emitted_budget -= 1;
+            let name = child_names
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| format!("field_{index}"));
+            if let Some(value) = child_values.get(row) {
+                object.insert(name, value.clone());
+            } else {
+                value_truncated = true;
+                object.insert(
+                    name,
+                    omitted_value_marker("struct child value beyond decode limit"),
+                );
+            }
+        }
+        if omitted {
+            value_truncated = true;
+            object.insert("$truncated".to_string(), Value::Bool(true));
+        }
+        values.push(Value::Object(object));
+    }
+    let truncated =
+        limit < total || value_truncated || child_columns.iter().any(column_is_truncated);
+    Ok(build_column_object(
+        field,
+        13,
+        "struct".to_string(),
+        total,
+        null_count,
+        values,
+        nulls_decoded,
+        true,
+        truncated,
+        limit < total,
+        child_columns,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_union_column(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    let ty = field
+        .get("type")
+        .ok_or_else(|| "Arrow IPC: schema field is missing type".to_string())?;
+    let dense = ty.get("mode").and_then(Value::as_str) == Some("dense");
+    let expected_self_buffers = if dense { 2 } else { 1 };
+    if layout.self_buffers < expected_self_buffers {
+        return Err("Arrow IPC: union column layout is invalid".to_string());
+    }
+    let empty = Vec::new();
+    let child_fields = field
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let child_count = layout.children.len();
+    if child_fields.len() != child_count {
+        return Err("Arrow IPC: union children do not match layout".to_string());
+    }
+    let mut type_id_map = Vec::with_capacity(child_count);
+    match ty.get("type_ids").and_then(Value::as_array) {
+        Some(ids) if !ids.is_empty() => {
+            if ids.len() != child_count {
+                return Err(
+                    "Arrow IPC: union type id table length does not match children".to_string(),
+                );
+            }
+            for value in ids {
+                let id = value
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| "Arrow IPC: invalid union type id".to_string())?;
+                type_id_map.push(id);
+            }
+        }
+        _ => {
+            for index in 0..child_count {
+                let id = i32::try_from(index).map_err(|_| {
+                    "Arrow IPC: union child index exceeds type id range".to_string()
+                })?;
+                type_id_map.push(id);
+            }
+        }
+    }
+    let limit = total.min(max_rows).min(*budget);
+    *budget = budget.saturating_sub(limit);
+    let type_ids_buffer = column_buffer(body, buffers, 0)?;
+    if type_ids_buffer.len() < total {
+        return Err("Arrow IPC: union type id buffer is truncated".to_string());
+    }
+    let offsets_buffer = if dense {
+        let offsets = column_buffer(body, buffers, 1)?;
+        let required = total
+            .checked_mul(4)
+            .ok_or_else(|| "Arrow IPC: union offsets buffer size overflow".to_string())?;
+        if offsets.len() < required {
+            return Err("Arrow IPC: union offsets buffer is truncated".to_string());
+        }
+        Some(offsets)
+    } else {
+        None
+    };
+    let child_max_rows = if dense { usize::MAX } else { limit };
+    let (child_columns, child_value_lists) = decode_child_columns(
+        field,
+        layout,
+        nodes,
+        buffers,
+        body,
+        big_endian,
+        child_max_rows,
+        budget,
+        dictionaries,
+        depth,
+    )?;
+    let mut child_totals = Vec::with_capacity(child_columns.len());
+    for (index, child_column) in child_columns.iter().enumerate() {
+        let child_total = column_total_length(child_column)?;
+        if !dense && child_total != total {
+            return Err(format!(
+                "Arrow IPC: sparse union child {index} length {child_total} does not match union length {total}"
+            ));
+        }
+        child_totals.push(child_total);
+    }
+    let mut values = Vec::with_capacity(limit);
+    let mut value_truncated = false;
+    for row in 0..limit {
+        let type_byte = *type_ids_buffer
+            .get(row)
+            .ok_or_else(|| "Arrow IPC: union type id buffer is truncated".to_string())?;
+        let type_id = i32::from(type_byte as i8);
+        let child_index = type_id_map
+            .iter()
+            .position(|id| *id == type_id)
+            .ok_or_else(|| format!("Arrow IPC: unknown union type id {type_id} at row {row}"))?;
+        let child_values = child_value_lists
+            .get(child_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let value_index = if dense {
+            let offsets = offsets_buffer
+                .ok_or_else(|| "Arrow IPC: dense union offsets are missing".to_string())?;
+            let offset_pos = row
+                .checked_mul(4)
+                .ok_or_else(|| "Arrow IPC: union offset position overflow".to_string())?;
+            let raw = read_column_signed(offsets, offset_pos, 4, big_endian)?;
+            if raw < 0 {
+                return Err(format!(
+                    "Arrow IPC: negative dense union offset at row {row}"
+                ));
+            }
+            let offset = usize::try_from(raw)
+                .map_err(|_| "Arrow IPC: union offset exceeds address space".to_string())?;
+            if offset >= child_totals[child_index] {
+                return Err(format!(
+                    "Arrow IPC: dense union offset {offset} out of bounds for child {child_index}"
+                ));
+            }
+            offset
+        } else {
+            if row >= child_totals[child_index] {
+                return Err(format!(
+                    "Arrow IPC: sparse union row {row} exceeds child {child_index} length {}",
+                    child_totals[child_index]
+                ));
+            }
+            row
+        };
+        if let Some(value) = child_values.get(value_index) {
+            values.push(value.clone());
+        } else {
+            value_truncated = true;
+            values.push(omitted_value_marker(
+                "union child value beyond decode limit",
+            ));
+        }
+    }
+    let truncated =
+        limit < total || value_truncated || child_columns.iter().any(column_is_truncated);
+    Ok(build_column_object(
+        field,
+        14,
+        "union".to_string(),
+        total,
+        null_count,
+        values,
+        0,
+        false,
+        truncated,
+        limit < total,
+        child_columns,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_list_view_column(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    type_id: u8,
+    type_name: String,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if layout.self_buffers < 3 {
+        return Err("Arrow IPC: list view layout is invalid".to_string());
+    }
+    let limit = total.min(max_rows).min(*budget);
+    *budget = budget.saturating_sub(limit);
+    let validity = column_buffer(body, buffers, 0)?;
+    let offsets = column_buffer(body, buffers, 1)?;
+    let sizes = column_buffer(body, buffers, 2)?;
+    validate_validity_length(validity, total)?;
+    let width = if type_id == 26 { 8usize } else { 4usize };
+    let needed = total
+        .checked_mul(width)
+        .ok_or_else(|| "Arrow IPC: list view buffer size overflow".to_string())?;
+    if offsets.len() < needed || sizes.len() < needed {
+        return Err("Arrow IPC: list view offsets or sizes buffer is truncated".to_string());
+    }
+    let (child_columns, child_value_lists) = decode_child_columns(
+        field,
+        layout,
+        nodes,
+        buffers,
+        body,
+        big_endian,
+        usize::MAX,
+        budget,
+        dictionaries,
+        depth,
+    )?;
+    let child_total = column_total_length(
+        child_columns
+            .first()
+            .ok_or_else(|| "Arrow IPC: list view is missing its child".to_string())?,
+    )?;
+    let child_values = child_value_lists.first().map(Vec::as_slice).unwrap_or(&[]);
+    let mut values = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let mut value_truncated = false;
+    let mut emitted_budget = MAX_DECODED_VALUES_PER_BATCH;
+    for row in 0..limit {
+        if !validity_bit(validity, row, null_count)? {
+            nulls_decoded += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let position = row
+            .checked_mul(width)
+            .ok_or_else(|| "Arrow IPC: list view position overflow".to_string())?;
+        let start = read_offset_value(offsets, position, width, big_endian)?;
+        let size_raw = read_column_signed(sizes, position, width, big_endian)?;
+        if size_raw < 0 {
+            return Err(format!("Arrow IPC: negative list view size at row {row}"));
+        }
+        let size = usize::try_from(size_raw)
+            .map_err(|_| "Arrow IPC: list view size exceeds address space".to_string())?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| "Arrow IPC: list view range overflow".to_string())?;
+        if end > child_total {
+            return Err(format!(
+                "Arrow IPC: list view range [{start}, {end}) exceeds child length {child_total}"
+            ));
+        }
+        let mut elements = Vec::new();
+        if append_child_slice(&mut elements, child_values, start, end, &mut emitted_budget) {
+            value_truncated = true;
+        }
+        values.push(Value::Array(elements));
+    }
+    let truncated =
+        limit < total || value_truncated || child_columns.iter().any(column_is_truncated);
+    Ok(build_column_object(
+        field,
+        type_id,
+        type_name,
+        total,
+        null_count,
+        values,
+        nulls_decoded,
+        true,
+        truncated,
+        limit < total,
+        child_columns,
+        None,
+    ))
+}
+
+fn json_run_end(value: &Value) -> Result<usize, String> {
+    if let Some(value) = value.as_i64() {
+        if value < 0 {
+            return Err("Arrow IPC: negative run end".to_string());
+        }
+        return usize::try_from(value)
+            .map_err(|_| "Arrow IPC: run end exceeds address space".to_string());
+    }
+    if let Some(value) = value.as_u64() {
+        return usize::try_from(value)
+            .map_err(|_| "Arrow IPC: run end exceeds address space".to_string());
+    }
+    Err("Arrow IPC: invalid run end value".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_run_end_encoded_column(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if layout.children.len() != 2 {
+        return Err("Arrow IPC: run-end encoded column requires two children".to_string());
+    }
+    let empty = Vec::new();
+    let child_fields = field
+        .get("children")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let run_ends_field = child_fields
+        .first()
+        .ok_or_else(|| "Arrow IPC: run-end encoded column is missing run ends".to_string())?;
+    let (run_type_id, _) = column_type_parts(run_ends_field);
+    let run_bit_width = run_ends_field
+        .get("type")
+        .and_then(|value| value.get("bit_width"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if run_type_id != 2 || !matches!(run_bit_width, 16 | 32 | 64) {
+        return Err("Arrow IPC: run ends child must be a 16/32/64-bit integer".to_string());
+    }
+    let limit = total.min(max_rows).min(*budget);
+    *budget = budget.saturating_sub(limit);
+    let (child_columns, child_value_lists) = decode_child_columns(
+        field,
+        layout,
+        nodes,
+        buffers,
+        body,
+        big_endian,
+        limit,
+        budget,
+        dictionaries,
+        depth,
+    )?;
+    let run_ends_column = child_columns
+        .first()
+        .ok_or_else(|| "Arrow IPC: run-end encoded column is missing run ends".to_string())?;
+    let values_column = child_columns
+        .get(1)
+        .ok_or_else(|| "Arrow IPC: run-end encoded column is missing values".to_string())?;
+    let run_total = column_total_length(run_ends_column)?;
+    let values_total = column_total_length(values_column)?;
+    if run_total != values_total {
+        return Err(format!(
+            "Arrow IPC: run ends length {run_total} does not match values length {values_total}"
+        ));
+    }
+    if total > 0 && run_total == 0 {
+        return Err("Arrow IPC: run-end encoded column has no runs".to_string());
+    }
+    let run_ends_values = child_value_lists.first().map(Vec::as_slice).unwrap_or(&[]);
+    let child_values = child_value_lists.get(1).map(Vec::as_slice).unwrap_or(&[]);
+    let mut previous_end = 0usize;
+    for value in run_ends_values {
+        let end = json_run_end(value)?;
+        if end <= previous_end {
+            return Err("Arrow IPC: run ends must be strictly increasing".to_string());
+        }
+        if end > total {
+            return Err(format!(
+                "Arrow IPC: run end {end} exceeds run-end encoded length {total}"
+            ));
+        }
+        previous_end = end;
+    }
+    if run_ends_values.len() == run_total && run_total > 0 && previous_end != total {
+        return Err(format!(
+            "Arrow IPC: last run end {previous_end} does not match length {total}"
+        ));
+    }
+    let mut values = Vec::with_capacity(limit);
+    let mut value_truncated = false;
+    let mut run_index = 0usize;
+    for row in 0..limit {
+        while run_index < run_ends_values.len() {
+            let run_end = json_run_end(&run_ends_values[run_index])?;
+            if run_end > row {
+                break;
+            }
+            run_index = run_index
+                .checked_add(1)
+                .ok_or_else(|| "Arrow IPC: run index overflow".to_string())?;
+        }
+        if run_index >= run_ends_values.len() || run_index >= child_values.len() {
+            value_truncated = true;
+            values.push(omitted_value_marker(
+                "run-end encoded value beyond decode limit",
+            ));
+        } else {
+            values.push(child_values[run_index].clone());
+        }
+    }
+    let truncated =
+        limit < total || value_truncated || child_columns.iter().any(column_is_truncated);
+    Ok(build_column_object(
+        field,
+        22,
+        "run_end_encoded".to_string(),
+        total,
+        null_count,
+        values,
+        0,
+        false,
+        truncated,
+        limit < total,
+        child_columns,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_view_column(
+    field: &Value,
+    layout: &FieldLayout,
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    total: usize,
+    null_count: i64,
+    type_id: u8,
+    type_name: String,
+    max_rows: usize,
+    budget: &mut usize,
+) -> Result<Value, String> {
+    if layout.self_buffers < 2 {
+        return Err("Arrow IPC: view column layout is invalid".to_string());
+    }
+    let limit = total.min(max_rows).min(*budget);
+    let validity = column_buffer(body, buffers, 0)?;
+    let views = column_buffer(body, buffers, 1)?;
+    validate_validity_length(validity, total)?;
+    let needed = total
+        .checked_mul(16)
+        .ok_or_else(|| "Arrow IPC: view buffer size overflow".to_string())?;
+    if views.len() < needed {
+        return Err("Arrow IPC: view buffer is truncated".to_string());
+    }
+    let variadic_count = layout.self_buffers.saturating_sub(2);
+    let mut variadic_data = Vec::with_capacity(variadic_count);
+    for index in 0..variadic_count {
+        variadic_data.push(column_buffer(body, buffers, 2 + index)?);
+    }
+    let is_utf8 = type_id == 24;
+    let mut values = Vec::with_capacity(limit);
+    let mut nulls_decoded = 0usize;
+    let mut value_truncated = false;
+    for row in 0..limit {
+        if !validity_bit(validity, row, null_count)? {
+            nulls_decoded += 1;
+            values.push(Value::Null);
+            continue;
+        }
+        let base = row
+            .checked_mul(16)
+            .ok_or_else(|| "Arrow IPC: view offset overflow".to_string())?;
+        let end = base
+            .checked_add(16)
+            .ok_or_else(|| "Arrow IPC: view offset overflow".to_string())?;
+        let view = views
+            .get(base..end)
+            .ok_or_else(|| "Arrow IPC: view entry is truncated".to_string())?;
+        let length_raw = read_column_signed(view, 0, 4, big_endian)?;
+        if length_raw < 0 {
+            return Err(format!("Arrow IPC: negative view length at row {row}"));
+        }
+        let length = usize::try_from(length_raw)
+            .map_err(|_| "Arrow IPC: view length exceeds address space".to_string())?;
+        let data: &[u8] = if length <= 12 {
+            let end = 4usize
+                .checked_add(length)
+                .ok_or_else(|| "Arrow IPC: view inline length overflow".to_string())?;
+            view.get(4..end)
+                .ok_or_else(|| "Arrow IPC: view inline data is truncated".to_string())?
+        } else {
+            let buffer_index_raw = read_column_signed(view, 8, 4, big_endian)?;
+            if buffer_index_raw < 0 {
+                return Err(format!(
+                    "Arrow IPC: negative view buffer index at row {row}"
+                ));
+            }
+            let buffer_index = usize::try_from(buffer_index_raw)
+                .map_err(|_| "Arrow IPC: view buffer index exceeds address space".to_string())?;
+            let buffer = *variadic_data.get(buffer_index).ok_or_else(|| {
+                format!("Arrow IPC: view buffer index {buffer_index} out of bounds")
+            })?;
+            let offset_raw = read_column_signed(view, 12, 4, big_endian)?;
+            if offset_raw < 0 {
+                return Err(format!("Arrow IPC: negative view offset at row {row}"));
+            }
+            let offset = usize::try_from(offset_raw)
+                .map_err(|_| "Arrow IPC: view offset exceeds address space".to_string())?;
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| "Arrow IPC: view data range overflow".to_string())?;
+            buffer
+                .get(offset..end)
+                .ok_or_else(|| "Arrow IPC: view data range extends past buffer".to_string())?
+        };
+        let (limited, cut) = truncate_bytes_for_json(data);
+        if cut {
+            value_truncated = true;
+        }
+        if is_utf8 {
+            values.push(Value::String(String::from_utf8_lossy(limited).into_owned()));
+        } else {
+            values.push(Value::String(hex_lower(limited)));
+        }
+    }
+    *budget = budget.saturating_sub(values.len());
+    let truncated = limit < total || value_truncated;
+    let encoding = if is_utf8 { None } else { Some("hex") };
+    let mut column = build_column_object(
+        field,
+        type_id,
+        type_name,
+        total,
+        null_count,
+        values,
+        nulls_decoded,
+        true,
+        truncated,
+        limit < total,
+        Vec::new(),
+        encoding,
+    );
+    if let Some(object) = column.as_object_mut() {
+        object.insert(
+            "variadic_buffer_count".to_string(),
+            Value::from(variadic_count as u64),
+        );
+    }
+    Ok(column)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_column_node(
+    field: &Value,
+    layout: &FieldLayout,
+    nodes: &[Value],
+    buffers: &[Value],
+    body: &[u8],
+    big_endian: bool,
+    max_rows: usize,
+    budget: &mut usize,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > MAX_NESTING {
+        return Err(format!(
+            "Arrow IPC: column nesting exceeds limit {MAX_NESTING}"
+        ));
+    }
+    if nodes.len() < layout.nodes || buffers.len() < layout.buffers {
+        return Err("Arrow IPC: nested column metadata is truncated".to_string());
+    }
+    let node = nodes
+        .first()
+        .ok_or_else(|| "Arrow IPC: field node is missing".to_string())?;
+    let (total, null_count) = node_meta(node)?;
+    if field.get("dictionary").is_some() {
+        return decode_dictionary_column(
+            field,
+            layout,
+            total,
+            null_count,
+            buffers,
+            body,
+            big_endian,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        );
+    }
+    let (type_id, type_name) = column_type_parts(field);
+    match type_id {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 15 | 18 | 19 | 20 => {
+            let own_buffers = buffers
+                .get(..layout.self_buffers)
+                .ok_or_else(|| "Arrow IPC: column buffer metadata is truncated".to_string())?;
+            let effective_max = max_rows.min(*budget);
+            let column =
+                decode_flat_column(field, node, own_buffers, body, big_endian, effective_max)?;
+            let decoded = column
+                .get("decoded_count")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            *budget = budget.saturating_sub(decoded);
+            Ok(column)
+        }
+        12 | 17 | 21 => decode_list_column(
+            field,
+            layout,
+            nodes,
+            buffers,
+            body,
+            big_endian,
+            total,
+            null_count,
+            type_id,
+            type_name,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        ),
+        13 => decode_struct_column(
+            field,
+            layout,
+            nodes,
+            buffers,
+            body,
+            big_endian,
+            total,
+            null_count,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        ),
+        14 => decode_union_column(
+            field,
+            layout,
+            nodes,
+            buffers,
+            body,
+            big_endian,
+            total,
+            null_count,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        ),
+        16 => decode_fixed_size_list_column(
+            field,
+            layout,
+            nodes,
+            buffers,
+            body,
+            big_endian,
+            total,
+            null_count,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        ),
+        22 => decode_run_end_encoded_column(
+            field,
+            layout,
+            nodes,
+            buffers,
+            body,
+            big_endian,
+            total,
+            null_count,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        ),
+        23 | 24 => decode_view_column(
+            field, layout, buffers, body, big_endian, total, null_count, type_id, type_name,
+            max_rows, budget,
+        ),
+        25 | 26 => decode_list_view_column(
+            field,
+            layout,
+            nodes,
+            buffers,
+            body,
+            big_endian,
+            total,
+            null_count,
+            type_id,
+            type_name,
+            max_rows,
+            budget,
+            dictionaries,
+            depth,
+        ),
+        other => Err(format!(
+            "Arrow IPC: unsupported type id {other} for value decoding"
+        )),
+    }
+}
+
+fn value_type_supported(type_id: u8) -> bool {
+    flat_type_supported(type_id)
+        || matches!(
+            type_id,
+            12 | 13 | 14 | 16 | 17 | 21 | 22 | 23 | 24 | 25 | 26
+        )
+}
+
+fn find_dictionary_field_by_id(field: &Value, id: i64) -> Option<&Value> {
+    if field
+        .get("dictionary")
+        .and_then(|dictionary| dictionary.get("id"))
+        .and_then(Value::as_i64)
+        == Some(id)
+    {
+        return Some(field);
+    }
+    if let Some(children) = field.get("children").and_then(Value::as_array) {
+        for child in children {
+            if let Some(found) = find_dictionary_field_by_id(child, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_dictionary_field(schema: &Value, id: i64) -> Option<&Value> {
+    let fields = schema.get("fields").and_then(Value::as_array)?;
+    for field in fields {
+        if let Some(found) = find_dictionary_field_by_id(field, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn field_without_dictionary(field: &Value) -> Value {
+    let mut copy = field.clone();
+    if let Some(object) = copy.as_object_mut() {
+        object.remove("dictionary");
+    }
+    copy
+}
+
+fn dictionary_column_available(
+    field: &Value,
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+) -> bool {
+    field
+        .get("dictionary")
+        .and_then(|dictionary| dictionary.get("id"))
+        .and_then(Value::as_i64)
+        .and_then(|id| dictionaries.get(&id))
+        .is_some_and(|entry| entry.decoded)
+}
+
+fn update_dictionary_batch(
+    schema: Option<&Value>,
+    dictionary_batch: &Value,
+    body: &[u8],
+    dictionaries: &mut BTreeMap<i64, DictionaryEntry>,
+) -> Map<String, Value> {
+    let mut info = Map::new();
+    let id = dictionary_batch
+        .get("id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let is_delta = dictionary_batch
+        .get("is_delta")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    info.insert("dictionary_decoded".to_string(), Value::Bool(false));
+    info.insert("dictionary_id".to_string(), Value::from(id));
+    info.insert("dictionary_is_delta".to_string(), Value::Bool(is_delta));
+    info.insert(
+        "dictionary_action".to_string(),
+        Value::String(if is_delta { "delta" } else { "replace" }.to_string()),
+    );
+    let Some(schema) = schema else {
+        info.insert(
+            "dictionary_reason".to_string(),
+            Value::String("schema is not available to decode dictionary batch".to_string()),
+        );
+        return info;
+    };
+    let Some(field) = find_dictionary_field(schema, id) else {
+        info.insert(
+            "dictionary_reason".to_string(),
+            Value::String(format!("no schema field uses dictionary id {id}")),
+        );
+        return info;
+    };
+    let Some(data) = dictionary_batch.get("data") else {
+        info.insert(
+            "dictionary_reason".to_string(),
+            Value::String("dictionary batch is missing its data record batch".to_string()),
+        );
+        return info;
+    };
+    if data
+        .get("nodes_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || data
+            .get("buffers_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        info.insert(
+            "dictionary_reason".to_string(),
+            Value::String(
+                "dictionary batch field node or buffer metadata was truncated".to_string(),
+            ),
+        );
+        return info;
+    }
+    let big_endian = schema.get("endianness").and_then(Value::as_str) == Some("big");
+    let variadic_counts: Vec<i64> = data
+        .get("variadic_buffer_counts")
+        .and_then(Value::as_array)
+        .map(|values| values.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let mut variadic_cursor = 0usize;
+    let Some(layout) = build_field_layout(field, &variadic_counts, &mut variadic_cursor, true)
+    else {
+        info.insert(
+            "dictionary_reason".to_string(),
+            Value::String("unsupported dictionary value layout".to_string()),
+        );
+        return info;
+    };
+    let empty = Vec::new();
+    let nodes = data
+        .get("nodes")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let buffers = data
+        .get("buffers")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if nodes.len() < layout.nodes || buffers.len() < layout.buffers {
+        info.insert(
+            "dictionary_reason".to_string(),
+            Value::String(
+                "dictionary batch metadata is missing field nodes or buffers".to_string(),
+            ),
+        );
+        return info;
+    }
+    let node_slice = &nodes[..layout.nodes];
+    let buffer_slice = &buffers[..layout.buffers];
+    let value_field = field_without_dictionary(field);
+    let mut budget = MAX_DECODED_DICTIONARY_VALUES;
+    let decoded_column = match decode_column_node(
+        &value_field,
+        &layout,
+        node_slice,
+        buffer_slice,
+        body,
+        big_endian,
+        MAX_DECODED_DICTIONARY_VALUES,
+        &mut budget,
+        &*dictionaries,
+        0,
+    ) {
+        Ok(column) => column,
+        Err(error) => {
+            info.insert("dictionary_reason".to_string(), Value::String(error));
+            return info;
+        }
+    };
+    let batch_total = match column_total_length(&decoded_column) {
+        Ok(length) => length,
+        Err(error) => {
+            info.insert("dictionary_reason".to_string(), Value::String(error));
+            return info;
+        }
+    };
+    let batch_values = column_values_array(&decoded_column);
+    let batch_truncated = column_is_truncated(&decoded_column) || batch_values.len() < batch_total;
+    let merged = if is_delta {
+        let Some(existing) = dictionaries.get(&id) else {
+            info.insert(
+                "dictionary_reason".to_string(),
+                Value::String("delta dictionary has no base dictionary".to_string()),
+            );
+            return info;
+        };
+        if !existing.decoded {
+            info.insert(
+                "dictionary_reason".to_string(),
+                Value::String("delta dictionary base was not decoded".to_string()),
+            );
+            return info;
+        }
+        let total_length = match existing.total_length.checked_add(batch_total) {
+            Some(total) => total,
+            None => {
+                info.insert(
+                    "dictionary_reason".to_string(),
+                    Value::String("dictionary length overflow".to_string()),
+                );
+                return info;
+            }
+        };
+        let mut values = existing.values.clone();
+        let mut truncated = existing.truncated || batch_truncated;
+        if existing.values.len() == existing.total_length
+            && values.len() < MAX_DECODED_DICTIONARY_VALUES
+        {
+            let room = MAX_DECODED_DICTIONARY_VALUES - values.len();
+            let take = room.min(batch_values.len());
+            values.extend(batch_values.iter().take(take).cloned());
+        }
+        if values.len() < total_length {
+            truncated = true;
+        }
+        DictionaryEntry {
+            decoded: true,
+            values,
+            total_length,
+            truncated,
+        }
+    } else {
+        DictionaryEntry {
+            decoded: true,
+            values: batch_values,
+            total_length: batch_total,
+            truncated: batch_truncated || batch_total > MAX_DECODED_DICTIONARY_VALUES,
+        }
+    };
+    let truncated = merged.truncated || merged.values.len() < merged.total_length;
+    let total_length = merged.total_length;
+    let decoded_count = merged.values.len();
+    let values = merged.values.clone();
+    dictionaries.insert(
+        id,
+        DictionaryEntry {
+            decoded: true,
+            values: merged.values,
+            total_length,
+            truncated,
+        },
+    );
+    info.insert("dictionary_decoded".to_string(), Value::Bool(true));
+    info.insert(
+        "dictionary_length".to_string(),
+        Value::from(total_length as u64),
+    );
+    info.insert(
+        "dictionary_decoded_count".to_string(),
+        Value::from(decoded_count as u64),
+    );
+    info.insert("dictionary_truncated".to_string(), Value::Bool(truncated));
+    info.insert("dictionary_values".to_string(), Value::Array(values));
+    info
+}
+
+fn decode_record_batch_columns(
+    schema: Option<&Value>,
+    record_batch: &Value,
+    body: &[u8],
+    dictionaries: &BTreeMap<i64, DictionaryEntry>,
+) -> Value {
     let Some(schema) = schema else {
         return Value::Array(Vec::new());
     };
@@ -1409,6 +3153,16 @@ fn decode_record_batch_columns(schema: Option<&Value>, record_batch: &Value, bod
                 .collect(),
         );
     }
+    let variadic_counts: Vec<i64> = record_batch
+        .get("variadic_buffer_counts")
+        .and_then(Value::as_array)
+        .map(|values| values.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let mut variadic_cursor = 0usize;
+    let layouts: Vec<Option<FieldLayout>> = fields
+        .iter()
+        .map(|field| build_field_layout(field, &variadic_counts, &mut variadic_cursor, false))
+        .collect();
     let mut columns = Vec::with_capacity(fields.len());
     let mut node_cursor = 0usize;
     let mut buffer_cursor = 0usize;
@@ -1423,11 +3177,13 @@ fn decode_record_batch_columns(schema: Option<&Value>, record_batch: &Value, bod
             ));
             continue;
         }
-        let Some((node_count, buffer_count)) = column_layout_counts(field) else {
+        let Some(layout) = layouts.get(index).and_then(|layout| layout.as_ref()) else {
             columns.push(column_summary(field, None, "unsupported type layout"));
             layout_blocked = true;
             continue;
         };
+        let node_count = layout.nodes;
+        let buffer_count = layout.buffers;
         let node = nodes.get(node_cursor);
         let node_end = node_cursor.checked_add(node_count);
         let buffer_end = buffer_cursor.checked_add(buffer_count);
@@ -1435,7 +3191,9 @@ fn decode_record_batch_columns(schema: Option<&Value>, record_batch: &Value, bod
         let buffers_ok = buffer_end.is_some_and(|end| end <= buffers.len());
         let column = if !nodes_ok || !buffers_ok {
             column_summary(field, node, "missing field node or buffer metadata")
-        } else if field.get("dictionary").is_some() {
+        } else if field.get("dictionary").is_some()
+            && !dictionary_column_available(field, dictionaries)
+        {
             column_summary(field, node, "dictionary-encoded column (digest retained)")
         } else if index >= MAX_DECODED_COLUMNS {
             column_summary(field, node, "column decode limit reached")
@@ -1443,33 +3201,35 @@ fn decode_record_batch_columns(schema: Option<&Value>, record_batch: &Value, bod
             column_summary(field, node, "value budget exhausted")
         } else {
             let (type_id, _) = column_type_parts(field);
-            if !flat_type_supported(type_id) {
+            if !value_type_supported(type_id) {
                 column_summary(field, node, "nested or unsupported type not decoded")
             } else {
                 let max_rows = value_budget.min(MAX_DECODED_ROWS_PER_BATCH);
-                let node_value = &nodes[node_cursor];
-                let column_buffers = match buffer_end {
-                    Some(end) => buffers.get(buffer_cursor..end).unwrap_or(&[]),
+                let node_slice = match node_end.and_then(|end| nodes.get(node_cursor..end)) {
+                    Some(slice) => slice,
                     None => &[],
                 };
-                match decode_flat_column(
+                let column_buffers =
+                    match buffer_end.and_then(|end| buffers.get(buffer_cursor..end)) {
+                        Some(slice) => slice,
+                        None => &[],
+                    };
+                let budget_before = value_budget;
+                match decode_column_node(
                     field,
-                    node_value,
+                    layout,
+                    node_slice,
                     column_buffers,
                     body,
                     big_endian,
                     max_rows,
+                    &mut value_budget,
+                    dictionaries,
+                    0,
                 ) {
-                    Ok(column) => {
-                        let decoded = column
-                            .get("decoded_count")
-                            .and_then(Value::as_u64)
-                            .and_then(|value| usize::try_from(value).ok())
-                            .unwrap_or(0);
-                        value_budget = value_budget.saturating_sub(decoded);
-                        column
-                    }
+                    Ok(column) => column,
                     Err(error) => {
+                        value_budget = budget_before;
                         let mut summary =
                             column_summary(field, node, "column value decoding failed");
                         if let Value::Object(object) = &mut summary {
@@ -1839,6 +3599,7 @@ fn parse_block_message(
     block: &Value,
     expected_kind: u8,
     schema: Option<&Value>,
+    dictionaries: &mut BTreeMap<i64, DictionaryEntry>,
     state: &mut ParseState,
 ) -> Result<Value, String> {
     let offset = block_field_i64(block, "offset")?;
@@ -1884,11 +3645,17 @@ fn parse_block_message(
     );
     result.insert("header".to_string(), encapsulated.message.header);
     if let Some(record_batch) = encapsulated.message.record_batch {
-        let columns = decode_record_batch_columns(schema, &record_batch, encapsulated.body);
+        let columns =
+            decode_record_batch_columns(schema, &record_batch, encapsulated.body, dictionaries);
         result.insert("columns".to_string(), columns);
         result.insert("record_batch".to_string(), record_batch);
     }
     if let Some(dictionary_batch) = encapsulated.message.dictionary_batch {
+        let info =
+            update_dictionary_batch(schema, &dictionary_batch, encapsulated.body, dictionaries);
+        for (key, value) in info {
+            result.insert(key, value);
+        }
         result.insert("dictionary_batch".to_string(), dictionary_batch);
     }
     let _ = encapsulated.consumed;
@@ -1967,9 +3734,17 @@ fn parse_arrow_file(bytes: &[u8]) -> Result<Value, String> {
             "Arrow IPC: total block count exceeds limit {MAX_BLOCKS}"
         ));
     }
+    let mut dictionary_state: BTreeMap<i64, DictionaryEntry> = BTreeMap::new();
     let mut dictionaries = Vec::with_capacity(dictionary_blocks.len());
     for block in &dictionary_blocks {
-        dictionaries.push(parse_block_message(bytes, block, 2, None, &mut state)?);
+        dictionaries.push(parse_block_message(
+            bytes,
+            block,
+            2,
+            Some(&schema),
+            &mut dictionary_state,
+            &mut state,
+        )?);
     }
     let mut record_batches = Vec::with_capacity(record_blocks.len());
     for block in &record_blocks {
@@ -1978,6 +3753,7 @@ fn parse_arrow_file(bytes: &[u8]) -> Result<Value, String> {
             block,
             3,
             Some(&schema),
+            &mut dictionary_state,
             &mut state,
         )?);
     }
@@ -2058,6 +3834,7 @@ fn parse_arrow_stream(bytes: &[u8]) -> Result<Value, String> {
     let mut dictionary_ids = Vec::new();
     let mut saw_eos = false;
     let mut schema_value: Option<Value> = None;
+    let mut dictionary_state: BTreeMap<i64, DictionaryEntry> = BTreeMap::new();
     while offset < bytes.len() {
         if messages.len() >= MAX_MESSAGES {
             return Err(format!(
@@ -2074,6 +3851,7 @@ fn parse_arrow_stream(bytes: &[u8]) -> Result<Value, String> {
             1 => {
                 schema_messages += 1;
                 schema_value = Some(message.header.clone());
+                dictionary_state.clear();
             }
             2 => {
                 dictionary_count += 1;
@@ -2127,11 +3905,25 @@ fn parse_arrow_stream(bytes: &[u8]) -> Result<Value, String> {
         if let Some(record_batch) = &message.record_batch {
             entry.insert(
                 "columns".to_string(),
-                decode_record_batch_columns(schema_value.as_ref(), record_batch, encapsulated.body),
+                decode_record_batch_columns(
+                    schema_value.as_ref(),
+                    record_batch,
+                    encapsulated.body,
+                    &dictionary_state,
+                ),
             );
             entry.insert("record_batch".to_string(), record_batch.clone());
         }
         if let Some(dictionary_batch) = &message.dictionary_batch {
+            let info = update_dictionary_batch(
+                schema_value.as_ref(),
+                dictionary_batch,
+                encapsulated.body,
+                &mut dictionary_state,
+            );
+            for (key, value) in info {
+                entry.insert(key, value);
+            }
             entry.insert("dictionary_batch".to_string(), dictionary_batch.clone());
         }
         messages.push(Value::Object(entry));

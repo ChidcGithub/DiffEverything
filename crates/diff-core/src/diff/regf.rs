@@ -5,8 +5,10 @@
 //! NK (key), VK (value) and SK (security) cells are decoded with explicit
 //! depth, key, value and byte caps and cycle detection; malformed or truncated
 //! input returns an error so the engine can fall back to a binary comparison.
-//! Big-data (`db`) cells, transaction logs and volatile subkeys beyond their
-//! counts are not materialized.
+//! Big-data (`db`) cells are reassembled from their bounded segment list with
+//! segment count/length validation. Transaction-log and backup hives expose
+//! role metadata; transaction logs without usable hive bins return their
+//! bounded base-block metadata with an explicit `metadata_only` marker.
 
 use crate::diff::cfb::filetime_to_iso;
 use serde_json::{Map, Value, json};
@@ -26,6 +28,9 @@ const MAX_NAME_BYTES: usize = 4096;
 const MAX_VALUE_DATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_VALUE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SECURITY_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+const BIG_DATA_SEGMENT_SIZE: usize = 16_344;
+const MAX_BIG_DATA_SEGMENTS: usize = 4096;
+const MAX_HBIN_DATA_SIZE: usize = 256 * 1024 * 1024;
 
 /// Detection helper: REGF base block signature.
 pub(crate) fn is_regf_header(bytes: &[u8]) -> bool {
@@ -129,6 +134,9 @@ fn parse_hbins(bytes: &[u8], hive_data_size: usize) -> Result<Vec<Hbin>, String>
     }
     if hive_data_size == 0 {
         return Err("regf: empty hive bins data".to_string());
+    }
+    if hive_data_size > MAX_HBIN_DATA_SIZE {
+        return Err("regf: hive bins data size exceeds limit".to_string());
     }
     let mut hbins = Vec::new();
     let mut pos = 0usize;
@@ -287,6 +295,10 @@ fn file_type_label(value: u32) -> &'static str {
         5 => "transaction-log",
         _ => "unknown",
     }
+}
+
+fn is_transaction_log_type(value: u32) -> bool {
+    matches!(value, 2 | 3 | 5)
 }
 
 fn value_type_name(value: u32) -> String {
@@ -477,6 +489,83 @@ fn parse_sk(bytes: &[u8], hbins: &[Hbin], offset: u32) -> Result<Value, String> 
     }))
 }
 
+struct BigData {
+    bytes: Vec<u8>,
+    metadata: Value,
+}
+
+fn parse_big_data(
+    bytes: &[u8],
+    hbins: &[Hbin],
+    db_data: &[u8],
+    length: usize,
+) -> Result<BigData, String> {
+    if db_data.len() < 8 || db_data.get(0..2) != Some(b"db") {
+        return Err("regf: invalid big-data cell".to_string());
+    }
+    let segment_count = read_u16(db_data, 2)
+        .ok_or_else(|| "regf: truncated big-data segment count".to_string())?
+        as usize;
+    if segment_count == 0 {
+        return Err("regf: big-data cell has no segments".to_string());
+    }
+    if segment_count > MAX_BIG_DATA_SEGMENTS {
+        return Err("regf: big-data segment count exceeds limit".to_string());
+    }
+    let expected_segments = length.div_ceil(BIG_DATA_SEGMENT_SIZE);
+    if segment_count != expected_segments {
+        return Err(format!(
+            "regf: big-data segment count {segment_count} does not match expected {expected_segments}"
+        ));
+    }
+    let list_offset =
+        read_u32(db_data, 4).ok_or_else(|| "regf: truncated big-data list offset".to_string())?;
+    let list_cell = cell_at(bytes, hbins, list_offset, true)?;
+    let list_bytes = segment_count
+        .checked_mul(4)
+        .ok_or_else(|| "regf: big-data segment list size overflow".to_string())?;
+    if list_bytes > list_cell.data.len() {
+        return Err("regf: truncated big-data segment list".to_string());
+    }
+    let mut output = Vec::with_capacity(length.min(MAX_VALUE_DATA_BYTES));
+    let mut segment_offsets = Vec::with_capacity(segment_count);
+    for index in 0..segment_count {
+        let segment_offset = read_u32(list_cell.data, index * 4)
+            .ok_or_else(|| "regf: truncated big-data segment offset".to_string())?;
+        let segment_cell = cell_at(bytes, hbins, segment_offset, true)?;
+        segment_offsets.push(Value::from(segment_offset));
+        let remaining = length
+            .checked_sub(output.len())
+            .ok_or_else(|| "regf: big-data length underflow".to_string())?;
+        if remaining == 0 {
+            return Err("regf: big-data segment list exceeds value length".to_string());
+        }
+        let take = remaining.min(BIG_DATA_SEGMENT_SIZE);
+        if segment_cell.data.len() < take {
+            return Err("regf: big-data segment is shorter than expected".to_string());
+        }
+        output.extend_from_slice(&segment_cell.data[..take]);
+    }
+    if output.len() != length {
+        return Err(format!(
+            "regf: big-data decoded length {} does not match value length {length}",
+            output.len()
+        ));
+    }
+    let metadata = json!({
+        "segment_count": segment_count as u64,
+        "expected_segments": expected_segments as u64,
+        "segment_size": BIG_DATA_SEGMENT_SIZE as u64,
+        "list_offset": list_offset,
+        "segment_offsets": segment_offsets,
+        "combined_sha256": sha256_hex(&output),
+    });
+    Ok(BigData {
+        bytes: output,
+        metadata,
+    })
+}
+
 fn parse_value(
     bytes: &[u8],
     hbins: &[Hbin],
@@ -510,6 +599,7 @@ fn parse_value(
     if length > MAX_VALUE_DATA_BYTES {
         return Err(format!("regf: value data length {length} exceeds limit"));
     }
+    let mut big_data_metadata = None;
     let data_bytes: Vec<u8> = if inline {
         if length > 4 {
             return Err("regf: inline value exceeds four bytes".to_string());
@@ -522,11 +612,18 @@ fn parse_value(
         Vec::new()
     } else {
         let data_cell = cell_at(bytes, hbins, data_offset, true)?;
-        let raw = data_cell
-            .data
-            .get(..length)
-            .ok_or_else(|| "regf: value data extends past cell".to_string())?;
-        raw.to_vec()
+        let is_big_data_cell = data_cell.data.get(0..2) == Some(b"db");
+        if is_big_data_cell && (length > BIG_DATA_SEGMENT_SIZE || length > data_cell.data.len()) {
+            let parsed = parse_big_data(bytes, hbins, data_cell.data, length)?;
+            big_data_metadata = Some(parsed.metadata);
+            parsed.bytes
+        } else {
+            let raw = data_cell
+                .data
+                .get(..length)
+                .ok_or_else(|| "regf: value data extends past cell".to_string())?;
+            raw.to_vec()
+        }
     };
     *total_data_bytes = total_data_bytes
         .checked_add(data_bytes.len())
@@ -550,6 +647,9 @@ fn parse_value(
     value.insert("size".to_string(), Value::from(length as u64));
     value.insert("inline".to_string(), Value::Bool(inline));
     value.insert("data".to_string(), decoded);
+    if let Some(metadata) = big_data_metadata {
+        value.insert("big_data".to_string(), metadata);
+    }
     Ok(Value::Object(value))
 }
 
@@ -649,12 +749,26 @@ fn parse_regf(bytes: &[u8]) -> Result<Value, String> {
     for chunk in bytes[..0x1FC].as_chunks::<4>().0 {
         computed_checksum ^= u32::from_le_bytes(*chunk);
     }
-    let hbins = parse_hbins(bytes, hive_bins_data_size)?;
+    let is_transaction_log = is_transaction_log_type(file_type);
+    let is_backup = file_type == 1;
+    let sequence_delta = i64::from(primary_sequence) - i64::from(secondary_sequence);
+    let hive_data_available = hive_bins_data_size > 0
+        && HEADER_SIZE
+            .checked_add(hive_bins_data_size)
+            .is_some_and(|end| end <= bytes.len());
+    let metadata_only = is_transaction_log && !hive_data_available;
+    let hbins = if metadata_only {
+        Vec::new()
+    } else {
+        parse_hbins(bytes, hive_bins_data_size)?
+    };
     let mut security_cache: HashMap<u32, Value> = HashMap::new();
     let mut visited_keys: HashSet<u32> = HashSet::new();
     let mut key_entries: Vec<Map<String, Value>> = Vec::new();
     let mut stack: Vec<(u32, Option<usize>, Option<String>, usize)> = Vec::new();
-    stack.push((root_cell_offset, None, None, 0usize));
+    if !metadata_only {
+        stack.push((root_cell_offset, None, None, 0usize));
+    }
     let mut total_values = 0usize;
     let mut total_data_bytes = 0usize;
     let mut truncated = false;
@@ -833,11 +947,25 @@ fn parse_regf(bytes: &[u8]) -> Result<Value, String> {
         left_path.cmp(right_path)
     });
     let hive_bin_count = hbins.len();
+    let transaction_log_metadata = if is_transaction_log {
+        json!({
+            "log_kind": file_type_label(file_type),
+            "primary_sequence": primary_sequence,
+            "secondary_sequence": secondary_sequence,
+            "sequence_delta": sequence_delta,
+            "checksum_valid": stored_checksum == computed_checksum,
+            "dirty": flags & 0x1 != 0,
+            "metadata_only": metadata_only,
+        })
+    } else {
+        Value::Null
+    };
     let header = json!({
         "signature": "regf",
         "primary_sequence": primary_sequence,
         "secondary_sequence": secondary_sequence,
         "sequence_consistent": primary_sequence == secondary_sequence,
+        "sequence_delta": sequence_delta,
         "last_written": filetime_to_iso(last_written),
         "last_written_raw": last_written,
         "major_version": major_version,
@@ -845,6 +973,11 @@ fn parse_regf(bytes: &[u8]) -> Result<Value, String> {
         "version": format!("{major_version}.{minor_version}"),
         "file_type": file_type,
         "file_type_label": file_type_label(file_type),
+        "hive_role": file_type_label(file_type),
+        "is_backup": is_backup,
+        "is_transaction_log": is_transaction_log,
+        "metadata_only": metadata_only,
+        "transaction_log_metadata": transaction_log_metadata,
         "file_format": file_format,
         "file_format_label": if file_format == 1 { "direct-memory-load" } else { "unknown" },
         "root_cell_offset": root_cell_offset,
@@ -859,6 +992,7 @@ fn parse_regf(bytes: &[u8]) -> Result<Value, String> {
     });
     Ok(json!({
         "format": "regf",
+        "metadata_only": metadata_only,
         "header": header,
         "hive_bins": {
             "count": hive_bin_count,
@@ -873,11 +1007,12 @@ fn parse_regf(bytes: &[u8]) -> Result<Value, String> {
             "cycles_detected": cycles_detected,
             "subkey_entries_visited": total_subkey_entries,
             "value_data_bytes": total_data_bytes,
+            "metadata_only": metadata_only,
             "truncated": truncated,
         },
         "limitations": {
-            "big_data_cells": "db big-data cells are not decoded",
-            "transaction_logs": "log/backup hives are reported as header metadata only",
+            "big_data_cells": "db big-data cells are decoded with bounded segment count/length validation",
+            "transaction_logs": "log hives are parsed when hive bins are present; otherwise bounded base-block metadata is reported with metadata_only",
             "volatile_subkeys_parsed": true,
         },
     }))

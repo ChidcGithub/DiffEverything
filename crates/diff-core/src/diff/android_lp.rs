@@ -11,6 +11,7 @@
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 const LP_SECTOR_SIZE: u64 = 512;
 const LP_PARTITION_RESERVED_BYTES: u64 = 4096;
@@ -221,6 +222,15 @@ pub(crate) fn is_android_lp_volume(bytes: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct LpExtentInfo {
+    num_sectors: u64,
+    target_type: u32,
+    target_data: u64,
+    target_source: u32,
+    within_block_device: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct LpTableDescriptor {
     offset: u32,
     num_entries: u32,
@@ -407,6 +417,7 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
     let block_device_table = block_devices_desc.slice(tables, "block device")?;
 
     let mut block_devices = Vec::new();
+    let mut block_device_sizes: Vec<u64> = Vec::new();
     for index in 0..block_devices_desc.num_entries as usize {
         let offset_in_table = index
             .checked_mul(block_devices_desc.entry_size as usize)
@@ -418,12 +429,14 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
             )
             .ok_or_else(|| "lp: truncated block device entry".to_string())?;
         let flags = read_u32_le(entry, 60).unwrap_or(0);
+        let size = read_u64_le(entry, 16).unwrap_or(0);
+        block_device_sizes.push(size);
         block_devices.push(json!({
             "index": index,
             "first_logical_sector": read_u64_le(entry, 0).unwrap_or(0),
             "alignment": read_u32_le(entry, 8).unwrap_or(0),
             "alignment_offset": read_u32_le(entry, 12).unwrap_or(0),
-            "size": read_u64_le(entry, 16).unwrap_or(0),
+            "size": size,
             "partition_name": decode_name(entry.get(24..60).unwrap_or(&[])),
             "flags": flags,
             "slot_suffixed": flags & 0x1 != 0,
@@ -432,6 +445,7 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
     let block_device_count = block_devices_desc.num_entries as usize;
 
     let mut extents = Vec::new();
+    let mut extent_infos: Vec<LpExtentInfo> = Vec::new();
     for index in 0..extents_desc.num_entries as usize {
         let offset_in_table = index
             .checked_mul(extents_desc.entry_size as usize)
@@ -459,6 +473,32 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
                 ));
             }
         };
+        let (target_byte_start, target_byte_end) = if target_type == 0 {
+            (
+                target_data.checked_mul(LP_SECTOR_SIZE),
+                target_data
+                    .checked_add(num_sectors)
+                    .and_then(|end| end.checked_mul(LP_SECTOR_SIZE)),
+            )
+        } else {
+            (None, None)
+        };
+        let within_block_device = if target_type == 0 {
+            let device_size = block_device_sizes
+                .get(target_source as usize)
+                .copied()
+                .unwrap_or(0);
+            target_byte_end.is_some_and(|end| end <= device_size)
+        } else {
+            true
+        };
+        extent_infos.push(LpExtentInfo {
+            num_sectors,
+            target_type,
+            target_data,
+            target_source,
+            within_block_device,
+        });
         extents.push(json!({
             "index": index,
             "num_sectors": num_sectors,
@@ -466,9 +506,49 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
             "target_type_name": target_type_name,
             "target_data": target_data,
             "target_source": target_source,
+            "target_byte_start": target_byte_start,
+            "target_byte_end": target_byte_end,
+            "within_block_device": within_block_device,
         }));
     }
     let extent_count = extents_desc.num_entries as u64;
+
+    let mut linear_extents = 0u64;
+    let mut zero_extents = 0u64;
+    let mut total_sectors: Option<u64> = Some(0);
+    let mut out_of_bounds_extents = 0u64;
+    let mut all_sources: BTreeSet<u32> = BTreeSet::new();
+    let mut min_linear_target_sector: Option<u64> = None;
+    let mut max_linear_end_sector: Option<u64> = None;
+    for info in &extent_infos {
+        match info.target_type {
+            0 => {
+                linear_extents += 1;
+                all_sources.insert(info.target_source);
+                min_linear_target_sector = Some(
+                    min_linear_target_sector
+                        .map(|current| current.min(info.target_data))
+                        .unwrap_or(info.target_data),
+                );
+                if let Some(end) = info.target_data.checked_add(info.num_sectors) {
+                    max_linear_end_sector = Some(
+                        max_linear_end_sector
+                            .map(|current| current.max(end))
+                            .unwrap_or(end),
+                    );
+                }
+            }
+            1 => zero_extents += 1,
+            _ => {}
+        }
+        if !info.within_block_device {
+            out_of_bounds_extents += 1;
+        }
+        total_sectors = total_sectors.and_then(|current| current.checked_add(info.num_sectors));
+    }
+    let total_bytes = total_sectors.and_then(|sectors| sectors.checked_mul(LP_SECTOR_SIZE));
+    let extent_size_overflow =
+        total_sectors.is_none() || (total_sectors.is_some() && total_bytes.is_none());
 
     let mut groups = Vec::new();
     for index in 0..groups_desc.num_entries as usize {
@@ -525,6 +605,43 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
                 attribute_names.push(Value::String(name.to_string()));
             }
         }
+        let partition_extents = usize::try_from(first_extent_index)
+            .ok()
+            .zip(usize::try_from(num_extents).ok())
+            .and_then(|(start, count)| start.checked_add(count).map(|end| (start, end)))
+            .and_then(|(start, end)| extent_infos.get(start..end))
+            .unwrap_or(&[]);
+        let mut partition_linear = 0u64;
+        let mut partition_zero = 0u64;
+        let mut partition_total_sectors: Option<u64> = Some(0);
+        let mut partition_out_of_bounds = 0u64;
+        let mut partition_sources: BTreeSet<u32> = BTreeSet::new();
+        let mut partition_max_linear_end: Option<u64> = None;
+        for info in partition_extents {
+            match info.target_type {
+                0 => {
+                    partition_linear += 1;
+                    partition_sources.insert(info.target_source);
+                    if let Some(end) = info.target_data.checked_add(info.num_sectors) {
+                        partition_max_linear_end = Some(
+                            partition_max_linear_end
+                                .map(|current| current.max(end))
+                                .unwrap_or(end),
+                        );
+                    }
+                }
+                1 => partition_zero += 1,
+                _ => {}
+            }
+            if !info.within_block_device {
+                partition_out_of_bounds += 1;
+            }
+            partition_total_sectors =
+                partition_total_sectors.and_then(|current| current.checked_add(info.num_sectors));
+        }
+        let partition_total_bytes =
+            partition_total_sectors.and_then(|sectors| sectors.checked_mul(LP_SECTOR_SIZE));
+        let partition_sources: Vec<u32> = partition_sources.into_iter().collect();
         partitions.push(json!({
             "index": index,
             "name": decode_name(entry.get(0..36).unwrap_or(&[])),
@@ -533,9 +650,20 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
             "first_extent_index": first_extent_index,
             "num_extents": num_extents,
             "group_index": group_index,
+            "extent_summary": {
+                "extent_count": num_extents,
+                "linear_extents": partition_linear,
+                "zero_extents": partition_zero,
+                "total_sectors": partition_total_sectors,
+                "total_bytes": partition_total_bytes,
+                "block_device_sources": partition_sources,
+                "out_of_bounds_extents": partition_out_of_bounds,
+                "max_linear_end_sector": partition_max_linear_end,
+            },
         }));
     }
 
+    let all_sources: Vec<u32> = all_sources.into_iter().collect();
     Ok(json!({
         "offset": offset,
         "header": {
@@ -561,6 +689,19 @@ fn parse_lp_slot(bytes: &[u8], offset: u64, geometry: &LpGeometry) -> Result<Val
         "extents": extents,
         "groups": groups,
         "block_devices": block_devices,
+        "extent_summary": {
+            "extent_count": extent_count,
+            "linear_extents": linear_extents,
+            "zero_extents": zero_extents,
+            "total_sectors": total_sectors,
+            "total_bytes": total_bytes,
+            "size_overflow": extent_size_overflow,
+            "block_device_sources": all_sources,
+            "out_of_bounds_extents": out_of_bounds_extents,
+            "min_linear_target_sector": min_linear_target_sector,
+            "max_linear_end_sector": max_linear_end_sector,
+        },
+        "payload_analysis": "metadata_only",
     }))
 }
 
@@ -685,6 +826,17 @@ pub fn parse_android_lp(bytes: &[u8]) -> Result<Value, String> {
                         .cloned()
                         .unwrap_or_else(|| Value::Array(Vec::new())),
                 );
+                slot_json.insert(
+                    "extent_summary".to_string(),
+                    value.get("extent_summary").cloned().unwrap_or(Value::Null),
+                );
+                slot_json.insert(
+                    "payload_analysis".to_string(),
+                    value
+                        .get("payload_analysis")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
                 slot_json.insert("error".to_string(), Value::Null);
             }
             None => {
@@ -693,6 +845,8 @@ pub fn parse_android_lp(bytes: &[u8]) -> Result<Value, String> {
                 slot_json.insert("extents".to_string(), Value::Array(Vec::new()));
                 slot_json.insert("groups".to_string(), Value::Array(Vec::new()));
                 slot_json.insert("block_devices".to_string(), Value::Array(Vec::new()));
+                slot_json.insert("extent_summary".to_string(), Value::Null);
+                slot_json.insert("payload_analysis".to_string(), Value::Null);
                 slot_json.insert(
                     "error".to_string(),
                     Value::String(

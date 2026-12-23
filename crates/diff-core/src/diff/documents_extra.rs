@@ -1,3 +1,4 @@
+use crate::diff::package::Package;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use quick_xml::events::{BytesRef, Event};
@@ -13,6 +14,8 @@ const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const MAX_RTF_GROUP_DEPTH: usize = 4096;
 const MAX_MIME_PARTS: usize = 10_000;
+const EPUB_MAX_HTML_DEPTH: usize = 128;
+const EPUB_MAX_BLOCK_CHARS: usize = 16_384;
 
 pub fn parse_odt(bytes: &[u8]) -> Result<Value, String> {
     parse_odf(bytes, "odt")
@@ -28,6 +31,26 @@ pub fn extract_odt_text(bytes: &[u8]) -> Result<String, String> {
 
 pub fn extract_odp_text(bytes: &[u8]) -> Result<String, String> {
     extract_odf_text(bytes, "odp")
+}
+
+pub fn extract_epub_text(bytes: &[u8]) -> Result<String, String> {
+    let value = parse_epub(bytes)?;
+    let mut text = String::new();
+    if let Some(chapters) = value.get("chapters").and_then(Value::as_array) {
+        for chapter in chapters {
+            let Some(chapter_text) = chapter.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if chapter_text.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(chapter_text);
+        }
+    }
+    Ok(text)
 }
 
 fn extract_odf_text(bytes: &[u8], format: &str) -> Result<String, String> {
@@ -328,7 +351,7 @@ fn xml_text_counts(xml: &[u8]) -> Result<(String, usize, usize), String> {
     Ok((text.trim().to_string(), paragraphs, slides))
 }
 
-fn append_odf_spaces(event: &quick_xml::events::BytesStart<'_>, text: &mut String) {
+pub(crate) fn append_odf_spaces(event: &quick_xml::events::BytesStart<'_>, text: &mut String) {
     let mut count = 1usize;
     for attribute in event.attributes().with_checks(false) {
         let Ok(attribute) = attribute else {
@@ -344,7 +367,7 @@ fn append_odf_spaces(event: &quick_xml::events::BytesStart<'_>, text: &mut Strin
     text.push_str(&" ".repeat(count));
 }
 
-fn xml_reference_text(reference: &BytesRef<'_>) -> Result<String, String> {
+pub(crate) fn xml_reference_text(reference: &BytesRef<'_>) -> Result<String, String> {
     if let Some(character) = reference
         .resolve_char_ref()
         .map_err(|error| error.to_string())?
@@ -782,6 +805,271 @@ fn ensure_newline(text: &mut String) {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
+}
+
+/// One extracted EPUB chapter block, using the same block granularity as the
+/// DOCX/ODT/PPTX/PDF mixed-document mapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EpubBlock {
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ParsedEpubBlocks {
+    pub(crate) blocks: Vec<EpubBlock>,
+    pub(crate) metadata: BTreeMap<String, String>,
+    pub(crate) truncated: bool,
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_epub_blocks(
+    bytes: &[u8],
+    max_blocks: usize,
+) -> Result<ParsedEpubBlocks, String> {
+    let package = Package::new(bytes)?;
+    parse_epub_document_blocks(&package, max_blocks)
+}
+
+/// Extracts chapter-scoped paragraph/heading blocks from an EPUB package so
+/// EPUB can share the mixed-document block mapper in `documents.rs`.
+pub(crate) fn parse_epub_document_blocks(
+    package: &Package<'_>,
+    max_blocks: usize,
+) -> Result<ParsedEpubBlocks, String> {
+    let container = package
+        .read("META-INF/container.xml")
+        .map_err(|_| "epub: missing META-INF/container.xml".to_string())?;
+    let rootfile = resolve_path("", &epub_rootfile(&container)?);
+    let opf = package
+        .read(&rootfile)
+        .map_err(|_| format!("epub: missing OPF {rootfile}"))?;
+    let (metadata_value, manifest, spine) = epub_package(&opf)?;
+    let encryption = if package.contains("META-INF/encryption.xml") {
+        let data = package.read("META-INF/encryption.xml")?;
+        epub_encryption(&data)?
+    } else {
+        BTreeMap::new()
+    };
+    let metadata = metadata_value
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let base = rootfile
+        .rsplit_once('/')
+        .map(|(directory, _)| directory)
+        .unwrap_or("");
+    let mut parsed = ParsedEpubBlocks {
+        blocks: Vec::new(),
+        metadata,
+        truncated: false,
+    };
+    let mut chapter_index = 0usize;
+    for idref in &spine {
+        let Some(href) = manifest.get(idref) else {
+            continue;
+        };
+        let path = resolve_path(base, href);
+        if !package.contains(&path) {
+            continue;
+        }
+        chapter_index += 1;
+        let algorithm = encryption.get(&path).cloned().or_else(|| {
+            encryption.iter().find_map(|(uri, algorithm)| {
+                (resolve_path(base, uri) == path).then(|| algorithm.clone())
+            })
+        });
+        if algorithm.is_some() {
+            continue;
+        }
+        if parsed.blocks.len() >= max_blocks {
+            parsed.truncated = true;
+            break;
+        }
+        let data = package.read(&path)?;
+        let remaining = max_blocks.saturating_sub(parsed.blocks.len());
+        let (chapter_blocks, chapter_truncated) = extract_epub_html_blocks(&data, remaining);
+        if chapter_truncated {
+            parsed.truncated = true;
+        }
+        let mut paragraph_index = 0usize;
+        for (kind, text) in chapter_blocks {
+            if parsed.blocks.len() >= max_blocks {
+                parsed.truncated = true;
+                break;
+            }
+            paragraph_index += 1;
+            parsed.blocks.push(EpubBlock {
+                path: format!("chapter[{chapter_index}]/p[{paragraph_index}]"),
+                kind,
+                text,
+            });
+        }
+        if parsed.truncated && parsed.blocks.len() >= max_blocks {
+            break;
+        }
+    }
+    Ok(parsed)
+}
+
+struct EpubBlockCollector {
+    blocks: Vec<(String, String)>,
+    max_blocks: usize,
+    truncated: bool,
+}
+
+fn extract_epub_html_blocks(data: &[u8], max_blocks: usize) -> (Vec<(String, String)>, bool) {
+    let text = String::from_utf8_lossy(data);
+    let text = text.trim_start_matches('\u{feff}');
+    let document = Html::parse_document(text);
+    let body = scraper::Selector::parse("body")
+        .ok()
+        .and_then(|selector| document.select(&selector).next());
+    let root = body.unwrap_or_else(|| document.root_element());
+    let mut collector = EpubBlockCollector {
+        blocks: Vec::new(),
+        max_blocks,
+        truncated: false,
+    };
+    collect_epub_html_blocks(root, 0, &mut collector);
+    (collector.blocks, collector.truncated)
+}
+
+fn collect_epub_html_blocks(
+    element: ElementRef<'_>,
+    depth: usize,
+    collector: &mut EpubBlockCollector,
+) {
+    if collector.truncated && collector.blocks.len() >= collector.max_blocks {
+        return;
+    }
+    if depth > EPUB_MAX_HTML_DEPTH {
+        collector.truncated = true;
+        return;
+    }
+    let name = element.value().name();
+    if matches!(name, "head" | "script" | "style" | "noscript" | "template") {
+        return;
+    }
+    if let Some(kind) = epub_html_block_kind(name) {
+        let mut raw = String::new();
+        let mut text_truncated = false;
+        collect_html_text_bounded(
+            element,
+            0,
+            &mut raw,
+            EPUB_MAX_BLOCK_CHARS,
+            &mut text_truncated,
+        );
+        if text_truncated {
+            collector.truncated = true;
+        }
+        let text = normalize_epub_block_text(&raw);
+        if !text.is_empty() {
+            if collector.blocks.len() >= collector.max_blocks {
+                collector.truncated = true;
+                return;
+            }
+            collector.blocks.push((kind.to_string(), text));
+        }
+        return;
+    }
+    for child in element.children() {
+        if let Some(child_element) = ElementRef::wrap(child) {
+            collect_epub_html_blocks(child_element, depth + 1, collector);
+        }
+    }
+}
+
+fn epub_html_block_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some("heading"),
+        "li" => Some("list-item"),
+        "p" | "pre" | "blockquote" | "dt" | "dd" | "figcaption" | "caption" | "td" | "th" => {
+            Some("paragraph")
+        }
+        _ => None,
+    }
+}
+
+fn collect_html_text_bounded(
+    element: ElementRef<'_>,
+    depth: usize,
+    output: &mut String,
+    max_chars: usize,
+    truncated: &mut bool,
+) {
+    if depth > EPUB_MAX_HTML_DEPTH {
+        *truncated = true;
+        return;
+    }
+    let name = element.value().name();
+    if matches!(name, "head" | "script" | "style" | "noscript" | "template") {
+        return;
+    }
+    if name == "br" {
+        push_bounded_html(output, "\n", max_chars, truncated);
+        return;
+    }
+    let block = is_html_block(name);
+    if block {
+        push_bounded_html(output, "\n", max_chars, truncated);
+    }
+    for child in element.children() {
+        match child.value() {
+            Node::Text(text) => push_bounded_html(output, &text.text, max_chars, truncated),
+            Node::Element(_) => {
+                if let Some(child_element) = ElementRef::wrap(child) {
+                    collect_html_text_bounded(
+                        child_element,
+                        depth + 1,
+                        output,
+                        max_chars,
+                        truncated,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if block {
+        push_bounded_html(output, "\n", max_chars, truncated);
+    }
+}
+
+fn push_bounded_html(output: &mut String, value: &str, max_chars: usize, truncated: &mut bool) {
+    if value.is_empty() {
+        return;
+    }
+    let count = output.chars().count();
+    if count >= max_chars {
+        *truncated = true;
+        return;
+    }
+    let remaining = max_chars.saturating_sub(count);
+    let mut chars = value.chars();
+    for character in chars.by_ref().take(remaining) {
+        output.push(character);
+    }
+    if chars.next().is_some() {
+        *truncated = true;
+    }
+}
+
+fn normalize_epub_block_text(raw: &str) -> String {
+    raw.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Clone, Copy)]

@@ -29,7 +29,13 @@ fn rar4_header(header_type: u8, flags: u16, body: &[u8]) -> Vec<u8> {
     header
 }
 
-fn build_rar4(name: &str, data: &[u8], unpacked_size: u32, flags: u16) -> Vec<u8> {
+fn build_rar4_method(
+    name: &str,
+    data: &[u8],
+    unpacked_size: u32,
+    flags: u16,
+    method_raw: u8,
+) -> Vec<u8> {
     let mut archive = Vec::new();
     archive.extend_from_slice(RAR4_SIGNATURE);
     archive.extend_from_slice(&rar4_header(0x73, 0, &[0u8; 6]));
@@ -42,7 +48,7 @@ fn build_rar4(name: &str, data: &[u8], unpacked_size: u32, flags: u16) -> Vec<u8
     let dos_time = (3u32 << 11) | (4 << 5) | (6 / 2);
     body[13..17].copy_from_slice(&((dos_date << 16) | dos_time).to_le_bytes());
     body[17] = 29;
-    body[18] = 0x30; // stored
+    body[18] = method_raw;
     body[19..21].copy_from_slice(&(name.len() as u16).to_le_bytes());
     body[21..25].copy_from_slice(&0x20u32.to_le_bytes());
     let mut header_body = body;
@@ -55,6 +61,10 @@ fn build_rar4(name: &str, data: &[u8], unpacked_size: u32, flags: u16) -> Vec<u8
     archive.extend_from_slice(data);
     archive.extend_from_slice(&rar4_header(0x7b, 0, &[]));
     archive
+}
+
+fn build_rar4(name: &str, data: &[u8], unpacked_size: u32, flags: u16) -> Vec<u8> {
+    build_rar4_method(name, data, unpacked_size, flags, 0x30)
 }
 
 fn rar5_block(header_data: &[u8]) -> Vec<u8> {
@@ -70,7 +80,17 @@ fn rar5_block(header_data: &[u8]) -> Vec<u8> {
     block
 }
 
-fn build_rar5(name: &str, data: &[u8], unpacked_size: u64, mtime: u32, crc: u32) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn build_rar5_full(
+    name: &str,
+    data: &[u8],
+    unpacked_size: u64,
+    mtime: u32,
+    crc: u32,
+    compression_info: u64,
+    encrypted: bool,
+    split_before: bool,
+) -> Vec<u8> {
     let mut archive = Vec::new();
     archive.extend_from_slice(RAR5_SIGNATURE);
 
@@ -82,14 +102,23 @@ fn build_rar5(name: &str, data: &[u8], unpacked_size: u64, mtime: u32, crc: u32)
 
     let hash = [0xabu8; 32];
     let mut extra_record = Vec::new();
+    if encrypted {
+        push_vint(&mut extra_record, 36); // type + version + flags + kdf count + salt/IV
+        push_vint(&mut extra_record, 0x01); // file encryption record
+        push_vint(&mut extra_record, 0);
+        push_vint(&mut extra_record, 0);
+        extra_record.push(1); // KDF count
+        extra_record.extend_from_slice(&[0u8; 32]);
+    }
     push_vint(&mut extra_record, 34); // record size: type + hash type + digest
     push_vint(&mut extra_record, 0x02); // file hash record
     push_vint(&mut extra_record, 0x00); // BLAKE2sp
     extra_record.extend_from_slice(&hash);
 
+    let header_flags: u64 = 0x0003 | if split_before { 0x0008 } else { 0 };
     let mut file_data = Vec::new();
     push_vint(&mut file_data, 2); // file header
-    push_vint(&mut file_data, 0x0003); // extra area + data area
+    push_vint(&mut file_data, header_flags); // extra area + data area
     push_vint(&mut file_data, extra_record.len() as u64);
     push_vint(&mut file_data, data.len() as u64);
     let file_flags = 0x0002 | 0x0004; // UTIME + CRC32
@@ -98,7 +127,7 @@ fn build_rar5(name: &str, data: &[u8], unpacked_size: u64, mtime: u32, crc: u32)
     push_vint(&mut file_data, 0x20);
     file_data.extend_from_slice(&mtime.to_le_bytes());
     file_data.extend_from_slice(&crc.to_le_bytes());
-    push_vint(&mut file_data, 0); // compression info
+    push_vint(&mut file_data, compression_info);
     push_vint(&mut file_data, 1); // Unix host OS
     push_vint(&mut file_data, name.len() as u64);
     file_data.extend_from_slice(name.as_bytes());
@@ -113,6 +142,10 @@ fn build_rar5(name: &str, data: &[u8], unpacked_size: u64, mtime: u32, crc: u32)
     push_vint(&mut end_data, 0);
     archive.extend_from_slice(&rar5_block(&end_data));
     archive
+}
+
+fn build_rar5(name: &str, data: &[u8], unpacked_size: u64, mtime: u32, crc: u32) -> Vec<u8> {
+    build_rar5_full(name, data, unpacked_size, mtime, crc, 0, false, false)
 }
 
 #[test]
@@ -250,4 +283,117 @@ fn rar5_header_size_vint_must_stay_bounded() {
     archive.extend_from_slice(&[0u8; 4]);
     archive.extend_from_slice(&[0x81, 0x80, 0x80, 0x00]);
     assert!(parse_rar(&archive).is_err());
+}
+
+#[test]
+fn rar4_stored_content_digest_and_unsupported_markers() {
+    let archive = build_rar4("hello.txt", b"hello", 5, 0);
+    let value = parse_rar(&archive).unwrap();
+    let content = &value["files"][0]["content"];
+    assert_eq!(content["status"], "available");
+    assert_eq!(content["available"], true);
+    assert_eq!(content["stored"], true);
+    assert_eq!(content["compression"], "store");
+    assert_eq!(content["digested_bytes"], 5);
+    assert_eq!(content["sha256"], hex(&Sha256::digest(b"hello")));
+    assert_eq!(content["preview_text"], "hello");
+    assert_eq!(content["size_mismatch"], false);
+    assert_eq!(
+        value["files"][0]["packed_sha256"],
+        value["files"][0]["content"]["sha256"]
+    );
+    assert_eq!(value["content_summary"]["digested_entries"], 1);
+    assert_eq!(value["content_summary"]["stored_only"], true);
+    assert_eq!(value["content_summary"]["external_tools"], false);
+    assert!(!value["limitations"].as_array().unwrap().is_empty());
+
+    let compressed = build_rar4_method("packed.txt", b"x", 1, 0, 0x31);
+    let value = parse_rar(&compressed).unwrap();
+    assert_eq!(
+        value["files"][0]["content"]["status"],
+        "unsupported_compression"
+    );
+    assert_eq!(value["files"][0]["content"]["available"], false);
+    assert!(value["files"][0]["content"]["sha256"].is_null());
+    assert!(
+        value["files"][0]["content"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not decompressed")
+    );
+    assert_eq!(
+        value["content_summary"]["unsupported_compression_entries"],
+        1
+    );
+    assert!(value["files"][0]["packed_sha256"].is_string());
+
+    let encrypted = build_rar4("enc.txt", b"secret", 6, 0x0004);
+    let value = parse_rar(&encrypted).unwrap();
+    assert_eq!(value["files"][0]["content"]["status"], "encrypted");
+    assert_eq!(value["files"][0]["content"]["available"], false);
+    assert!(value["files"][0]["content"]["sha256"].is_null());
+    assert_eq!(value["content_summary"]["encrypted_entries"], 1);
+
+    let split = build_rar4("part.txt", b"part", 4, 0x0001);
+    let value = parse_rar(&split).unwrap();
+    assert_eq!(value["files"][0]["content"]["status"], "split_volume");
+    assert_eq!(value["content_summary"]["split_entries"], 1);
+
+    let directory = build_rar4("dir", b"", 0, 0x00e0);
+    let value = parse_rar(&directory).unwrap();
+    assert_eq!(value["files"][0]["content"]["status"], "directory");
+    assert_eq!(value["content_summary"]["directory_entries"], 1);
+}
+
+#[test]
+fn rar5_stored_content_digest_and_unsupported_markers() {
+    let archive = build_rar5("hello.txt", b"hello", 5, 1_700_000_000, 0);
+    let value = parse_rar(&archive).unwrap();
+    let content = &value["files"][0]["content"];
+    assert_eq!(content["status"], "available");
+    assert_eq!(content["available"], true);
+    assert_eq!(content["stored"], true);
+    assert_eq!(content["method"], 0);
+    assert_eq!(content["digested_bytes"], 5);
+    assert_eq!(content["sha256"], hex(&Sha256::digest(b"hello")));
+    assert_eq!(content["preview_text"], "hello");
+    assert_eq!(content["size_mismatch"], false);
+    assert_eq!(
+        value["files"][0]["packed_sha256"],
+        value["files"][0]["content"]["sha256"]
+    );
+    assert_eq!(value["content_summary"]["digested_entries"], 1);
+
+    // The legacy fixture declared a mismatched unpacked size for stored data.
+    let legacy = build_rar5("legacy.bin", b"packed", 4096, 1, 1);
+    let value = parse_rar(&legacy).unwrap();
+    assert_eq!(value["files"][0]["content"]["status"], "available");
+    assert_eq!(value["files"][0]["content"]["size_mismatch"], true);
+
+    let compressed = build_rar5_full("a.txt", b"x", 1, 1, 1, 1 << 7, false, false);
+    let value = parse_rar(&compressed).unwrap();
+    assert_eq!(value["files"][0]["compression"]["method"], 1);
+    assert_eq!(
+        value["files"][0]["content"]["status"],
+        "unsupported_compression"
+    );
+    assert_eq!(value["files"][0]["content"]["available"], false);
+    assert_eq!(
+        value["content_summary"]["unsupported_compression_entries"],
+        1
+    );
+
+    let encrypted = build_rar5_full("e.txt", b"secret", 6, 1, 1, 0, true, false);
+    let value = parse_rar(&encrypted).unwrap();
+    assert_eq!(value["files"][0]["encrypted"], true);
+    assert_eq!(value["files"][0]["content"]["status"], "encrypted");
+    assert_eq!(value["files"][0]["content"]["available"], false);
+    assert!(value["files"][0]["content"]["sha256"].is_null());
+    assert_eq!(value["content_summary"]["encrypted_entries"], 1);
+
+    let split = build_rar5_full("s.txt", b"part", 4, 1, 1, 0, false, true);
+    let value = parse_rar(&split).unwrap();
+    assert_eq!(value["files"][0]["split_before"], true);
+    assert_eq!(value["files"][0]["content"]["status"], "split_volume");
+    assert_eq!(value["content_summary"]["split_entries"], 1);
 }

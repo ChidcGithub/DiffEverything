@@ -248,6 +248,238 @@ fn build_template() -> TemplateData {
     t.finish()
 }
 
+struct InlineTemplateBuilder {
+    code: Vec<u8>,
+}
+
+impl InlineTemplateBuilder {
+    fn new() -> Self {
+        Self {
+            code: vec![0x0F, 0x01, 0x01, 0x00],
+        }
+    }
+
+    fn open(&mut self, name: &str, with_attributes: bool) {
+        let token = if with_attributes { 0x41 } else { 0x01 };
+        self.code.push(token);
+        self.code.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        self.code.extend_from_slice(&0u32.to_le_bytes());
+        self.code.extend_from_slice(&u32::MAX.to_le_bytes());
+        if with_attributes {
+            self.code.extend_from_slice(&0u32.to_le_bytes());
+        }
+        self.code.extend_from_slice(&name_struct(name));
+    }
+
+    fn attribute_header(&mut self, name: &str) {
+        self.code.push(0x06);
+        self.code.extend_from_slice(&u32::MAX.to_le_bytes());
+        self.code.extend_from_slice(&name_struct(name));
+    }
+
+    fn attribute_literal(&mut self, name: &str, value: &str) {
+        self.attribute_header(name);
+        self.code.push(0x05);
+        self.code.push(0x01);
+        let units: Vec<u16> = value.encode_utf16().collect();
+        self.code
+            .extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for unit in units {
+            self.code.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+
+    fn text_substitution(&mut self, index: u16, type_id: u8) {
+        self.code.push(0x0D);
+        self.code.extend_from_slice(&index.to_le_bytes());
+        self.code.push(type_id);
+    }
+
+    fn close_start(&mut self) {
+        self.code.push(0x02);
+    }
+
+    fn end(&mut self) {
+        self.code.push(0x04);
+    }
+
+    fn finish(mut self) -> TemplateData {
+        self.code.push(0x00);
+        TemplateData {
+            code: self.code,
+            name_patches: Vec::new(),
+        }
+    }
+}
+
+fn build_nested_binxml_evtx() -> Vec<u8> {
+    let mut chunk = vec![0u8; 65536];
+    let record_offset = 0x200usize;
+
+    let mut outer = InlineTemplateBuilder::new();
+    outer.open("Event", true);
+    outer.attribute_literal(
+        "xmlns",
+        "http://schemas.microsoft.com/win/2004/08/events/event",
+    );
+    outer.attribute_literal("xmlns:p", "urn:outer");
+    outer.close_start();
+    outer.open("EventData", false);
+    outer.close_start();
+    outer.open("Data", true);
+    outer.attribute_literal("Name", "Nested");
+    outer.close_start();
+    outer.text_substitution(0, 0x21);
+    outer.end();
+    outer.open("Data", true);
+    outer.attribute_literal("Name", "Numbers");
+    outer.close_start();
+    outer.text_substitution(1, 0x86);
+    outer.end();
+    outer.end();
+    outer.end();
+    let outer_template = outer.finish();
+
+    let mut inner = InlineTemplateBuilder::new();
+    inner.open("Inner", true);
+    inner.attribute_literal("xmlns:p", "urn:nested");
+    inner.close_start();
+    inner.open("p:Value", false);
+    inner.close_start();
+    inner.text_substitution(0, 0x01);
+    inner.end();
+    inner.end();
+    let inner_template = inner.finish();
+
+    let inner_values = vec![(0x01u8, utf16le("inner-value"))];
+    let inner_substitutions = encode_substitutions(&inner_values);
+    let substitutions_pos = record_offset + 38 + 24 + outer_template.code.len();
+    let values_start = substitutions_pos + 4 + 4 * 2;
+    let nested_template_offset = (values_start + 4 + 10) as u32;
+    let mut nested_fragment = Vec::new();
+    nested_fragment.extend_from_slice(&[0x0F, 0x01, 0x01, 0x00]);
+    nested_fragment.push(0x0C);
+    nested_fragment.push(0x01);
+    nested_fragment.extend_from_slice(&1u32.to_le_bytes());
+    nested_fragment.extend_from_slice(&nested_template_offset.to_le_bytes());
+    nested_fragment.extend_from_slice(&0u32.to_le_bytes());
+    nested_fragment.extend_from_slice(&[0xBBu8; 16]);
+    nested_fragment.extend_from_slice(&(inner_template.code.len() as u32).to_le_bytes());
+    nested_fragment.extend_from_slice(&inner_template.code);
+    nested_fragment.extend_from_slice(&inner_substitutions);
+
+    let mut number_bytes = Vec::new();
+    for number in [1u16, 2, 3] {
+        number_bytes.extend_from_slice(&number.to_le_bytes());
+    }
+    let values = vec![(0x21u8, nested_fragment), (0x86u8, number_bytes)];
+    let (record_size, _) = write_binxml_record(
+        &mut chunk,
+        record_offset,
+        5,
+        116_444_736_000_000_000,
+        &outer_template,
+        &[0xCCu8; 16],
+        &values,
+        None,
+    );
+    let free_space = record_offset + record_size;
+    finalize_chunk(
+        &mut chunk,
+        5,
+        5,
+        record_offset,
+        record_offset,
+        record_offset + 24,
+        free_space,
+    );
+    finalize_file(&chunk)
+}
+
+fn build_array_cap_evtx() -> Vec<u8> {
+    let mut chunk = vec![0u8; 65536];
+    let record_offset = 0x200usize;
+    let mut template = InlineTemplateBuilder::new();
+    template.open("Event", true);
+    template.attribute_literal(
+        "xmlns",
+        "http://schemas.microsoft.com/win/2004/08/events/event",
+    );
+    template.close_start();
+    template.open("EventData", false);
+    template.close_start();
+    template.open("Data", true);
+    template.attribute_literal("Name", "BigArray");
+    template.close_start();
+    template.text_substitution(0, 0x84);
+    template.end();
+    template.end();
+    template.end();
+    let template = template.finish();
+    let values = vec![(0x84u8, vec![1u8; 4097])];
+    let (record_size, _) = write_binxml_record(
+        &mut chunk,
+        record_offset,
+        9,
+        116_444_736_000_000_000,
+        &template,
+        &[0xDDu8; 16],
+        &values,
+        None,
+    );
+    let free_space = record_offset + record_size;
+    finalize_chunk(
+        &mut chunk,
+        9,
+        9,
+        record_offset,
+        record_offset,
+        record_offset + 24,
+        free_space,
+    );
+    finalize_file(&chunk)
+}
+
+fn build_malformed_nested_evtx() -> Vec<u8> {
+    let mut chunk = vec![0u8; 65536];
+    let record_offset = 0x200usize;
+    let mut template = InlineTemplateBuilder::new();
+    template.open("Event", false);
+    template.close_start();
+    template.open("EventData", false);
+    template.close_start();
+    template.open("Data", true);
+    template.attribute_literal("Name", "Bad");
+    template.close_start();
+    template.text_substitution(0, 0x21);
+    template.end();
+    template.end();
+    template.end();
+    let template = template.finish();
+    let values = vec![(0x21u8, vec![0xFFu8; 4])];
+    let (record_size, _) = write_binxml_record(
+        &mut chunk,
+        record_offset,
+        11,
+        116_444_736_000_000_000,
+        &template,
+        &[0xEEu8; 16],
+        &values,
+        None,
+    );
+    let free_space = record_offset + record_size;
+    finalize_chunk(
+        &mut chunk,
+        11,
+        11,
+        record_offset,
+        record_offset,
+        record_offset + 24,
+        free_space,
+    );
+    finalize_file(&chunk)
+}
+
 fn guid_bytes(seed: u8) -> Vec<u8> {
     (0..16)
         .map(|index| seed.wrapping_add(index as u8))
@@ -544,7 +776,21 @@ fn parses_evtx_header_chunks_records_templates_and_event_fields() {
     );
     assert_eq!(event_data_value(first, "AnsiVal")["value"], "ansi-text");
     assert_eq!(event_data_value(first, "MultiVal")["value"], "one\ntwo");
+    assert_eq!(
+        event_data_value(first, "MultiVal")["value_array"],
+        serde_json::json!(["one", "two"])
+    );
+    assert_eq!(event_data_value(first, "MultiVal")["is_array"], true);
     assert_eq!(event_data_value(first, "Literal")["value"], "literal-text");
+    assert_eq!(
+        first["namespaces"]["xmlns"],
+        "http://schemas.microsoft.com/win/2004/08/events/event"
+    );
+    assert_eq!(first["namespace_declarations"][0]["prefix"], "");
+    assert_eq!(
+        first["namespace_declarations"][0]["uri"],
+        "http://schemas.microsoft.com/win/2004/08/events/event"
+    );
     assert_eq!(first["user_data"][0]["name"], "EventXML/Param1");
     assert_eq!(first["user_data"][0]["value"], "nested-value");
     assert_eq!(first["user_data"][1]["name"], "EventXML/Nested/Param2");
@@ -573,6 +819,98 @@ fn parses_evtx_header_chunks_records_templates_and_event_fields() {
     let again =
         serde_json::to_string(&parse_evtx_file(&bytes).expect("valid evtx")).expect("serialize");
     assert_eq!(serialized, again);
+}
+
+#[test]
+fn decodes_nested_binxml_arrays_and_namespaces() {
+    let bytes = build_nested_binxml_evtx();
+    let value = parse_evtx_file(&bytes).expect("valid nested evtx");
+    let events = value["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event["record_id"], 5);
+    assert_eq!(
+        event["namespaces"]["xmlns"],
+        "http://schemas.microsoft.com/win/2004/08/events/event"
+    );
+    assert_eq!(event["namespaces"]["xmlns:p"], "urn:outer");
+    let declarations = event["namespace_declarations"]
+        .as_array()
+        .expect("namespace declarations");
+    assert!(
+        declarations
+            .iter()
+            .any(|item| item["prefix"] == "p" && item["uri"] == "urn:outer"),
+        "{declarations:?}"
+    );
+
+    let nested = event_data_value(event, "Nested");
+    assert!(
+        nested["value"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<p:Value>inner-value</p:Value>"),
+        "{nested:?}"
+    );
+    assert_eq!(nested["nested_binxml"]["kind"], "binxml");
+    assert_eq!(
+        nested["nested_binxml"]["namespaces"]["xmlns:p"],
+        "urn:nested"
+    );
+    assert_eq!(
+        nested["nested_binxml"]["namespace_declarations"][0]["prefix"],
+        "p"
+    );
+    assert!(
+        nested["nested_binxml"]["xml"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<Inner")
+    );
+
+    let numbers = event_data_value(event, "Numbers");
+    assert_eq!(numbers["value"], "1;2;3");
+    assert_eq!(numbers["value_array"], serde_json::json!([1, 2, 3]));
+    assert_eq!(numbers["is_array"], true);
+    assert_eq!(value["summary"]["decode_errors"], 0);
+}
+
+#[test]
+fn bounds_array_and_nested_binxml_caps_and_malformed_fallback() {
+    let bytes = build_array_cap_evtx();
+    let value = parse_evtx_file(&bytes).expect("array cap evtx");
+    let event = &value["events"][0];
+    let big = event_data_value(event, "BigArray");
+    assert_eq!(big["is_array"], true);
+    assert_eq!(big["value_array"].as_array().map(Vec::len), Some(4096));
+    assert_eq!(value["summary"]["strings_truncated"], true);
+    assert_eq!(value["summary"]["decode_errors"], 0);
+
+    let malformed = build_malformed_nested_evtx();
+    let value = parse_evtx_file(&malformed).expect("malformed nested substitution is marked");
+    let event = &value["events"][0];
+    assert_eq!(event["record_id"], 11);
+    assert!(
+        event["decode_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("BinXML")),
+        "{:?}",
+        event["decode_error"]
+    );
+    assert_eq!(value["summary"]["decode_errors"], 1);
+
+    let mut budget = BinXmlBudget::default();
+    let mut truncated = false;
+    let error = parse_substitutions(
+        &[],
+        0,
+        0,
+        MAX_NESTED_BINXML_DEPTH + 1,
+        &mut budget,
+        &mut truncated,
+    )
+    .expect_err("nested depth cap");
+    assert!(error.contains("nested BinXML depth"), "{error}");
 }
 
 #[test]

@@ -249,3 +249,52 @@ fn rejects_invalid_zip_documents() {
     assert!(parse_odt(b"not a zip").is_err());
     assert!(parse_epub(b"not a zip").is_err());
 }
+
+#[test]
+fn extracts_epub_blocks_with_shared_paths_and_caps() {
+    let container = r#"<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+    let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Block Book</dc:title><dc:creator>Alice</dc:creator></metadata><manifest><item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#;
+    let chapter = r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Hidden</title><style>p{color:red}</style></head><body><h1>Chapter &amp; One</h1><p>Hello <b>world</b><br/>Second line</p><script>alert(1)</script><ul><li>Item one</li></ul></body></html>"#;
+    let bytes = build_zip(&[
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", container),
+        ("OEBPS/content.opf", opf),
+        ("OEBPS/chapter1.xhtml", chapter),
+    ]);
+    let parsed = extract_epub_blocks(&bytes, 100).unwrap();
+    assert_eq!(
+        parsed.metadata.get("title").map(String::as_str),
+        Some("Block Book")
+    );
+    let blocks: Vec<(&str, &str, &str)> = parsed
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.path.as_str(),
+                block.kind.as_str(),
+                block.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        vec![
+            ("chapter[1]/p[1]", "heading", "Chapter & One"),
+            ("chapter[1]/p[2]", "paragraph", "Hello world\nSecond line"),
+            ("chapter[1]/p[3]", "list-item", "Item one"),
+        ]
+    );
+
+    let capped = extract_epub_blocks(&bytes, 1).unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.blocks.len(), 1);
+    assert_eq!(capped.blocks[0].text, "Chapter & One");
+}
+
+#[test]
+fn rejects_malformed_epub_blocks() {
+    assert!(extract_epub_blocks(b"not a zip", 10).is_err());
+    let bytes = build_zip(&[("META-INF/container.xml", "<container><rootfiles>")]);
+    assert!(extract_epub_blocks(&bytes, 10).is_err());
+}

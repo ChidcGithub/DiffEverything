@@ -7,6 +7,54 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.0-pre3` (Cyprus)
 
+## Existing Format Depth Extension Verification (post-2.0.0-pre3 working tree)
+
+Ten parallel workstreams extended existing format parsers without adding new
+format families or dependencies:
+
+- Documents/PDF: DOCX styles/theme/numbering, hyperlinks and section-scoped
+  header/footer mapping; PPTX slide size, comments, sections, layout/master
+  summaries and semantic chart data/workbook hashes; PDF XMP metadata and font
+  descriptors; ODT/ODP entity/annotation parity; EPUB chapter block extraction
+  and mixed-document mapping (including `FileKind::Epub` document routing).
+- Columnar/data: ORC bounded primitive row-stream decoding wired into
+  `parse_structured_with_budget`; Arrow IPC nested/complex columns and dictionary
+  batches; HDF5 chunked datasets, filter pipeline inversion and dense/old-group
+  links; DuckDB checksums, metadata sub-block chains, free-list and catalog
+  schema/table/column/checkpoint metadata.
+- Filesystems/archives: FAT/NTFS/HFS+ recursive traversal and bounded payload
+  SHA-256 (NTFS runlists, attribute lists and indexes; HFS+ catalog/overflow and
+  decmpfs metadata); exFAT/UDF recursive traversal and payload hashing; RAR
+  stored-entry digests and explicit content status; Android LP extent range
+  summaries/overflow flags.
+- Windows artifacts: REGF big-data (`db`) cells and transaction-log/backup
+  roles; LNK typed PropertyStore decoding and extended ID-list item bodies;
+  EVTX nested BinXML substitutions, namespaces and structured arrays.
+- Bytecode/disassembly: Java annotations, type/parameter annotations,
+  AnnotationDefault, Module attributes and MethodParameters; PDB CodeView
+  TPI/IPI type-record decoding and MSF 2.0 payload summaries; big-endian
+  ARM/AArch64, `$a`/`$t`/`$d` mode inference, instruction caps and expanded
+  RISC-V/PowerPC FP/vector/rotate decoding.
+- Text/keys: lossy decoding warnings/completeness, BOM-less UTF-16 merge and
+  detection, extensionless GBK sniffing, expanded OpenSSH certificate/SK
+  modeling and full-blob validation for option-prefixed `authorized_keys`.
+
+All new paths use explicit caps, checked arithmetic, deterministic ordering and
+malformed-input binary fallback; `--support` catalog entries and README
+capability/limitations sections were updated.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features -- -D warnings         passed
+cargo test --workspace --all-features --locked                              passed:
+  diff-cli unit 12, CLI tests 111
+  diff-core unit 1068, integration 181
+  diff-engine unit 4, integration 18
+python tools/bump-version.py --check                                         passed: 2.0.0-pre3 (Cyprus)
+```
+
 ## Adversarial Input Hardening and Boundary Audit (v2.0.0-Epre working tree)
 
 Follow-up hardening for archive budget determinism, strict XAR XML attributes

@@ -14,11 +14,36 @@ const REG_NAMES: [&str; 32] = [
     "t5", "t6",
 ];
 
+const FREG_NAMES: [&str; 32] = [
+    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1", "fa2",
+    "fa3", "fa4", "fa5", "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9",
+    "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
+];
+
 fn reg(index: u32) -> &'static str {
     REG_NAMES
         .get((index & 0x1f) as usize)
         .copied()
         .unwrap_or("zero")
+}
+
+fn freg(index: u32) -> &'static str {
+    FREG_NAMES
+        .get((index & 0x1f) as usize)
+        .copied()
+        .unwrap_or("ft0")
+}
+
+fn rounding_mode(funct3: u32) -> Option<&'static str> {
+    match funct3 {
+        0 => Some("rne"),
+        1 => Some("rtz"),
+        2 => Some("rdn"),
+        3 => Some("rup"),
+        4 => Some("rmm"),
+        7 => Some("dyn"),
+        _ => None,
+    }
 }
 
 fn read_u16(bytes: &[u8], little_endian: bool) -> Option<u16> {
@@ -227,15 +252,264 @@ fn decode_32(word: u32, address: u64, is_64: bool) -> Option<String> {
                 reg(rs1)
             ))
         }
+        0x07 => decode_load_fp(word, rd, funct3, rs1),
         0x13 => decode_op_imm(word, rd, funct3, rs1, is_64),
         0x1b if is_64 => decode_op_imm_32(word, rd, funct3, rs1),
+        0x27 => decode_store_fp(word, funct3, rs1, rs2),
         0x33 => decode_op(rd, funct3, rs1, rs2, funct7),
         0x3b if is_64 => decode_op_32(word, rd, funct3, rs1, rs2, funct7),
+        0x43 | 0x47 | 0x4b | 0x4f => decode_fp_fma(word, opcode, rd, funct3, rs1, rs2),
+        0x53 => decode_op_fp(rd, funct3, rs1, rs2, funct7),
+        0x57 => decode_vector(word, rd, funct3, rs1, rs2),
         0x0f => decode_fence(word, rd, funct3, rs1),
         0x73 => decode_system(word, rd, funct3, rs1),
         0x2f => decode_atomic(word, rd, funct3, rs1, rs2, is_64),
         _ => None,
     }
+}
+
+fn decode_load_fp(word: u32, rd: u32, funct3: u32, rs1: u32) -> Option<String> {
+    let name = match funct3 {
+        2 => "flw",
+        3 => "fld",
+        _ => return None,
+    };
+    Some(format!(
+        "{name} {}, {}({})",
+        freg(rd),
+        imm_i(word),
+        reg(rs1)
+    ))
+}
+
+fn decode_store_fp(word: u32, funct3: u32, rs1: u32, rs2: u32) -> Option<String> {
+    let name = match funct3 {
+        2 => "fsw",
+        3 => "fsd",
+        _ => return None,
+    };
+    Some(format!(
+        "{name} {}, {}({})",
+        freg(rs2),
+        imm_s(word),
+        reg(rs1)
+    ))
+}
+
+fn decode_fp_fma(
+    word: u32,
+    opcode: u32,
+    rd: u32,
+    funct3: u32,
+    rs1: u32,
+    rs2: u32,
+) -> Option<String> {
+    let rs3 = (word >> 27) & 0x1f;
+    let fmt = match (word >> 25) & 0x3 {
+        0 => "s",
+        1 => "d",
+        _ => return None,
+    };
+    let name = match opcode {
+        0x43 => "fmadd",
+        0x47 => "fmsub",
+        0x4b => "nmsub",
+        0x4f => "nmadd",
+        _ => return None,
+    };
+    let rm = rounding_mode(funct3)?;
+    Some(format!(
+        "{name}.{fmt} {}, {}, {}, {}, {rm}",
+        freg(rd),
+        freg(rs1),
+        freg(rs2),
+        freg(rs3)
+    ))
+}
+
+fn decode_op_fp(rd: u32, funct3: u32, rs1: u32, rs2: u32, funct7: u32) -> Option<String> {
+    let suffix = match funct7 & 1 {
+        0 => "s",
+        _ => "d",
+    };
+    match funct7 {
+        0x00 | 0x01 | 0x04 | 0x05 | 0x08 | 0x09 | 0x0c | 0x0d => {
+            let name = match funct7 >> 2 {
+                0x00 => "fadd",
+                0x01 => "fsub",
+                0x02 => "fmul",
+                0x03 => "fdiv",
+                _ => return None,
+            };
+            let rm = rounding_mode(funct3)?;
+            Some(format!(
+                "{name}.{suffix} {}, {}, {}, {rm}",
+                freg(rd),
+                freg(rs1),
+                freg(rs2)
+            ))
+        }
+        0x2c | 0x2d => {
+            if rs2 != 0 {
+                return None;
+            }
+            let rm = rounding_mode(funct3)?;
+            Some(format!("fsqrt.{suffix} {}, {}, {rm}", freg(rd), freg(rs1)))
+        }
+        0x10 | 0x11 => {
+            let name = match funct3 {
+                0 => "fsgnj",
+                1 => "fsgnjn",
+                2 => "fsgnjx",
+                _ => return None,
+            };
+            Some(format!(
+                "{name}.{suffix} {}, {}, {}",
+                freg(rd),
+                freg(rs1),
+                freg(rs2)
+            ))
+        }
+        0x14 | 0x15 => {
+            let name = match funct3 {
+                0 => "fmin",
+                1 => "fmax",
+                _ => return None,
+            };
+            Some(format!(
+                "{name}.{suffix} {}, {}, {}",
+                freg(rd),
+                freg(rs1),
+                freg(rs2)
+            ))
+        }
+        0x50 | 0x51 => {
+            let name = match funct3 {
+                0 => "fle",
+                1 => "flt",
+                2 => "feq",
+                _ => return None,
+            };
+            Some(format!(
+                "{name}.{suffix} {}, {}, {}",
+                reg(rd),
+                freg(rs1),
+                freg(rs2)
+            ))
+        }
+        0x60 | 0x61 => {
+            let target = match rs2 {
+                0 => "w",
+                1 => "wu",
+                2 => "l",
+                3 => "lu",
+                _ => return None,
+            };
+            let rm = rounding_mode(funct3)?;
+            Some(format!(
+                "fcvt.{target}.{suffix} {}, {}, {rm}",
+                reg(rd),
+                freg(rs1)
+            ))
+        }
+        0x68 | 0x69 => {
+            let source = match rs2 {
+                0 => "w",
+                1 => "wu",
+                2 => "l",
+                3 => "lu",
+                _ => return None,
+            };
+            let rm = rounding_mode(funct3)?;
+            Some(format!(
+                "fcvt.{suffix}.{source} {}, {}, {rm}",
+                freg(rd),
+                reg(rs1)
+            ))
+        }
+        0x20 | 0x21 => {
+            if funct7 == 0x20 && rs2 == 1 {
+                let rm = rounding_mode(funct3)?;
+                Some(format!("fcvt.s.d {}, {}, {rm}", freg(rd), freg(rs1)))
+            } else if funct7 == 0x21 && rs2 == 0 {
+                let rm = rounding_mode(funct3)?;
+                Some(format!("fcvt.d.s {}, {}, {rm}", freg(rd), freg(rs1)))
+            } else {
+                None
+            }
+        }
+        0x70 | 0x71 => {
+            if rs2 != 0 {
+                return None;
+            }
+            match funct3 {
+                0 if funct7 == 0x70 => Some(format!("fmv.x.w {}, {}", reg(rd), freg(rs1))),
+                0 if funct7 == 0x71 => Some(format!("fmv.x.d {}, {}", reg(rd), freg(rs1))),
+                1 => Some(format!("fclass.{suffix} {}, {}", reg(rd), freg(rs1))),
+                _ => None,
+            }
+        }
+        0x78 | 0x79 => {
+            if rs2 != 0 || funct3 != 0 {
+                return None;
+            }
+            let name = if funct7 == 0x78 { "fmv.w.x" } else { "fmv.d.x" };
+            Some(format!("{name} {}, {}", freg(rd), reg(rs1)))
+        }
+        _ => None,
+    }
+}
+
+fn decode_vector(word: u32, rd: u32, funct3: u32, rs1: u32, rs2: u32) -> Option<String> {
+    if funct3 == 7 {
+        if (word >> 25) == 0x40 {
+            return Some(format!("vsetvl {}, {}, {}", reg(rd), reg(rs1), reg(rs2)));
+        }
+        if (word >> 30) == 0b11 {
+            let vtype = (word >> 20) & 0x3ff;
+            return Some(format!("vsetivli {}, {}, 0x{vtype:x}", reg(rd), rs1 & 0x1f));
+        }
+        if word & 0x8000_0000 == 0 {
+            let vtype = (word >> 20) & 0x7ff;
+            return Some(format!("vsetvli {}, {}, 0x{vtype:x}", reg(rd), reg(rs1)));
+        }
+        return None;
+    }
+    let suffix = match funct3 {
+        0 => "vv",
+        3 => "vi",
+        4 => "vx",
+        _ => return None,
+    };
+    let funct6 = (word >> 26) & 0x3f;
+    let name = match funct6 {
+        0x00 => "vadd",
+        0x02 if funct3 != 3 => "vsub",
+        0x03 if funct3 != 0 => "vrsub",
+        0x04 => "vminu",
+        0x05 => "vmin",
+        0x06 => "vmaxu",
+        0x07 => "vmax",
+        0x09 => "vand",
+        0x0a => "vor",
+        0x0b => "vxor",
+        0x0c => "vrgather",
+        0x25 => "vsll",
+        0x28 => "vsrl",
+        0x29 => "vsra",
+        _ => return None,
+    };
+    let source = match funct3 {
+        0 => format!("v{}", rs1 & 0x1f),
+        3 => sign_extend((word >> 15) & 0x1f, 5).to_string(),
+        _ => reg(rs1).to_string(),
+    };
+    let mask = if (word >> 25) & 1 == 0 { ", v0.t" } else { "" };
+    Some(format!(
+        "{name}.{suffix} v{}, v{}, {source}{mask}",
+        rd & 0x1f,
+        rs2 & 0x1f
+    ))
 }
 
 fn decode_op_imm(word: u32, rd: u32, funct3: u32, rs1: u32, is_64: bool) -> Option<String> {
@@ -261,6 +535,8 @@ fn decode_op_imm(word: u32, rd: u32, funct3: u32, rs1: u32, is_64: bool) -> Opti
             0 => "srli",
             0x10 if is_64 => "srai",
             0x20 if !is_64 => "srai",
+            0x18 if is_64 => "rori",
+            0x30 if !is_64 => "rori",
             _ => return None,
         };
         return Some(format!("{name} {}, {}, {shamt}", reg(rd), reg(rs1)));
@@ -328,6 +604,7 @@ fn decode_op(rd: u32, funct3: u32, rs1: u32, rs2: u32, funct7: u32) -> Option<St
             7 => "remu",
             _ => return None,
         },
+        0x30 if funct3 == 5 => "ror",
         _ => return None,
     };
     Some(format!("{name} {}, {}, {}", reg(rd), reg(rs1), reg(rs2)))
@@ -352,6 +629,7 @@ fn decode_op_32(
         (0x01, 5) => "divuw",
         (0x01, 6) => "remw",
         (0x01, 7) => "remuw",
+        (0x30, 5) => "rorw",
         _ => return None,
     };
     Some(format!("{name} {}, {}, {}", reg(rd), reg(rs1), reg(rs2)))

@@ -164,6 +164,24 @@ enum TypeSpec {
     Interval {
         unit: i16,
     },
+    List,
+    LargeList,
+    ListView,
+    LargeListView,
+    FixedSizeList {
+        list_size: i32,
+    },
+    Struct,
+    Union {
+        dense: bool,
+        type_ids: Option<Vec<i32>>,
+    },
+    Map {
+        keys_sorted: bool,
+    },
+    RunEndEncoded,
+    BinaryView,
+    Utf8View,
 }
 
 #[derive(Clone)]
@@ -172,13 +190,25 @@ struct FieldSpec {
     nullable: bool,
     type_spec: TypeSpec,
     dictionary: Option<i64>,
+    children: Vec<FieldSpec>,
 }
 
 fn add_type(fb: &mut Fb, spec: &TypeSpec) -> Table {
     match spec {
         TypeSpec::Int { bits, signed } => fb.table(&[Cell::I32(*bits), Cell::Bool(*signed)]),
         TypeSpec::Float { precision } => fb.table(&[Cell::I16(*precision)]),
-        TypeSpec::Bool | TypeSpec::Utf8 | TypeSpec::Binary | TypeSpec::LargeUtf8 => fb.table(&[]),
+        TypeSpec::Bool
+        | TypeSpec::Utf8
+        | TypeSpec::Binary
+        | TypeSpec::LargeUtf8
+        | TypeSpec::List
+        | TypeSpec::LargeList
+        | TypeSpec::ListView
+        | TypeSpec::LargeListView
+        | TypeSpec::Struct
+        | TypeSpec::RunEndEncoded
+        | TypeSpec::BinaryView
+        | TypeSpec::Utf8View => fb.table(&[]),
         TypeSpec::FixedSizeBinary { byte_width } => fb.table(&[Cell::I32(*byte_width)]),
         TypeSpec::Decimal {
             precision,
@@ -193,6 +223,27 @@ fn add_type(fb: &mut Fb, spec: &TypeSpec) -> Table {
         TypeSpec::Time { unit, bit_width } => fb.table(&[Cell::I16(*unit), Cell::I32(*bit_width)]),
         TypeSpec::Timestamp { unit } => fb.table(&[Cell::I16(*unit)]),
         TypeSpec::Interval { unit } => fb.table(&[Cell::I16(*unit)]),
+        TypeSpec::FixedSizeList { list_size } => fb.table(&[Cell::I32(*list_size)]),
+        TypeSpec::Union { dense, type_ids } => {
+            let table = fb.table(&[
+                Cell::I16(if *dense { 1 } else { 0 }),
+                if type_ids.is_some() {
+                    Cell::Offset
+                } else {
+                    Cell::None
+                },
+            ]);
+            if let Some(ids) = type_ids {
+                let mut bytes = Vec::new();
+                for id in ids {
+                    bytes.extend_from_slice(&id.to_le_bytes());
+                }
+                let vector = fb.vector_bytes(ids.len(), &bytes);
+                fb.set_offset(&table, 1, vector);
+            }
+            table
+        }
+        TypeSpec::Map { keys_sorted } => fb.table(&[Cell::Bool(*keys_sorted)]),
     }
 }
 
@@ -208,8 +259,19 @@ fn add_field(fb: &mut Fb, spec: &FieldSpec) -> Table {
         TypeSpec::Time { .. } => 9u8,
         TypeSpec::Timestamp { .. } => 10u8,
         TypeSpec::Interval { .. } => 11u8,
+        TypeSpec::List => 12u8,
+        TypeSpec::Struct => 13u8,
+        TypeSpec::Union { .. } => 14u8,
         TypeSpec::FixedSizeBinary { .. } => 15u8,
+        TypeSpec::FixedSizeList { .. } => 16u8,
+        TypeSpec::Map { .. } => 17u8,
         TypeSpec::LargeUtf8 => 20u8,
+        TypeSpec::LargeList => 21u8,
+        TypeSpec::RunEndEncoded => 22u8,
+        TypeSpec::BinaryView => 23u8,
+        TypeSpec::Utf8View => 24u8,
+        TypeSpec::ListView => 25u8,
+        TypeSpec::LargeListView => 26u8,
     };
     let field = fb.table(&[
         Cell::Offset,
@@ -221,6 +283,11 @@ fn add_field(fb: &mut Fb, spec: &FieldSpec) -> Table {
         } else {
             Cell::None
         },
+        if spec.children.is_empty() {
+            Cell::None
+        } else {
+            Cell::Offset
+        },
     ]);
     let name = fb.string(&spec.name);
     fb.set_offset(&field, 0, name);
@@ -229,6 +296,14 @@ fn add_field(fb: &mut Fb, spec: &FieldSpec) -> Table {
     if let Some(id) = spec.dictionary {
         let dict = fb.table(&[Cell::I64(id), Cell::None, Cell::Bool(false), Cell::I16(0)]);
         fb.set_offset(&field, 4, dict.pos);
+    }
+    if !spec.children.is_empty() {
+        let (vector_pos, elements) = fb.vector_offsets(spec.children.len());
+        fb.set_offset(&field, 5, vector_pos);
+        for (child_spec, element) in spec.children.iter().zip(elements) {
+            let child = add_field(fb, child_spec);
+            fb.set_vector_offset(element, child.pos);
+        }
     }
     field
 }
@@ -371,12 +446,14 @@ fn standard_fields() -> Vec<FieldSpec> {
                 signed: true,
             },
             dictionary: None,
+            children: Vec::new(),
         },
         FieldSpec {
             name: "name".to_string(),
             nullable: true,
             type_spec: TypeSpec::Utf8,
             dictionary: None,
+            children: Vec::new(),
         },
     ]
 }
@@ -433,6 +510,129 @@ fn build_file(
     file
 }
 
+type DictionaryBlockSpec = (i64, bool, i64, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<u8>);
+
+fn build_file_with_dictionary_blocks(
+    fields: &[FieldSpec],
+    dictionary_blocks: &[DictionaryBlockSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut file = b"ARROW1\0\0".to_vec();
+    let mut dictionary_block_metadata = Vec::new();
+    for (id, is_delta, length, block_nodes, block_buffers, block_body) in dictionary_blocks {
+        let meta = build_message(
+            4,
+            2,
+            block_body.len() as i64,
+            Some((*id, *is_delta)),
+            *length,
+            block_nodes,
+            block_buffers,
+            &[],
+        );
+        let (message, metadata_length) = encapsulate(&meta, block_body, true);
+        let offset = file.len() as i64;
+        file.extend_from_slice(&message);
+        dictionary_block_metadata.push((offset, metadata_length as i32, block_body.len() as i64));
+    }
+    let meta = build_message(4, 3, body.len() as i64, None, rows, nodes, buffers, fields);
+    let (message, metadata_length) = encapsulate(&meta, body, true);
+    let block_offset = file.len() as i64;
+    file.extend_from_slice(&message);
+    let footer = build_footer(
+        4,
+        fields,
+        &dictionary_block_metadata,
+        &[(block_offset, metadata_length as i32, body.len() as i64)],
+    );
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"ARROW1");
+    file
+}
+
+fn add_record_batch_variadic(
+    fb: &mut Fb,
+    length: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    variadic: Option<&[i64]>,
+) -> Table {
+    let batch = fb.table(&[
+        Cell::I64(length),
+        Cell::Offset,
+        Cell::Offset,
+        Cell::None,
+        if variadic.is_some() {
+            Cell::Offset
+        } else {
+            Cell::None
+        },
+    ]);
+    let mut node_bytes = Vec::new();
+    for (node_length, null_count) in nodes {
+        node_bytes.extend_from_slice(&node_length.to_le_bytes());
+        node_bytes.extend_from_slice(&null_count.to_le_bytes());
+    }
+    let nodes_pos = fb.vector_bytes(nodes.len(), &node_bytes);
+    fb.set_offset(&batch, 1, nodes_pos);
+    let mut buffer_bytes = Vec::new();
+    for (offset, buffer_length) in buffers {
+        buffer_bytes.extend_from_slice(&offset.to_le_bytes());
+        buffer_bytes.extend_from_slice(&buffer_length.to_le_bytes());
+    }
+    let buffers_pos = fb.vector_bytes(buffers.len(), &buffer_bytes);
+    fb.set_offset(&batch, 2, buffers_pos);
+    if let Some(counts) = variadic {
+        let mut bytes = Vec::new();
+        for count in counts {
+            bytes.extend_from_slice(&count.to_le_bytes());
+        }
+        let variadic_pos = fb.vector_bytes(counts.len(), &bytes);
+        fb.set_offset(&batch, 4, variadic_pos);
+    }
+    batch
+}
+
+fn build_file_with_variadic(
+    fields: &[FieldSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    variadic: &[i64],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut fb = Fb::new();
+    let message = fb.table(&[
+        Cell::I16(4),
+        Cell::U8(3),
+        Cell::Offset,
+        Cell::I64(body.len() as i64),
+        Cell::None,
+    ]);
+    fb.root(&message);
+    let batch = add_record_batch_variadic(&mut fb, rows, nodes, buffers, Some(variadic));
+    fb.set_offset(&message, 2, batch.pos);
+    let meta = fb.finish();
+    let (message_bytes, metadata_length) = encapsulate(&meta, body, true);
+    let block_offset = 8i64;
+    let mut file = b"ARROW1\0\0".to_vec();
+    file.extend_from_slice(&message_bytes);
+    let footer = build_footer(
+        4,
+        fields,
+        &[],
+        &[(block_offset, metadata_length as i32, body.len() as i64)],
+    );
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"ARROW1");
+    file
+}
+
 fn pad8(bytes: &mut Vec<u8>) {
     while !bytes.len().is_multiple_of(8) {
         bytes.push(0);
@@ -475,6 +675,22 @@ fn field(name: &str, nullable: bool, type_spec: TypeSpec) -> FieldSpec {
         nullable,
         type_spec,
         dictionary: None,
+        children: Vec::new(),
+    }
+}
+
+fn field_with_children(
+    name: &str,
+    nullable: bool,
+    type_spec: TypeSpec,
+    children: Vec<FieldSpec>,
+) -> FieldSpec {
+    FieldSpec {
+        name: name.to_string(),
+        nullable,
+        type_spec,
+        dictionary: None,
+        children,
     }
 }
 
@@ -840,6 +1056,7 @@ fn summarizes_dictionary_nested_and_malformed_columns() {
                 signed: true,
             },
             dictionary: Some(5),
+            children: Vec::new(),
         },
         field("iv", false, TypeSpec::Interval { unit: 0 }),
         field(
@@ -954,4 +1171,789 @@ fn decodes_stream_record_batch_columns() {
         value["messages"][1]["body_sha256"],
         hex_lower(&Sha256::digest(&body))
     );
+}
+
+#[test]
+fn decodes_list_and_struct_columns() {
+    let fields = vec![
+        field_with_children(
+            "items",
+            true,
+            TypeSpec::List,
+            vec![field(
+                "item",
+                true,
+                TypeSpec::Int {
+                    bits: 32,
+                    signed: true,
+                },
+            )],
+        ),
+        field_with_children(
+            "record",
+            true,
+            TypeSpec::Struct,
+            vec![
+                field(
+                    "a",
+                    false,
+                    TypeSpec::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                ),
+                field("b", true, TypeSpec::Utf8),
+            ],
+        ),
+    ];
+    let mut body = BodyBuilder::new();
+    // items: [[10, 20], null]
+    body.buffer(&[0b0000_0001]);
+    let mut list_offsets = Vec::new();
+    for value in [0i32, 2, 2] {
+        list_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&list_offsets);
+    body.empty_buffer();
+    let mut item_values = Vec::new();
+    for value in [10i32, 20] {
+        item_values.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&item_values);
+    // record: [{"a": 1, "b": "x"}, null]
+    body.buffer(&[0b0000_0001]);
+    body.empty_buffer();
+    let mut a_values = Vec::new();
+    for value in [1i32, 2] {
+        a_values.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&a_values);
+    body.empty_buffer();
+    let mut b_offsets = Vec::new();
+    for value in [0i32, 1, 2] {
+        b_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&b_offsets);
+    body.buffer(b"xy");
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(2, 1), (2, 0), (2, 1), (2, 0), (2, 0)];
+    let file = build_file(&fields, 2, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid nested arrow file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns.len(), 2);
+
+    assert_eq!(columns[0]["decoded"], true);
+    assert_eq!(columns[0]["type"], "list");
+    assert_eq!(columns[0]["values"], serde_json::json!([[10, 20], null]));
+    assert_eq!(columns[0]["decoded_count"], 2);
+    assert_eq!(columns[0]["decoded_null_count"], 1);
+    assert_eq!(columns[0]["children"][0]["decoded"], true);
+    assert_eq!(
+        columns[0]["children"][0]["values"],
+        serde_json::json!([10, 20])
+    );
+
+    assert_eq!(columns[1]["decoded"], true);
+    assert_eq!(columns[1]["type"], "struct");
+    assert_eq!(
+        columns[1]["values"],
+        serde_json::json!([{"a": 1, "b": "x"}, null])
+    );
+    assert_eq!(columns[1]["decoded_null_count"], 1);
+    assert_eq!(
+        columns[1]["children"][0]["values"],
+        serde_json::json!([1, 2])
+    );
+    assert_eq!(
+        columns[1]["children"][1]["values"],
+        serde_json::json!(["x", "y"])
+    );
+    assert_eq!(value["summary"]["total_rows"], 2);
+    assert_eq!(value["summary"]["field_count"], 5);
+}
+
+#[test]
+fn decodes_dictionary_columns_and_delta_batches() {
+    let fields = vec![FieldSpec {
+        name: "cat".to_string(),
+        nullable: false,
+        type_spec: TypeSpec::Utf8,
+        dictionary: Some(9),
+        children: Vec::new(),
+    }];
+    let mut first_dict = BodyBuilder::new();
+    first_dict.empty_buffer();
+    let mut first_offsets = Vec::new();
+    for value in [0i32, 3, 7] {
+        first_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    first_dict.buffer(&first_offsets);
+    first_dict.buffer(b"redblue");
+    let (first_buffers, first_body) = first_dict.finish();
+
+    let mut delta_dict = BodyBuilder::new();
+    delta_dict.empty_buffer();
+    let mut delta_offsets = Vec::new();
+    for value in [0i32, 5] {
+        delta_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    delta_dict.buffer(&delta_offsets);
+    delta_dict.buffer(b"green");
+    let (delta_buffers, delta_body) = delta_dict.finish();
+
+    let mut indexes = BodyBuilder::new();
+    indexes.empty_buffer();
+    let mut index_bytes = Vec::new();
+    for value in [0i32, 1, 2] {
+        index_bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    indexes.buffer(&index_bytes);
+    let (index_buffers, index_body) = indexes.finish();
+
+    let dictionary_blocks: Vec<DictionaryBlockSpec> = vec![
+        (9, false, 2, vec![(2, 0)], first_buffers, first_body),
+        (9, true, 1, vec![(1, 0)], delta_buffers, delta_body),
+    ];
+    let file = build_file_with_dictionary_blocks(
+        &fields,
+        &dictionary_blocks,
+        3,
+        &[(3, 0)],
+        &index_buffers,
+        &index_body,
+    );
+    let value = parse_arrow_ipc(&file).expect("valid dictionary file");
+    let dictionaries = value["dictionaries"]
+        .as_array()
+        .expect("dictionaries array");
+    assert_eq!(dictionaries.len(), 2);
+    assert_eq!(dictionaries[0]["dictionary_decoded"], true);
+    assert_eq!(dictionaries[0]["dictionary_length"], 2);
+    assert_eq!(
+        dictionaries[0]["dictionary_values"],
+        serde_json::json!(["red", "blue"])
+    );
+    assert_eq!(dictionaries[1]["dictionary_decoded"], true);
+    assert_eq!(dictionaries[1]["dictionary_is_delta"], true);
+    assert_eq!(dictionaries[1]["dictionary_action"], "delta");
+    assert_eq!(dictionaries[1]["dictionary_length"], 3);
+    assert_eq!(
+        dictionaries[1]["dictionary_values"],
+        serde_json::json!(["red", "blue", "green"])
+    );
+    assert_eq!(dictionaries[1]["dictionary_truncated"], false);
+
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["type"], "utf8");
+    assert_eq!(column["dictionary_id"], 9);
+    assert_eq!(column["dictionary_encoded"], true);
+    assert_eq!(column["dictionary_length"], 3);
+    assert_eq!(
+        column["values"],
+        serde_json::json!(["red", "blue", "green"])
+    );
+    assert_eq!(column["decoded_count"], 3);
+    assert_eq!(
+        value["summary"]["dictionary_ids"],
+        serde_json::json!([9, 9])
+    );
+}
+
+#[test]
+fn decodes_stream_dictionary_batches_before_record_batches() {
+    let fields = vec![FieldSpec {
+        name: "cat".to_string(),
+        nullable: false,
+        type_spec: TypeSpec::Utf8,
+        dictionary: Some(4),
+        children: Vec::new(),
+    }];
+    let schema_meta = build_message(4, 1, 0, None, 0, &[], &[], &fields);
+    let (schema_message, _) = encapsulate(&schema_meta, &[], true);
+
+    let mut dict_body = BodyBuilder::new();
+    dict_body.empty_buffer();
+    let mut dict_offsets = Vec::new();
+    for value in [0i32, 8] {
+        dict_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    dict_body.buffer(&dict_offsets);
+    dict_body.buffer(b"redcolor");
+    let (dict_buffers, dict_bytes) = dict_body.finish();
+    let dict_meta = build_message(
+        4,
+        2,
+        dict_bytes.len() as i64,
+        Some((4, false)),
+        1,
+        &[(1, 0)],
+        &dict_buffers,
+        &[],
+    );
+    let (dict_message, _) = encapsulate(&dict_meta, &dict_bytes, true);
+
+    let mut record_body = BodyBuilder::new();
+    record_body.empty_buffer();
+    let mut indices = Vec::new();
+    for value in [0i32, 0] {
+        indices.extend_from_slice(&value.to_le_bytes());
+    }
+    record_body.buffer(&indices);
+    let (record_buffers, record_bytes) = record_body.finish();
+    let record_meta = build_message(
+        4,
+        3,
+        record_bytes.len() as i64,
+        None,
+        2,
+        &[(2, 0)],
+        &record_buffers,
+        &[],
+    );
+    let (record_message, _) = encapsulate(&record_meta, &record_bytes, true);
+
+    let mut stream = schema_message;
+    stream.extend_from_slice(&dict_message);
+    stream.extend_from_slice(&record_message);
+    stream.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    let value = parse_arrow_ipc(&stream).expect("valid dictionary stream");
+    assert_eq!(value["messages"][1]["dictionary_decoded"], true);
+    assert_eq!(
+        value["messages"][1]["dictionary_values"],
+        serde_json::json!(["redcolor"])
+    );
+    assert_eq!(
+        value["messages"][2]["columns"][0]["values"],
+        serde_json::json!(["redcolor", "redcolor"])
+    );
+}
+
+#[test]
+fn decodes_fixed_size_list_map_list_view_and_run_end_encoded_columns() {
+    let fields = vec![
+        field_with_children(
+            "fixed",
+            false,
+            TypeSpec::FixedSizeList { list_size: 2 },
+            vec![field(
+                "item",
+                false,
+                TypeSpec::Int {
+                    bits: 32,
+                    signed: true,
+                },
+            )],
+        ),
+        field_with_children(
+            "map",
+            false,
+            TypeSpec::Map { keys_sorted: true },
+            vec![field_with_children(
+                "entries",
+                false,
+                TypeSpec::Struct,
+                vec![
+                    field("key", false, TypeSpec::Utf8),
+                    field(
+                        "value",
+                        true,
+                        TypeSpec::Int {
+                            bits: 32,
+                            signed: true,
+                        },
+                    ),
+                ],
+            )],
+        ),
+        field_with_children(
+            "lv",
+            true,
+            TypeSpec::ListView,
+            vec![field(
+                "item",
+                false,
+                TypeSpec::Int {
+                    bits: 32,
+                    signed: true,
+                },
+            )],
+        ),
+        field_with_children(
+            "ree",
+            false,
+            TypeSpec::RunEndEncoded,
+            vec![
+                field(
+                    "run_ends",
+                    false,
+                    TypeSpec::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                ),
+                field(
+                    "values",
+                    false,
+                    TypeSpec::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                ),
+            ],
+        ),
+    ];
+    let mut body = BodyBuilder::new();
+    // fixed-size list(2): [[1, 2], [3, 4]]
+    body.empty_buffer();
+    body.empty_buffer();
+    let mut fixed_data = Vec::new();
+    for value in [1i32, 2, 3, 4] {
+        fixed_data.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&fixed_data);
+    // map: [{"key": "a", "value": 10}, {"key": "b", "value": 20}]
+    body.empty_buffer();
+    let mut map_offsets = Vec::new();
+    for value in [0i32, 1, 2] {
+        map_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&map_offsets);
+    body.empty_buffer();
+    body.empty_buffer();
+    let mut key_offsets = Vec::new();
+    for value in [0i32, 1, 2] {
+        key_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&key_offsets);
+    body.buffer(b"ab");
+    body.empty_buffer();
+    let mut map_values = Vec::new();
+    for value in [10i32, 20] {
+        map_values.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&map_values);
+    // list view: [[8, 9], null]
+    body.buffer(&[0b0000_0001]);
+    let mut lv_offsets = Vec::new();
+    for value in [1i32, 0] {
+        lv_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&lv_offsets);
+    let mut lv_sizes = Vec::new();
+    for value in [2i32, 0] {
+        lv_sizes.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&lv_sizes);
+    body.empty_buffer();
+    let mut lv_values = Vec::new();
+    for value in [7i32, 8, 9] {
+        lv_values.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&lv_values);
+    // run-end encoded: [42, 99]
+    body.empty_buffer();
+    let mut run_ends = Vec::new();
+    for value in [1i32, 2] {
+        run_ends.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&run_ends);
+    body.empty_buffer();
+    let mut ree_values = Vec::new();
+    for value in [42i32, 99] {
+        ree_values.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&ree_values);
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![
+        (2, 0),
+        (4, 0),
+        (2, 0),
+        (2, 0),
+        (2, 0),
+        (2, 0),
+        (2, 1),
+        (3, 0),
+        (2, 0),
+        (2, 0),
+        (2, 0),
+    ];
+    let file = build_file(&fields, 2, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid complex arrow file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns.len(), 4);
+    assert_eq!(columns[0]["type"], "fixed_size_list");
+    assert_eq!(columns[0]["values"], serde_json::json!([[1, 2], [3, 4]]));
+    assert_eq!(columns[1]["type"], "map");
+    assert_eq!(
+        columns[1]["values"],
+        serde_json::json!([
+            [{"key": "a", "value": 10}],
+            [{"key": "b", "value": 20}]
+        ])
+    );
+    assert_eq!(columns[2]["type"], "list_view");
+    assert_eq!(columns[2]["values"], serde_json::json!([[8, 9], null]));
+    assert_eq!(columns[2]["decoded_null_count"], 1);
+    assert_eq!(columns[3]["type"], "run_end_encoded");
+    assert_eq!(columns[3]["values"], serde_json::json!([42, 99]));
+    assert_eq!(
+        columns[3]["children"][0]["values"],
+        serde_json::json!([1, 2])
+    );
+    assert_eq!(
+        columns[3]["children"][1]["values"],
+        serde_json::json!([42, 99])
+    );
+}
+
+#[test]
+fn decodes_unions_views_and_large_list_view_columns() {
+    let fields = vec![
+        field_with_children(
+            "sparse",
+            false,
+            TypeSpec::Union {
+                dense: false,
+                type_ids: Some(vec![5, 7]),
+            },
+            vec![
+                field(
+                    "ints",
+                    false,
+                    TypeSpec::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                ),
+                field("text", true, TypeSpec::Utf8),
+            ],
+        ),
+        field_with_children(
+            "dense",
+            false,
+            TypeSpec::Union {
+                dense: true,
+                type_ids: None,
+            },
+            vec![
+                field(
+                    "ints",
+                    false,
+                    TypeSpec::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                ),
+                field("text", true, TypeSpec::Utf8),
+            ],
+        ),
+        field("inline_view", false, TypeSpec::Utf8View),
+    ];
+    let mut body = BodyBuilder::new();
+    // sparse union: [11, "hi"]
+    body.buffer(&[5u8, 7u8]);
+    body.empty_buffer();
+    let mut sparse_ints = Vec::new();
+    for value in [11i32, 0] {
+        sparse_ints.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&sparse_ints);
+    body.empty_buffer();
+    let mut sparse_offsets = Vec::new();
+    for value in [0i32, 0, 2] {
+        sparse_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&sparse_offsets);
+    body.buffer(b"hi");
+    // dense union: [5, "ok"]
+    body.buffer(&[0u8, 1u8]);
+    let mut dense_offsets = Vec::new();
+    for value in [0i32, 0] {
+        dense_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&dense_offsets);
+    body.empty_buffer();
+    body.buffer(&5i32.to_le_bytes());
+    body.empty_buffer();
+    let mut dense_text_offsets = Vec::new();
+    for value in [0i32, 2] {
+        dense_text_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&dense_text_offsets);
+    body.buffer(b"ok");
+    // inline utf8 view: ["abc", "hello"]
+    body.empty_buffer();
+    let mut views = Vec::new();
+    for text in ["abc", "hello"] {
+        let mut view = [0u8; 16];
+        view[..4].copy_from_slice(&(text.len() as i32).to_le_bytes());
+        view[4..4 + text.len()].copy_from_slice(text.as_bytes());
+        views.extend_from_slice(&view);
+    }
+    body.buffer(&views);
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(2, 0), (2, 0), (2, 0), (2, 0), (1, 0), (1, 0), (2, 0)];
+    let file = build_file(&fields, 2, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid union and view arrow file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns.len(), 3);
+    assert_eq!(columns[0]["type"], "union");
+    assert_eq!(columns[0]["values"], serde_json::json!([11, "hi"]));
+    assert_eq!(columns[1]["type"], "union");
+    assert_eq!(columns[1]["values"], serde_json::json!([5, "ok"]));
+    assert_eq!(columns[2]["type"], "utf8_view");
+    assert_eq!(columns[2]["values"], serde_json::json!(["abc", "hello"]));
+    assert_eq!(columns[2]["variadic_buffer_count"], 0);
+
+    // Variadic BinaryView and 64-bit LargeListView.
+    let fields = vec![
+        field("bin_view", false, TypeSpec::BinaryView),
+        field_with_children(
+            "llv",
+            false,
+            TypeSpec::LargeListView,
+            vec![field(
+                "item",
+                false,
+                TypeSpec::Int {
+                    bits: 32,
+                    signed: true,
+                },
+            )],
+        ),
+    ];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    let mut view = [0u8; 16];
+    view[..4].copy_from_slice(&13i32.to_le_bytes());
+    view[4..8].copy_from_slice(b"hell");
+    view[8..12].copy_from_slice(&0i32.to_le_bytes());
+    view[12..16].copy_from_slice(&0i32.to_le_bytes());
+    body.buffer(&view);
+    body.buffer(b"hello world!!");
+    body.empty_buffer();
+    body.buffer(&0i64.to_le_bytes());
+    body.buffer(&1i64.to_le_bytes());
+    body.empty_buffer();
+    body.buffer(&5i32.to_le_bytes());
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(1, 0), (1, 0), (1, 0)];
+    let file = build_file_with_variadic(&fields, 1, &nodes, &buffers, &[1], &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid variadic view arrow file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns[0]["type"], "binary_view");
+    assert_eq!(columns[0]["encoding"], "hex");
+    assert_eq!(
+        columns[0]["values"],
+        serde_json::json!([hex_lower(b"hello world!!")])
+    );
+    assert_eq!(columns[0]["variadic_buffer_count"], 1);
+    assert_eq!(columns[1]["type"], "large_list_view");
+    assert_eq!(columns[1]["values"], serde_json::json!([[5]]));
+}
+
+#[test]
+fn marks_nested_truncation_and_summarizes_malformed_offsets() {
+    let item_type = || {
+        field(
+            "item",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        )
+    };
+    let fields = vec![field_with_children(
+        "items",
+        false,
+        TypeSpec::LargeList,
+        vec![item_type()],
+    )];
+    let rows = 1500usize;
+    let mut offsets = Vec::with_capacity((rows + 1) * 8);
+    for index in 0..=rows {
+        offsets.extend_from_slice(&(index as i64).to_le_bytes());
+    }
+    let mut child_data = Vec::with_capacity(rows * 4);
+    for index in 0..rows {
+        child_data.extend_from_slice(&(index as i32).to_le_bytes());
+    }
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    body.buffer(&offsets);
+    body.empty_buffer();
+    body.buffer(&child_data);
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(rows as i64, 0), (rows as i64, 0)];
+    let file = build_file(&fields, rows as i64, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid sampled list file");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["length"], 1500);
+    assert_eq!(column["decoded_count"], 1024);
+    assert_eq!(column["sampled"], true);
+    assert_eq!(column["truncated"], true);
+    let values = column["values"].as_array().expect("values");
+    assert_eq!(values.len(), 1024);
+    assert_eq!(values[0], serde_json::json!([0]));
+    assert_eq!(values[1023], serde_json::json!([1023]));
+    assert_eq!(column["children"][0]["decoded_count"], 1500);
+
+    // Long child string is capped and marks both child and parent truncated.
+    let long = vec![b'a'; 300];
+    let fields = vec![field_with_children(
+        "texts",
+        false,
+        TypeSpec::List,
+        vec![field("item", false, TypeSpec::Utf8)],
+    )];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    let mut offsets = Vec::new();
+    for value in [0i32, 1] {
+        offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&offsets);
+    body.empty_buffer();
+    let mut child_offsets = Vec::new();
+    for value in [0i32, 300] {
+        child_offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&child_offsets);
+    body.buffer(&long);
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(1, 0), (1, 0)];
+    let file = build_file(&fields, 1, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid long nested text file");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["truncated"], true);
+    assert_eq!(column["children"][0]["truncated"], true);
+    let text = column["values"][0][0].as_str().expect("nested string");
+    assert_eq!(text.len(), MAX_DECODED_VALUE_BYTES);
+
+    // Malformed list offsets (end past child length) summarize without panic.
+    let fields = vec![field_with_children(
+        "bad",
+        false,
+        TypeSpec::List,
+        vec![item_type()],
+    )];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    let mut offsets = Vec::new();
+    for value in [0i32, 3] {
+        offsets.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&offsets);
+    body.empty_buffer();
+    let mut child_data = Vec::new();
+    for value in [1i32, 2] {
+        child_data.extend_from_slice(&value.to_le_bytes());
+    }
+    body.buffer(&child_data);
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(1, 0), (2, 0)];
+    let file = build_file(&fields, 1, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("malformed nested column is summarized");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], false);
+    assert!(column["error"].is_string());
+    assert!(
+        column["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("decoding failed"))
+    );
+
+    // Truncated list offsets buffer also summarizes safely.
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    body.buffer(&0i32.to_le_bytes());
+    body.empty_buffer();
+    body.empty_buffer();
+    let (buffers, bytes) = body.finish();
+    let nodes = vec![(1, 0), (0, 0)];
+    let file = build_file(&fields, 1, &nodes, &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("truncated nested offsets are summarized");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], false);
+    assert!(
+        column["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("offsets buffer is truncated"))
+    );
+}
+
+#[test]
+fn truncates_large_dictionary_payloads() {
+    let fields = vec![FieldSpec {
+        name: "dict".to_string(),
+        nullable: false,
+        type_spec: TypeSpec::Int {
+            bits: 32,
+            signed: true,
+        },
+        dictionary: Some(3),
+        children: Vec::new(),
+    }];
+    let dictionary_rows = MAX_DECODED_DICTIONARY_VALUES + 4;
+    let mut dict_body = BodyBuilder::new();
+    dict_body.empty_buffer();
+    let mut dict_values = Vec::with_capacity(dictionary_rows * 4);
+    for index in 0..dictionary_rows {
+        dict_values.extend_from_slice(&(index as i32).to_le_bytes());
+    }
+    dict_body.buffer(&dict_values);
+    let (dict_buffers, dict_bytes) = dict_body.finish();
+    let dictionary_blocks: Vec<DictionaryBlockSpec> = vec![(
+        3,
+        false,
+        dictionary_rows as i64,
+        vec![(dictionary_rows as i64, 0)],
+        dict_buffers,
+        dict_bytes,
+    )];
+    let mut record_body = BodyBuilder::new();
+    record_body.empty_buffer();
+    record_body.buffer(&0i32.to_le_bytes());
+    let (record_buffers, record_bytes) = record_body.finish();
+    let file = build_file_with_dictionary_blocks(
+        &fields,
+        &dictionary_blocks,
+        1,
+        &[(1, 0)],
+        &record_buffers,
+        &record_bytes,
+    );
+    let value = parse_arrow_ipc(&file).expect("valid bounded dictionary file");
+    let dictionary = &value["dictionaries"][0];
+    assert_eq!(dictionary["dictionary_decoded"], true);
+    assert_eq!(dictionary["dictionary_length"], dictionary_rows as u64);
+    assert_eq!(
+        dictionary["dictionary_decoded_count"],
+        MAX_DECODED_DICTIONARY_VALUES as u64
+    );
+    assert_eq!(dictionary["dictionary_truncated"], true);
+    assert_eq!(
+        dictionary["dictionary_values"]
+            .as_array()
+            .expect("dictionary values")
+            .len(),
+        MAX_DECODED_DICTIONARY_VALUES
+    );
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["dictionary_id"], 3);
+    assert_eq!(column["dictionary_truncated"], true);
+    assert_eq!(column["values"], serde_json::json!([0]));
 }

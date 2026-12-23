@@ -489,3 +489,346 @@ fn udf_survives_generic_malformed_corpus() {
     let seed = build_udf("VOL", "LV", "normal");
     malicious::audit_parser("udf", &seed, &[], parse_udf);
 }
+
+const TREE_PARTITION_START: usize = 263;
+const TREE_TOTAL_SECTORS: usize = 282;
+
+fn write_tree_file_entry(
+    image: &mut [u8],
+    sector: usize,
+    location: u32,
+    file_type: u8,
+    information_length: u64,
+    data_logical_block: u32,
+    data_length: u32,
+) {
+    let base = sector * UDF_SECTOR_SIZE;
+    let block = &mut image[base..base + UDF_SECTOR_SIZE];
+    put_u16_le(block, 20, 4);
+    put_u16_le(block, 24, 1);
+    block[27] = file_type;
+    put_u16_le(block, 34, 0); // short_ad
+    put_u32_le(block, 36, 1000);
+    put_u32_le(block, 40, 1000);
+    put_u32_le(block, 44, 0o755);
+    put_u16_le(block, 48, 1);
+    put_u64_le(block, 56, information_length);
+    put_u64_le(block, 64, 1);
+    write_timestamp(&mut block[72..84]);
+    write_timestamp(&mut block[84..96]);
+    write_timestamp(&mut block[96..108]);
+    write_regid(&mut block[128..160], "FEIMPL", &[0u8; 8]);
+    put_u64_le(block, 160, u64::from(location) + 0x100);
+    put_u32_le(block, 168, 0);
+    put_u32_le(block, 172, 8);
+    put_u32_le(block, 176, data_length & 0x3fff_ffff);
+    put_u32_le(block, 180, data_logical_block);
+    seal_tag(block, TAG_IDENT_FE, location);
+}
+
+fn build_udf_tree() -> Vec<u8> {
+    let mut image = vec![0u8; TREE_TOTAL_SECTORS * UDF_SECTOR_SIZE];
+    for (sector, ident) in [
+        (16usize, b"BEA01"),
+        (17usize, b"NSR03"),
+        (18usize, b"TEA01"),
+    ] {
+        let base = sector * UDF_SECTOR_SIZE;
+        image[base + 1..base + 6].copy_from_slice(ident);
+        image[base + 6] = 1;
+    }
+    // Anchor at sector 256 with a four-sector descriptor sequence.
+    {
+        let base = 256 * UDF_SECTOR_SIZE;
+        let block = &mut image[base..base + UDF_SECTOR_SIZE];
+        put_u32_le(block, 16, (4 * UDF_SECTOR_SIZE) as u32);
+        put_u32_le(block, 20, VDS_START as u32);
+        put_u32_le(block, 24, 0);
+        put_u32_le(block, 28, 0);
+        seal_tag(block, TAG_IDENT_AVDP, 256);
+    }
+    // PVD.
+    {
+        let base = VDS_START * UDF_SECTOR_SIZE;
+        let block = &mut image[base..base + UDF_SECTOR_SIZE];
+        put_u32_le(block, 16, 1);
+        put_u32_le(block, 20, 0);
+        write_dstring(&mut block[24..56], "TREEVOL");
+        put_u16_le(block, 56, 1);
+        put_u16_le(block, 58, 1);
+        put_u16_le(block, 60, 2);
+        put_u16_le(block, 62, 2);
+        put_u32_le(block, 64, 1);
+        put_u32_le(block, 68, 1);
+        write_dstring(&mut block[72..200], "VOLSET");
+        write_charspec(&mut block[200..264]);
+        write_charspec(&mut block[264..328]);
+        write_regid(&mut block[344..376], "APP", &[0u8; 8]);
+        write_timestamp(&mut block[376..388]);
+        write_regid(&mut block[388..420], "IMPL", &[0u8; 8]);
+        put_u16_le(block, 488, 1);
+        seal_tag(block, TAG_IDENT_PVD, VDS_START as u32);
+    }
+    // Partition Descriptor.
+    {
+        let base = (VDS_START + 1) * UDF_SECTOR_SIZE;
+        let block = &mut image[base..base + UDF_SECTOR_SIZE];
+        put_u32_le(block, 16, 2);
+        put_u16_le(block, 20, 1);
+        put_u16_le(block, 22, 0);
+        write_regid(&mut block[24..56], "+NSR03", &[0u8; 8]);
+        put_u32_le(block, 184, 3);
+        put_u32_le(block, 188, TREE_PARTITION_START as u32);
+        put_u32_le(block, 192, 16);
+        write_regid(&mut block[196..228], "PARTIMPL", &[0u8; 8]);
+        seal_tag(block, TAG_IDENT_PD, (VDS_START + 1) as u32);
+    }
+    // Logical Volume Descriptor.
+    {
+        let base = (VDS_START + 2) * UDF_SECTOR_SIZE;
+        let block = &mut image[base..base + UDF_SECTOR_SIZE];
+        put_u32_le(block, 16, 3);
+        write_charspec(&mut block[20..84]);
+        write_dstring(&mut block[84..212], "TREELV");
+        put_u32_le(block, 212, 2048);
+        let mut domain_suffix = [0u8; 8];
+        put_u16_le(&mut domain_suffix, 0, 0x0201);
+        write_regid(&mut block[216..248], "*OSTA UDF Compliant", &domain_suffix);
+        write_long_ad(&mut block[248..264], 2048, 0, 0);
+        put_u32_le(block, 264, 6);
+        put_u32_le(block, 268, 1);
+        write_regid(&mut block[272..304], "IMPLVD", &[0u8; 8]);
+        block[440..446].copy_from_slice(&[1, 6, 1, 0, 0, 0]);
+        seal_tag(block, TAG_IDENT_LVD, (VDS_START + 2) as u32);
+    }
+    // Terminating Descriptor.
+    {
+        let base = (VDS_START + 3) * UDF_SECTOR_SIZE;
+        let block = &mut image[base..base + UDF_SECTOR_SIZE];
+        seal_tag(block, TAG_IDENT_TD, (VDS_START + 3) as u32);
+    }
+
+    let root_directory = [
+        build_fid(".", 0x02, 1),
+        build_fid("..", 0x0a, 1),
+        build_fid("HELLO.TXT", 0x00, 3),
+        build_fid("SUBDIR", 0x02, 4),
+    ]
+    .concat();
+    let sub_directory = [
+        build_fid("CHILD.BIN", 0x00, 7),
+        build_fid("NESTED", 0x02, 8),
+    ]
+    .concat();
+    let nested_directory = build_fid("LEAF.TXT", 0x00, 11);
+
+    let base = TREE_PARTITION_START * UDF_SECTOR_SIZE;
+    // File Set Descriptor at logical block 0.
+    {
+        let block = &mut image[base..base + UDF_SECTOR_SIZE];
+        write_timestamp(&mut block[16..28]);
+        put_u16_le(block, 28, 2);
+        put_u16_le(block, 30, 2);
+        put_u32_le(block, 40, 1);
+        put_u32_le(block, 44, 0);
+        write_dstring(&mut block[112..240], "TREELV");
+        write_dstring(&mut block[304..336], "TREEFS");
+        write_long_ad(&mut block[400..416], 2048, 1, 0);
+        let mut domain_suffix = [0u8; 8];
+        put_u16_le(&mut domain_suffix, 0, 0x0201);
+        write_regid(&mut block[416..448], "*OSTA UDF Compliant", &domain_suffix);
+        seal_tag(block, TAG_IDENT_FSD, 0);
+    }
+    write_tree_file_entry(
+        &mut image,
+        TREE_PARTITION_START + 1,
+        1,
+        4,
+        root_directory.len() as u64,
+        2,
+        root_directory.len() as u32,
+    );
+    let root_data = (TREE_PARTITION_START + 2) * UDF_SECTOR_SIZE;
+    image[root_data..root_data + root_directory.len()].copy_from_slice(&root_directory);
+    write_tree_file_entry(&mut image, TREE_PARTITION_START + 3, 3, 5, 5, 5, 5);
+    write_tree_file_entry(
+        &mut image,
+        TREE_PARTITION_START + 4,
+        4,
+        4,
+        sub_directory.len() as u64,
+        6,
+        sub_directory.len() as u32,
+    );
+    let hello_data = (TREE_PARTITION_START + 5) * UDF_SECTOR_SIZE;
+    image[hello_data..hello_data + 5].copy_from_slice(b"hello");
+    let sub_data = (TREE_PARTITION_START + 6) * UDF_SECTOR_SIZE;
+    image[sub_data..sub_data + sub_directory.len()].copy_from_slice(&sub_directory);
+    write_tree_file_entry(&mut image, TREE_PARTITION_START + 7, 7, 5, 5, 9, 5);
+    write_tree_file_entry(
+        &mut image,
+        TREE_PARTITION_START + 8,
+        8,
+        4,
+        nested_directory.len() as u64,
+        10,
+        nested_directory.len() as u32,
+    );
+    let child_data = (TREE_PARTITION_START + 9) * UDF_SECTOR_SIZE;
+    image[child_data..child_data + 5].copy_from_slice(b"child");
+    let nested_data = (TREE_PARTITION_START + 10) * UDF_SECTOR_SIZE;
+    image[nested_data..nested_data + nested_directory.len()].copy_from_slice(&nested_directory);
+    write_tree_file_entry(&mut image, TREE_PARTITION_START + 11, 11, 5, 4, 12, 4);
+    let leaf_data = (TREE_PARTITION_START + 12) * UDF_SECTOR_SIZE;
+    image[leaf_data..leaf_data + 4].copy_from_slice(b"leaf");
+    image
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[test]
+fn udf_recursive_traversal_extracts_directory_tree_and_payload_digests() {
+    let image = build_udf_tree();
+    let value = parse_udf(&image).unwrap();
+    assert_eq!(value["root"]["available"], true);
+    assert_eq!(value["root"]["directory_entry_count"], 4);
+    assert_eq!(value["root"]["directory_truncated"], false);
+    assert_eq!(value["root"]["directory_cycle"], false);
+    let filesystem = &value["filesystem"];
+    assert_eq!(filesystem["truncated"], false);
+    assert_eq!(filesystem["cycle"], false);
+    assert_eq!(filesystem["rejected_path_count"], 0);
+    let entries = filesystem["entries"].as_array().unwrap();
+    let paths: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "HELLO.TXT",
+            "SUBDIR",
+            "SUBDIR/CHILD.BIN",
+            "SUBDIR/NESTED",
+            "SUBDIR/NESTED/LEAF.TXT",
+        ]
+    );
+    let hello = entries
+        .iter()
+        .find(|entry| entry["path"] == "HELLO.TXT")
+        .unwrap();
+    assert_eq!(hello["sha256"], hex(&Sha256::digest(b"hello")));
+    assert_eq!(hello["bytes_read"], 5);
+    let child = entries
+        .iter()
+        .find(|entry| entry["path"] == "SUBDIR/CHILD.BIN")
+        .unwrap();
+    assert_eq!(child["sha256"], hex(&Sha256::digest(b"child")));
+    let leaf = entries
+        .iter()
+        .find(|entry| entry["path"] == "SUBDIR/NESTED/LEAF.TXT")
+        .unwrap();
+    assert_eq!(leaf["sha256"], hex(&Sha256::digest(b"leaf")));
+    let root_entries = value["root"]["directory_entries"].as_array().unwrap();
+    assert_eq!(root_entries[0]["name"], ".");
+    assert_eq!(root_entries[2]["path"], "HELLO.TXT");
+    assert_eq!(
+        root_entries[2]["payload"]["sha256"],
+        hex(&Sha256::digest(b"hello"))
+    );
+    assert_eq!(root_entries[2]["file_entry"]["file_type_name"], "regular");
+    assert_eq!(root_entries[3]["path"], "SUBDIR");
+    assert_eq!(root_entries[3]["children"][0]["path"], "SUBDIR/CHILD.BIN");
+    assert_eq!(
+        root_entries[3]["children"][1]["children"][0]["path"],
+        "SUBDIR/NESTED/LEAF.TXT"
+    );
+    assert_eq!(
+        root_entries[3]["children"][1]["children"][0]["payload"]["preview_text"],
+        "leaf"
+    );
+}
+
+#[test]
+fn udf_recursive_file_and_directory_cycles_are_bounded() {
+    let mut image = build_udf_tree();
+    // Give CHILD.BIN two short_ad extents pointing at the same data block.
+    let child_fe = (TREE_PARTITION_START + 7) * UDF_SECTOR_SIZE;
+    put_u64_le(&mut image, child_fe + 56, 1024);
+    put_u32_le(&mut image, child_fe + 172, 16);
+    put_u32_le(&mut image, child_fe + 176, 512);
+    put_u32_le(&mut image, child_fe + 180, 9);
+    put_u32_le(&mut image, child_fe + 184, 512);
+    put_u32_le(&mut image, child_fe + 188, 9);
+    let value = parse_udf(&image).unwrap();
+    let child = &value["root"]["directory_entries"][3]["children"][0];
+    assert_eq!(child["name"], "CHILD.BIN");
+    assert_eq!(child["payload"]["cycle"], true);
+    assert_eq!(child["payload"]["truncated"], true);
+    assert_eq!(child["payload"]["bytes_read"], 512);
+    assert_eq!(value["filesystem"]["cycle"], true);
+    assert_eq!(value["filesystem"]["truncated"], true);
+
+    let mut dir_cycle = build_udf_tree();
+    let sub_data = (TREE_PARTITION_START + 6) * UDF_SECTOR_SIZE;
+    let sector = &dir_cycle[sub_data..sub_data + UDF_SECTOR_SIZE];
+    let nested_pos = find_bytes(sector, b"NESTED").unwrap();
+    let fid_start = sub_data + nested_pos - 39;
+    put_u32_le(&mut dir_cycle, fid_start + 24, 4);
+    let value = parse_udf(&dir_cycle).unwrap();
+    let nested = &value["root"]["directory_entries"][3]["children"][1];
+    assert_eq!(nested["name"], "NESTED");
+    assert_eq!(nested["directory_cycle"], true);
+    assert_eq!(nested["children_truncated"], true);
+    assert_eq!(nested["children"].as_array().map(Vec::len), Some(0));
+    assert_eq!(value["filesystem"]["cycle"], true);
+    assert_eq!(value["filesystem"]["truncated"], true);
+}
+
+#[test]
+fn udf_traversal_rejects_malformed_names_and_marks_missing_icbs() {
+    let mut image = build_udf_tree();
+    let root_data = (TREE_PARTITION_START + 2) * UDF_SECTOR_SIZE;
+    let sector = &image[root_data..root_data + UDF_SECTOR_SIZE];
+    let subdir_pos = find_bytes(sector, b"SUBDIR").unwrap();
+    image[root_data + subdir_pos..root_data + subdir_pos + 6].copy_from_slice(b"SU/DIR");
+    let value = parse_udf(&image).unwrap();
+    let root_entries = value["root"]["directory_entries"].as_array().unwrap();
+    assert_eq!(root_entries[3]["path_valid"], false);
+    assert_eq!(root_entries[3]["path_error"], "path_separator");
+    let filesystem = &value["filesystem"];
+    assert_eq!(filesystem["rejected_path_count"], 1);
+    assert_eq!(filesystem["rejected_paths"][0]["name"], "SU/DIR");
+    let paths: Vec<&str> = filesystem["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert_eq!(paths, vec!["HELLO.TXT"]);
+
+    // The original normal fixture has zeroed child ICB blocks: traversal must
+    // report unavailable children without changing the existing root flags.
+    let normal = build_udf("OLDVOL", "OLDLV", "normal");
+    let value = parse_udf(&normal).unwrap();
+    assert_eq!(value["root"]["directory_truncated"], false);
+    assert_eq!(value["root"]["directory_cycle"], false);
+    let filesystem = &value["filesystem"];
+    assert_eq!(filesystem["truncated"], true);
+    let entries = filesystem["entries"].as_array().unwrap();
+    let hello = entries
+        .iter()
+        .find(|entry| entry["path"] == "HELLO.TXT")
+        .unwrap();
+    assert_eq!(hello["available"], false);
+    assert!(hello["error"].is_string());
+    let subdir = entries
+        .iter()
+        .find(|entry| entry["path"] == "SUBDIR")
+        .unwrap();
+    assert_eq!(subdir["truncated"], true);
+}

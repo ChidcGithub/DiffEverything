@@ -372,6 +372,9 @@ pub(crate) fn parse_structured_with_budget(
         FileKind::Avro => {
             crate::diff::tabular::parse_avro_with_limits(bytes, tabular_max_rows, budget)
         }
+        FileKind::Orc => {
+            crate::diff::tabular::parse_orc_with_limits(bytes, tabular_max_rows, budget)
+        }
         _ => parse_structured(kind, bytes),
     }
 }

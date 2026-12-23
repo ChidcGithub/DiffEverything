@@ -1026,3 +1026,136 @@ fn detects_pytorch_tflite_and_flatbuffers_formats() {
         FileKind::Tflite
     );
 }
+
+#[test]
+fn detects_extensionless_gbk_text_and_rejects_binary_lookalikes() {
+    let chinese = "这是用来检测中文编码的文本，包含足够多的汉字以便识别。\r\n第二行内容。\r\n";
+    let (gbk, _, had_errors) = encoding_rs::GBK.encode(chinese);
+    assert!(!had_errors);
+    assert_eq!(detect_bytes("README", &gbk), FileKind::Text);
+    assert_eq!(detect_bytes("notes.unknown", &gbk), FileKind::Text);
+    assert!(looks_like_text(&gbk));
+    let (short_gbk, _, _) = encoding_rs::GBK.encode("中文测试\n");
+    assert_eq!(detect_bytes("README", &short_gbk), FileKind::Text);
+    let (ambiguous_gbk, _, _) = encoding_rs::GBK.encode("你好");
+    assert_eq!(detect_bytes("README", &ambiguous_gbk), FileKind::Text);
+
+    // Empty, control-heavy, NUL-containing and random data stay binary when
+    // there is no extension or a known binary extension.
+    assert_eq!(detect_bytes("unknown", b""), FileKind::Binary);
+    assert!(!looks_like_text(b""));
+    assert_eq!(detect_bytes("blob", &[1, 2, 3, 4]), FileKind::Binary);
+    assert_eq!(detect_bytes("blob", &[0xff; 64]), FileKind::Binary);
+    assert_eq!(
+        detect_bytes("blob", &[0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87]),
+        FileKind::Binary
+    );
+    assert_eq!(detect_bytes("blob", b"hello\0world"), FileKind::Binary);
+    // A GBK lead byte followed by an invalid trail byte must not sniff as text.
+    assert_eq!(
+        detect_bytes("blob", &[0xc4, 0x20, 0xff, 0xff]),
+        FileKind::Binary
+    );
+
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut random = Vec::with_capacity(512);
+    for _ in 0..512 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        random.push((state >> 24) as u8);
+    }
+    assert_eq!(detect_bytes("unknown", &random), FileKind::Binary);
+}
+
+#[test]
+fn bomless_utf16_unknown_extensions_contain_nul_bytes_but_are_text() {
+    let mut le = Vec::new();
+    let mut be = Vec::new();
+    for unit in "C:\\Users\\test\\notes.txt\r\nsecond line\r\n".encode_utf16() {
+        le.extend_from_slice(&unit.to_le_bytes());
+        be.extend_from_slice(&unit.to_be_bytes());
+    }
+    assert!(le.contains(&0));
+    assert!(be.contains(&0));
+    assert_eq!(detect_bytes("README", &le), FileKind::Text);
+    assert_eq!(detect_bytes("notes.unknown", &le), FileKind::Text);
+    assert_eq!(detect_bytes("README", &be), FileKind::Text);
+    assert_eq!(detect_bytes("notes.unknown", &be), FileKind::Text);
+
+    // Declared UTF-16 with invalid surrogates or disallowed controls is
+    // rejected conservatively instead of accepting every BOM-prefixed blob.
+    assert_eq!(
+        detect_bytes("unknown", &[0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00]),
+        FileKind::Binary
+    );
+    assert_eq!(
+        detect_bytes("unknown", &[0xFE, 0xFF, 0x00, 0x01, 0x00, 0x41]),
+        FileKind::Binary
+    );
+}
+
+#[test]
+fn ssh_detection_requires_known_wire_key_validation() {
+    const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    use base64::Engine as _;
+
+    // Comment lines before an option-prefixed authorized_keys line are
+    // accepted, including when the file has no extension.
+    let commented =
+        format!("# managed keys\n\nenvironment=\"A=B\",no-pty ssh-ed25519 {BLOB} user@host\n");
+    assert_eq!(
+        detect_bytes("authorized_keys", commented.as_bytes()),
+        FileKind::SshPublicKey
+    );
+    assert_eq!(
+        detect_bytes(
+            "README",
+            format!("restrict ssh-ed25519 {BLOB}\n").as_bytes()
+        ),
+        FileKind::SshPublicKey
+    );
+    assert_eq!(
+        detect_bytes(
+            "README",
+            format!("\u{FEFF}ssh-ed25519 {BLOB} user@host\r\n").as_bytes()
+        ),
+        FileKind::SshPublicKey
+    );
+
+    // Structurally plausible tokens whose wire blob is malformed or has an
+    // unknown key type must stay text.
+    let bad_blob = base64::engine::general_purpose::STANDARD
+        .encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x01x");
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("no-pty ssh-ed25519 {bad_blob} user@host\n").as_bytes()
+        ),
+        FileKind::Text
+    );
+    let fake_blob = base64::engine::general_purpose::STANDARD
+        .encode(b"\x00\x00\x00\x08ssh-fake\x00\x00\x00\x04abcd");
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("ssh-fake {fake_blob} comment\n").as_bytes()
+        ),
+        FileKind::Text
+    );
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("no-pty ssh-fake {fake_blob} comment\n").as_bytes()
+        ),
+        FileKind::Text
+    );
+    let trailing_blob = format!("{BLOB}AAAA");
+    assert_eq!(
+        detect_bytes(
+            "authorized_keys",
+            format!("no-pty ssh-ed25519 {trailing_blob} user@host\n").as_bytes()
+        ),
+        FileKind::Text
+    );
+}

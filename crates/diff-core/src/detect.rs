@@ -1,5 +1,5 @@
 use crate::diff::{
-    arrow_ipc, berkeley_db, dicom, duckdb, fits, hdf5, lmdb, mat, redis_rdb, rocksdb,
+    arrow_ipc, berkeley_db, dicom, duckdb, fits, hdf5, lmdb, mat, openssh_key, redis_rdb, rocksdb,
 };
 use crate::model::FileKind;
 use std::path::Path;
@@ -446,27 +446,152 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
 
 pub fn looks_like_text(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
-        return true;
+        return false;
     }
     // UTF-16 text is common on Windows and legitimately contains NUL bytes.
-    // Accept a declared BOM before the NUL check so ASCII-heavy UTF-16LE/BE
-    // is not rejected as binary.
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        return true;
+    // Validate a declared BOM before the NUL check so ASCII-heavy UTF-16LE/BE
+    // is not rejected as binary, while control-heavy or truncated UTF-16 stays
+    // conservative.
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return looks_like_declared_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return looks_like_declared_utf16(rest, false);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).is_ok() && !has_control_bytes(rest);
     }
     if bytes.contains(&0) {
         return looks_like_bomless_utf16(bytes);
     }
-    if std::str::from_utf8(bytes).is_err() {
-        return false;
+    if std::str::from_utf8(bytes).is_ok() {
+        return !has_control_bytes(bytes);
     }
-    !has_control_bytes(bytes)
+    looks_like_gbk_text(bytes)
 }
 
 fn has_control_bytes(bytes: &[u8]) -> bool {
     bytes.iter().any(|&byte| {
         (byte < 0x20 && !matches!(byte, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1b)) || byte == 0x7f
     })
+}
+
+fn looks_like_declared_utf16(bytes: &[u8], little_endian: bool) -> bool {
+    if !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let chunks = bytes.as_chunks::<2>().0;
+    let mut index = 0usize;
+    while index < chunks.len() {
+        let unit = if little_endian {
+            u16::from_le_bytes(chunks[index])
+        } else {
+            u16::from_be_bytes(chunks[index])
+        };
+        index += 1;
+        let scalar = if (0xD800..=0xDBFF).contains(&unit) {
+            if index >= chunks.len() {
+                return false;
+            }
+            let low = if little_endian {
+                u16::from_le_bytes(chunks[index])
+            } else {
+                u16::from_be_bytes(chunks[index])
+            };
+            index += 1;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return false;
+            }
+            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00)
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        } else {
+            u32::from(unit)
+        };
+        let Some(ch) = char::from_u32(scalar) else {
+            return false;
+        };
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}' | '\u{1b}') {
+            return false;
+        }
+    }
+    true
+}
+
+const GBK_SNIFF_BYTES: usize = 8192;
+const GBK_MIN_BYTES: usize = 4;
+
+/// Conservative extensionless legacy-Chinese text sniffing. Chardetng must
+/// positively identify GBK, every sampled byte must decode cleanly, and the
+/// decoded text must contain plausible printable content without controls,
+/// replacement characters or private-use noise.
+fn looks_like_gbk_text(bytes: &[u8]) -> bool {
+    if bytes.len() < GBK_MIN_BYTES || bytes.contains(&0) || has_control_bytes(bytes) {
+        return false;
+    }
+    let capped = &bytes[..bytes.len().min(GBK_SNIFF_BYTES)];
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(capped, true);
+    let guess = detector.guess(None, true);
+    // Very short GBK samples are statistically ambiguous with other CJK
+    // legacy encodings (for example "你好" is also valid EUC-KR). Accept those
+    // CJK guesses only when the strict GBK decode below succeeds.
+    let cjk_legacy_guess = guess == encoding_rs::GBK
+        || guess == encoding_rs::EUC_KR
+        || guess == encoding_rs::BIG5
+        || guess == encoding_rs::SHIFT_JIS
+        || guess == encoding_rs::EUC_JP;
+    if !cjk_legacy_guess {
+        return false;
+    }
+    // Only tolerate a multibyte sequence cut by the bounded sniff window.
+    let max_trim = if bytes.len() > capped.len() {
+        2.min(capped.len().saturating_sub(GBK_MIN_BYTES))
+    } else {
+        0
+    };
+    for trim in 0..=max_trim {
+        let sample = &capped[..capped.len() - trim];
+        let (text, had_errors) = encoding_rs::GBK.decode_without_bom_handling(sample);
+        if had_errors {
+            continue;
+        }
+        if plausible_gbk_text(&text) {
+            return true;
+        }
+    }
+    false
+}
+
+fn plausible_gbk_text(text: &str) -> bool {
+    let mut chars = 0usize;
+    let mut alphanumeric = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch == '\u{FFFD}' {
+            return false;
+        }
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t' | '\u{0b}' | '\u{0c}' | '\u{1b}') {
+                continue;
+            }
+            return false;
+        }
+        if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+            return false;
+        }
+        chars += 1;
+        if !ch.is_ascii() {
+            non_ascii += 1;
+        }
+        if ch.is_alphanumeric() {
+            alphanumeric += 1;
+        }
+    }
+    chars >= 2
+        && non_ascii >= 1
+        && alphanumeric >= 1
+        && alphanumeric.saturating_mul(10) >= chars.saturating_mul(5)
 }
 
 /// Mirror the decoder's conservative BOM-less UTF-16 heuristic: require an
@@ -845,12 +970,13 @@ fn is_pem_certificate(bytes: &[u8]) -> bool {
 }
 
 fn is_ssh_public_key(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     for raw_line in bytes.split(|&byte| byte == b'\n') {
         let Ok(line) = std::str::from_utf8(raw_line) else {
             return false;
         };
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         return is_ssh_public_key_line(line);
@@ -915,11 +1041,7 @@ fn next_ssh_field(line: &str, mut position: usize) -> Option<(&str, usize)> {
 }
 
 fn is_ssh_key_type(token: &str) -> bool {
-    (token.starts_with("ssh-") || token.starts_with("ecdsa-") || token.starts_with("sk-"))
-        && token.len() > 4
-        && token
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '@' | '.'))
+    openssh_key::is_known_key_type(token)
 }
 
 fn is_ssh_key_blob(token: &str) -> bool {
@@ -927,6 +1049,7 @@ fn is_ssh_key_blob(token: &str) -> bool {
         && token
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
+        && openssh_key::is_valid_known_key_blob(token)
 }
 
 fn is_ssh_option_list(token: &str) -> bool {

@@ -68,12 +68,10 @@ fn maybe_restore_crlf(text: String, use_crlf: bool) -> String {
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
-    // UTF-16 text legitimately contains NUL bytes; accept it when it carries
-    // a BOM, otherwise NUL is a strong binary signal.
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        return false;
-    }
-    bytes.contains(&0)
+    // UTF-16 text (with or without a BOM) legitimately contains NUL bytes.
+    // Reuse the conservative content detector so merge accepts exactly the
+    // NUL-containing inputs that the text decoder treats as UTF-16 text.
+    bytes.contains(&0) && !crate::detect::looks_like_text(bytes)
 }
 
 pub fn merge_files(base: &Path, left: &Path, right: &Path) -> Result<MergeResult> {
@@ -106,3 +104,7 @@ pub fn merge_files(base: &Path, left: &Path, right: &Path) -> Result<MergeResult
     }
     Ok(merge_text(&base_bytes, &left_bytes, &right_bytes))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/merge.rs"]
+mod tests;

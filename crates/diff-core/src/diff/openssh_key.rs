@@ -11,6 +11,44 @@ const MAX_LIST_ITEMS: usize = 4096;
 const ED25519_KEY_BYTES: usize = 32;
 const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
 
+/// Supported OpenSSH key types that are safe to use for content detection.
+/// Signature-only WebAuthn names are deliberately excluded here.
+pub(crate) fn is_known_key_type(key_type: &str) -> bool {
+    match key_type {
+        "ssh-rsa"
+        | "ssh-dss"
+        | "ssh-ed25519"
+        | "ecdsa-sha2-nistp256"
+        | "ecdsa-sha2-nistp384"
+        | "ecdsa-sha2-nistp521"
+        | "sk-ssh-ed25519@openssh.com"
+        | "sk-ecdsa-sha2-nistp256@openssh.com"
+        | "sk-ecdsa-sha2-nistp384@openssh.com" => true,
+        _ => certificate_base_type(key_type).is_some_and(is_known_key_type),
+    }
+}
+
+/// Confirms that `encoded` is canonical base64 for a complete, known OpenSSH
+/// public key or certificate blob. Used by content detection to avoid matching
+/// arbitrary text that merely looks like an SSH key line.
+pub(crate) fn is_valid_known_key_blob(encoded: &str) -> bool {
+    let Ok(blob) = decode_blob(encoded) else {
+        return false;
+    };
+    let mut reader = Reader::new(&blob);
+    let Ok(key_type) = reader.string_utf8("key type") else {
+        return false;
+    };
+    if !is_known_key_type(&key_type) {
+        return false;
+    }
+    if let Some(base_type) = certificate_base_type(&key_type) {
+        parse_certificate_fields(base_type, &mut reader).is_ok()
+    } else {
+        parse_key_material(&key_type, &mut reader).is_ok() && reader.finish().is_ok()
+    }
+}
+
 /// Parse an OpenSSH public key line into a semantic key model.
 ///
 /// The base64 wire blob is decoded so RSA/DSA/ECDSA/Ed25519 fields can be
@@ -77,16 +115,25 @@ pub fn parse_public_key(bytes: &[u8]) -> Result<Value, String> {
 
 fn certificate_base_type(key_type: &str) -> Option<&str> {
     match key_type {
-        "ssh-rsa-cert-v01@openssh.com" => Some("ssh-rsa"),
+        "ssh-rsa-cert-v01@openssh.com"
+        | "rsa-sha2-256-cert-v01@openssh.com"
+        | "rsa-sha2-512-cert-v01@openssh.com" => Some("ssh-rsa"),
         "ssh-dss-cert-v01@openssh.com" => Some("ssh-dss"),
         "ssh-ed25519-cert-v01@openssh.com" => Some("ssh-ed25519"),
         "sk-ssh-ed25519-cert-v01@openssh.com" => Some("sk-ssh-ed25519@openssh.com"),
         "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => Some("sk-ecdsa-sha2-nistp256@openssh.com"),
+        "sk-ecdsa-sha2-nistp384-cert-v01@openssh.com" => Some("sk-ecdsa-sha2-nistp384@openssh.com"),
         kind => {
             let base = kind.strip_suffix(CERT_SUFFIX)?;
-            if (base.starts_with("ecdsa-sha2-") && base.len() > "ecdsa-sha2-".len())
-                || base == "sk-ssh-ed25519@openssh.com"
-                || base == "sk-ecdsa-sha2-nistp256@openssh.com"
+            if base
+                .strip_prefix("ecdsa-sha2-")
+                .is_some_and(|curve| matches!(curve, "nistp256" | "nistp384" | "nistp521"))
+                || matches!(
+                    base,
+                    "sk-ssh-ed25519@openssh.com"
+                        | "sk-ecdsa-sha2-nistp256@openssh.com"
+                        | "sk-ecdsa-sha2-nistp384@openssh.com"
+                )
             {
                 Some(base)
             } else {
@@ -132,6 +179,11 @@ fn parse_key_material(
             if expected_curve.is_empty() {
                 return Err("OpenSSH ECDSA key type is missing a curve name".to_string());
             }
+            if ecdsa_curve_params(expected_curve).is_none() {
+                return Err(format!(
+                    "unsupported OpenSSH ECDSA curve in key type: {expected_curve}"
+                ));
+            }
             let curve = reader.string_utf8("ECDSA curve")?;
             if curve != expected_curve {
                 return Err(format!(
@@ -151,11 +203,20 @@ fn parse_key_material(
             fields.insert("key".to_string(), Value::String(hex(&key)));
             fields.insert("application".to_string(), Value::String(application));
         }
-        "sk-ecdsa-sha2-nistp256@openssh.com" => {
-            let curve = reader.string_utf8("ECDSA curve")?;
-            if curve != "nistp256" {
+        kind if kind.starts_with("sk-ecdsa-sha2-") => {
+            let expected_curve = kind
+                .strip_prefix("sk-ecdsa-sha2-")
+                .and_then(|rest| rest.strip_suffix("@openssh.com"))
+                .ok_or_else(|| "invalid OpenSSH security key ECDSA type".to_string())?;
+            if !matches!(expected_curve, "nistp256" | "nistp384") {
                 return Err(format!(
-                    "OpenSSH security key curve mismatch: nistp256 expected, got {curve}"
+                    "unsupported OpenSSH security key ECDSA curve: {expected_curve}"
+                ));
+            }
+            let curve = reader.string_utf8("ECDSA curve")?;
+            if curve != expected_curve {
+                return Err(format!(
+                    "OpenSSH security key curve mismatch: {expected_curve} expected, got {curve}"
                 ));
             }
             let point = reader.string()?;
@@ -246,6 +307,7 @@ fn parse_string_sequence(data: &[u8], what: &str) -> Result<Vec<String>, String>
 fn parse_certificate_options(data: &[u8], what: &str) -> Result<Value, String> {
     let mut reader = Reader::new(data);
     let mut options = Map::new();
+    let mut previous: Option<String> = None;
     while !reader.is_empty() {
         if options.len() >= MAX_LIST_ITEMS {
             return Err(format!("too many OpenSSH certificate {what} entries"));
@@ -254,13 +316,53 @@ fn parse_certificate_options(data: &[u8], what: &str) -> Result<Value, String> {
         if name.is_empty() {
             return Err(format!("empty OpenSSH certificate {what} name"));
         }
-        let value = reader.string()?;
-        if options.contains_key(&name) {
-            return Err(format!("duplicate OpenSSH certificate {what}: {name}"));
+        if let Some(previous) = previous.as_deref() {
+            if name == previous {
+                return Err(format!("duplicate OpenSSH certificate {what}: {name}"));
+            }
+            if name.as_str() < previous {
+                return Err(format!(
+                    "OpenSSH certificate {what} entries are not lexically ordered: {name} after {previous}"
+                ));
+            }
         }
-        options.insert(name, Value::String(hex(&value)));
+        let value = reader.string()?;
+        validate_certificate_option_value(what, &name, &value)?;
+        options.insert(name.clone(), Value::String(hex(&value)));
+        previous = Some(name);
     }
     Ok(Value::Object(options))
+}
+
+fn validate_certificate_option_value(what: &str, name: &str, value: &[u8]) -> Result<(), String> {
+    let empty_only = match what {
+        "critical option" => matches!(name, "verify-required"),
+        "extension" => matches!(
+            name,
+            "no-touch-required"
+                | "permit-X11-forwarding"
+                | "permit-agent-forwarding"
+                | "permit-port-forwarding"
+                | "permit-pty"
+                | "permit-user-rc"
+        ),
+        _ => false,
+    };
+    if empty_only && !value.is_empty() {
+        return Err(format!(
+            "OpenSSH certificate {what} {name} must have an empty value"
+        ));
+    }
+    if what == "critical option" && matches!(name, "force-command" | "source-address") {
+        std::str::from_utf8(value)
+            .map_err(|_| format!("invalid UTF-8 in OpenSSH certificate {what} value: {name}"))?;
+        if value.contains(&0) {
+            return Err(format!(
+                "NUL byte in OpenSSH certificate {what} value: {name}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_nested_public_key(blob: &[u8]) -> Result<Value, String> {
@@ -289,11 +391,84 @@ fn parse_signature_blob(blob: &[u8]) -> Result<Value, String> {
     let mut reader = Reader::new(blob);
     let algorithm = reader.string_utf8("signature algorithm")?;
     let signature = reader.string()?;
-    reader.finish()?;
     let mut object = Map::new();
-    object.insert("algorithm".to_string(), Value::String(algorithm));
+    object.insert("algorithm".to_string(), Value::String(algorithm.clone()));
     object.insert("blob_hex".to_string(), Value::String(hex(&signature)));
+    if is_ecdsa_signature_algorithm(&algorithm) {
+        let (r, s) = parse_ecdsa_signature(&signature)?;
+        object.insert("r".to_string(), Value::String(hex(&r)));
+        object.insert("s".to_string(), Value::String(hex(&s)));
+    }
+    if is_sk_signature_algorithm(&algorithm) {
+        if algorithm == "sk-ssh-ed25519@openssh.com" && signature.len() != 64 {
+            return Err(format!(
+                "invalid OpenSSH security key Ed25519 signature length: expected 64 bytes, got {}",
+                signature.len()
+            ));
+        }
+        let flags = reader.u8()?;
+        let counter = reader.u32()?;
+        object.insert("flags".to_string(), Value::Number(u64::from(flags).into()));
+        object.insert(
+            "counter".to_string(),
+            Value::Number(u64::from(counter).into()),
+        );
+        object.insert("user_presence".to_string(), Value::Bool(flags & 0x01 != 0));
+        object.insert(
+            "user_verification".to_string(),
+            Value::Bool(flags & 0x04 != 0),
+        );
+        if is_webauthn_signature_algorithm(&algorithm) {
+            let origin = reader.string_utf8("webauthn origin")?;
+            let client_data = reader.string_utf8("webauthn client data")?;
+            let extensions = reader.string()?;
+            object.insert("origin".to_string(), Value::String(origin));
+            object.insert("client_data".to_string(), Value::String(client_data));
+            object.insert("extensions".to_string(), Value::String(hex(&extensions)));
+        }
+    }
+    reader.finish()?;
     Ok(Value::Object(object))
+}
+
+fn is_webauthn_signature_algorithm(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        "webauthn-sk-ecdsa-sha2-nistp256@openssh.com"
+            | "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+            | "webauthn-sk-ecdsa-sha2-nistp384@openssh.com"
+            | "webauthn-sk-ecdsa-sha2-nistp384-cert-v01@openssh.com"
+    )
+}
+
+fn is_sk_ecdsa_signature_algorithm(algorithm: &str) -> bool {
+    matches!(
+        algorithm,
+        "sk-ecdsa-sha2-nistp256@openssh.com"
+            | "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+            | "sk-ecdsa-sha2-nistp384@openssh.com"
+            | "sk-ecdsa-sha2-nistp384-cert-v01@openssh.com"
+    ) || is_webauthn_signature_algorithm(algorithm)
+}
+
+fn is_sk_signature_algorithm(algorithm: &str) -> bool {
+    is_sk_ecdsa_signature_algorithm(algorithm)
+        || matches!(
+            algorithm,
+            "sk-ssh-ed25519@openssh.com" | "sk-ssh-ed25519-cert-v01@openssh.com"
+        )
+}
+
+fn is_ecdsa_signature_algorithm(algorithm: &str) -> bool {
+    algorithm.starts_with("ecdsa-sha2-") || is_sk_ecdsa_signature_algorithm(algorithm)
+}
+
+fn parse_ecdsa_signature(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut reader = Reader::new(data);
+    let r = reader.positive_mpint("ECDSA signature r")?;
+    let s = reader.positive_mpint("ECDSA signature s")?;
+    reader.finish()?;
+    Ok((r, s))
 }
 
 struct ParsedLine<'a> {
@@ -409,14 +584,18 @@ fn validate_ed25519_key(key: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn ecdsa_point_bits(curve: &str, point: &[u8]) -> Result<usize, String> {
-    let Some((bits, coordinate_bytes)) = (match curve {
-        "nistp256" => Some((256usize, 32usize)),
+fn ecdsa_curve_params(curve: &str) -> Option<(usize, usize)> {
+    match curve {
+        "nistp256" => Some((256, 32)),
         "nistp384" => Some((384, 48)),
         "nistp521" => Some((521, 66)),
         _ => None,
-    }) else {
-        return Ok(0);
+    }
+}
+
+fn ecdsa_point_bits(curve: &str, point: &[u8]) -> Result<usize, String> {
+    let Some((bits, coordinate_bytes)) = ecdsa_curve_params(curve) else {
+        return Err(format!("unsupported OpenSSH ECDSA curve: {curve}"));
     };
     let expected_len = 1 + 2 * coordinate_bytes;
     if point.len() != expected_len {
@@ -428,6 +607,11 @@ fn ecdsa_point_bits(curve: &str, point: &[u8]) -> Result<usize, String> {
     if point.first() != Some(&0x04) {
         return Err(format!(
             "invalid OpenSSH ECDSA point encoding for {curve}: expected uncompressed point"
+        ));
+    }
+    if point[1..].iter().all(|byte| *byte == 0) {
+        return Err(format!(
+            "invalid OpenSSH ECDSA point for {curve}: coordinates are all zero"
         ));
     }
     Ok(bits)
@@ -498,6 +682,10 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| "truncated OpenSSH key".to_string())?;
         self.position = end;
         Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.bytes(1)?[0])
     }
 
     fn u32(&mut self) -> Result<u32, String> {
