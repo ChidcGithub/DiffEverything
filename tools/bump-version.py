@@ -147,7 +147,7 @@ def transform(version: str, codename: str) -> dict[Path, str]:
         text,
         rf"(DiffEverything ){version_re} \({codename_re}\)",
         rf"\g<1>{version} ({codename})",
-        1,
+        2,
         path,
     )
     files[path] = text

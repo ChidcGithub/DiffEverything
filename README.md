@@ -40,7 +40,7 @@ cargo build --release -p diff-cli                 # standard (default syntax-cor
 cargo build --release -p diff-cli --all-features  # full
 ```
 
-**Current release:** `2.0.0-pre1 (Cyprus)` — a 2.0 pre-release, not marked Latest. See the [release notes](docs/releases/v2.0.0-pre1.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md).
+**Current release: 2.0.0-pre1 (Cyprus)** — a 2.0 pre-release, not marked Latest. See the [release notes](docs/releases/v2.0.0-pre1.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Quick Start
 
