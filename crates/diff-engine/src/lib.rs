@@ -79,17 +79,14 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
 /// between the two count vectors. This is a rigorous lower bound and is cheap
 /// enough to reject very different large inputs before starting Myers search.
 fn byte_count_lower_bound(old: &[u8], new: &[u8]) -> usize {
-    let mut counts = [0i32; 256];
+    let mut counts = [0i64; 256];
     for &byte in old {
         counts[byte as usize] += 1;
     }
     for &byte in new {
         counts[byte as usize] -= 1;
     }
-    let l1: u64 = counts
-        .iter()
-        .map(|&count| u64::from(count.unsigned_abs()))
-        .sum();
+    let l1: u64 = counts.iter().map(|&count| count.unsigned_abs()).sum();
     usize::try_from(l1).unwrap_or(usize::MAX)
 }
 
@@ -790,4 +787,45 @@ pub fn auto_diff(old: &[u8], new: &[u8]) -> AutoDiff {
 #[inline]
 pub fn auto_diff_tokens(old: &[u64], new: &[u64]) -> AutoTokenDiff {
     AutoDiffEngine::new().diff_tokens(old, new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn indel_distance(old: &[u8], new: &[u8]) -> usize {
+        let mut previous: Vec<usize> = (0..=new.len()).collect();
+        let mut current = vec![0usize; new.len() + 1];
+        for (i, &old_byte) in old.iter().enumerate() {
+            current[0] = i + 1;
+            for (j, &new_byte) in new.iter().enumerate() {
+                let replace = previous[j] + usize::from(old_byte != new_byte) * 2;
+                current[j + 1] = (previous[j + 1] + 1).min(current[j] + 1).min(replace);
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+        previous[new.len()]
+    }
+
+    #[test]
+    fn byte_count_lower_bound_never_exceeds_edit_distance() {
+        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+        for length in 1..=5 {
+            for bits in 0..(1usize << length) {
+                inputs.push(
+                    (0..length)
+                        .map(|index| ((bits >> index) & 1) as u8)
+                        .collect(),
+                );
+            }
+        }
+        for old in &inputs {
+            for new in &inputs {
+                assert!(
+                    byte_count_lower_bound(old, new) <= indel_distance(old, new),
+                    "old={old:?} new={new:?}"
+                );
+            }
+        }
+    }
 }

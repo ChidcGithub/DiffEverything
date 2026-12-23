@@ -198,7 +198,11 @@ pub(crate) fn myers_diff_bytes_with_upper(
     max_distance: usize,
     precomputed_upper: Option<Option<usize>>,
 ) -> Option<Vec<MiddleOp>> {
-    if old.len() > i32::MAX as usize || new.len() > i32::MAX as usize {
+    let base_limit = max_distance.min(old.len().saturating_add(new.len()));
+    if old.len() > i32::MAX as usize
+        || new.len() > i32::MAX as usize
+        || base_limit > i32::MAX as usize
+    {
         return myers_diff(old, new, max_distance);
     }
     match myers_diff_bytes_inner(old, new, max_distance, precomputed_upper) {
@@ -245,7 +249,7 @@ fn myers_diff_bytes_inner(
             len: n,
         }]);
     }
-    let base_limit = max_distance.min(n + m);
+    let base_limit = max_distance.min(n.saturating_add(m));
     let mut limit = base_limit;
     let upper = match precomputed_upper {
         Some(upper) => upper,
@@ -560,13 +564,16 @@ pub(crate) fn myers_diff_limited<T: MyersSymbol>(
         }]);
     }
 
-    let base_limit = max_distance.min(n + m);
+    let base_limit = max_distance.min(n.saturating_add(m));
     let mut limit = base_limit;
     if base_limit >= 2
         && let Some(upper) = T::aligned_upper_bound(old, new, base_limit)
         && upper < limit
     {
         limit = upper;
+    }
+    if limit > (isize::MAX as usize - 16) / 2 {
+        return MyersOutcome::WorkExceeded;
     }
     const PADDING: isize = 8;
     let offset = limit as isize + PADDING;
@@ -879,6 +886,28 @@ mod tests {
                     myers_diff_bytes_with_upper(&old, &new, cap, Some(None)),
                     myers_diff::<u8>(&old, &new, cap),
                     "case={case} precomputed old={old:?} new={new:?} cap={cap}"
+                );
+            }
+        }
+        for case in 0..24 {
+            let old_len = 1024 + (rng.next() % 4096) as usize;
+            let new_len = 1024 + (rng.next() % 4096) as usize;
+            let old: Vec<u8> = (0..old_len).map(|_| (rng.next() >> 24) as u8).collect();
+            let mut new = old[..new_len.min(old.len())].to_vec();
+            if new_len > old.len() {
+                new.extend((0..new_len - old.len()).map(|_| (rng.next() >> 24) as u8));
+            }
+            for _ in 0..(case % 5) {
+                if !new.is_empty() {
+                    let index = (rng.next() as usize) % new.len();
+                    new[index] ^= 0x5a;
+                }
+            }
+            for cap in [8usize, 64, 512] {
+                assert_eq!(
+                    myers_diff_bytes_with_upper(&old, &new, cap, None),
+                    myers_diff::<u8>(&old, &new, cap),
+                    "large case={case} cap={cap}"
                 );
             }
         }
