@@ -1,0 +1,299 @@
+use diff_engine::{DiffEngine, EditOp, fast_diff};
+
+fn naive_trim(old: &[u8], new: &[u8]) -> (usize, usize, usize, usize) {
+    let common = old.len().min(new.len());
+    let mut prefix = 0;
+    while prefix < common && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    if prefix == common {
+        return (prefix, 0, old.len() - prefix, new.len() - prefix);
+    }
+    let max_suffix = common - prefix;
+    let mut suffix = 0;
+    while suffix < max_suffix && old[old.len() - suffix - 1] == new[new.len() - suffix - 1] {
+        suffix += 1;
+    }
+    (
+        prefix,
+        suffix,
+        old.len() - prefix - suffix,
+        new.len() - prefix - suffix,
+    )
+}
+
+fn lcs_len(old: &[u8], new: &[u8]) -> usize {
+    let mut previous = vec![0usize; new.len() + 1];
+    let mut current = vec![0usize; new.len() + 1];
+    for &old_byte in old {
+        current[0] = 0;
+        for (index, &new_byte) in new.iter().enumerate() {
+            current[index + 1] = if old_byte == new_byte {
+                previous[index] + 1
+            } else {
+                previous[index + 1].max(current[index])
+            };
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[new.len()]
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+#[test]
+fn fast_diff_exhaustive_small_inputs() {
+    let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+    for length in 1..=4 {
+        for bits in 0..(1usize << length) {
+            let bytes = (0..length)
+                .map(|index| ((bits >> index) & 1) as u8)
+                .collect();
+            inputs.push(bytes);
+        }
+    }
+    for old in &inputs {
+        for new in &inputs {
+            let trimmed = fast_diff(old, new);
+            let expected = naive_trim(old, new);
+            assert_eq!(
+                (
+                    trimmed.common_prefix,
+                    trimmed.common_suffix,
+                    trimmed.old_middle_len,
+                    trimmed.new_middle_len,
+                ),
+                expected,
+                "old={old:?} new={new:?}"
+            );
+            assert_eq!(trimmed.is_equal(), old == new, "old={old:?} new={new:?}");
+            assert_eq!(
+                trimmed.old_middle(old),
+                &old[expected.0..old.len() - expected.1]
+            );
+            assert_eq!(
+                trimmed.new_middle(new),
+                &new[expected.0..new.len() - expected.1]
+            );
+        }
+    }
+}
+
+#[test]
+fn fast_diff_equal_aliasing_and_distinct_buffers() {
+    let data = b"the quick brown fox jumps over the lazy dog";
+    let trimmed = fast_diff(data, data);
+    assert!(trimmed.is_equal());
+    assert_eq!(trimmed.common_prefix, data.len());
+
+    let other = data.to_vec();
+    let trimmed = fast_diff(data, &other);
+    assert!(trimmed.is_equal());
+    assert_eq!(trimmed.common_prefix, data.len());
+}
+
+#[test]
+fn diff_bytes_handles_edge_cases() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"", b"abc"),
+        (b"abc", b""),
+        (b"abc", b"abc"),
+        (b"abc", b"abd"),
+        (b"abcdef", b"abXdef"),
+        (b"abcdef", b"abc"),
+        (b"abc", b"abcdef"),
+        (b"abcdef", b"Xabcdef"),
+        (b"abcdef", b"abcdefX"),
+        (b"abcdef", b"XY"),
+        (b"aaaaaa", b"aaaa"),
+        (b"aaaa", b"aaaaaa"),
+        (b"ababab", b"bababa"),
+    ];
+    for &(old, new) in cases {
+        let diff = DiffEngine::new().diff_bytes(old, new);
+        assert!(!diff.truncated, "old={old:?} new={new:?}");
+        assert_eq!(
+            diff.apply_with_inserts(old, new).as_deref(),
+            Some(new),
+            "old={old:?} new={new:?} ops={:?}",
+            diff.ops
+        );
+        assert_eq!(diff.is_equal(), old == new, "old={old:?} new={new:?}");
+        if old == new {
+            if old.is_empty() {
+                assert!(diff.ops.is_empty());
+            } else {
+                assert_eq!(
+                    diff.ops,
+                    vec![EditOp::Equal {
+                        old_start: 0,
+                        new_start: 0,
+                        len: old.len(),
+                    }]
+                );
+            }
+        }
+        let expected_cost = old.len() + new.len() - 2 * lcs_len(old, new);
+        assert_eq!(
+            diff.edit_cost(),
+            expected_cost,
+            "old={old:?} new={new:?} ops={:?}",
+            diff.ops
+        );
+    }
+}
+
+#[test]
+fn diff_bytes_random_minimal_and_lossless() {
+    let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+    let engine = DiffEngine::with_max_edit_distance(256);
+    for _ in 0..500 {
+        let old_len = rng.below(33);
+        let new_len = rng.below(33);
+        let old: Vec<u8> = (0..old_len).map(|_| b'a' + rng.below(4) as u8).collect();
+        let new: Vec<u8> = (0..new_len).map(|_| b'a' + rng.below(4) as u8).collect();
+        let diff = engine.diff_bytes(&old, &new);
+        assert!(!diff.truncated, "old={old:?} new={new:?}");
+        assert_eq!(
+            diff.apply_with_inserts(&old, &new).as_deref(),
+            Some(new.as_slice()),
+            "old={old:?} new={new:?} ops={:?}",
+            diff.ops
+        );
+        let expected_cost = old.len() + new.len() - 2 * lcs_len(&old, &new);
+        assert_eq!(
+            diff.edit_cost(),
+            expected_cost,
+            "old={old:?} new={new:?} ops={:?}",
+            diff.ops
+        );
+        let mut old_cursor = 0;
+        let mut new_cursor = 0;
+        for op in &diff.ops {
+            match *op {
+                EditOp::Equal {
+                    old_start,
+                    new_start,
+                    len,
+                } => {
+                    assert_eq!(old_start, old_cursor);
+                    assert_eq!(new_start, new_cursor);
+                    assert!(len > 0);
+                    old_cursor += len;
+                    new_cursor += len;
+                }
+                EditOp::Delete { old_start, len } => {
+                    assert_eq!(old_start, old_cursor);
+                    assert!(len > 0);
+                    old_cursor += len;
+                }
+                EditOp::Insert { new_start, len } => {
+                    assert_eq!(new_start, new_cursor);
+                    assert!(len > 0);
+                    new_cursor += len;
+                }
+            }
+        }
+        assert_eq!(old_cursor, old.len());
+        assert_eq!(new_cursor, new.len());
+    }
+}
+
+#[test]
+fn diff_bytes_respects_edit_distance_cap() {
+    let old = b"aaaaaaaaaaaaaaaaaaaa";
+    let new = b"bbbbbbbbbbbbbbbbbbbb";
+    let capped = DiffEngine::with_max_edit_distance(8).diff_bytes(old, new);
+    assert!(capped.truncated);
+    assert_eq!(
+        capped.apply_with_inserts(old, new).as_deref(),
+        Some(&new[..])
+    );
+    assert_eq!(capped.edit_cost(), old.len() + new.len());
+
+    let zero = DiffEngine::with_max_edit_distance(0).diff_bytes(b"abc", b"abd");
+    assert!(zero.truncated);
+    assert_eq!(
+        zero.apply_with_inserts(b"abc", b"abd").as_deref(),
+        Some(&b"abd"[..])
+    );
+
+    let one = DiffEngine::with_max_edit_distance(1).diff_bytes(b"abc", b"abd");
+    assert!(one.truncated);
+    assert_eq!(
+        one.apply_with_inserts(b"abc", b"abd").as_deref(),
+        Some(&b"abd"[..])
+    );
+
+    let sufficient = DiffEngine::with_max_edit_distance(4).diff_bytes(b"abc", b"axc");
+    assert!(!sufficient.truncated);
+    assert_eq!(sufficient.edit_cost(), 2);
+}
+
+#[test]
+fn diff_bytes_random_cap_semantics() {
+    let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+    for _ in 0..500 {
+        let old_len = rng.below(41);
+        let new_len = rng.below(41);
+        let old: Vec<u8> = (0..old_len).map(|_| b'a' + rng.below(5) as u8).collect();
+        let new: Vec<u8> = (0..new_len).map(|_| b'a' + rng.below(5) as u8).collect();
+        let cap = rng.below(16);
+        let diff = DiffEngine::with_max_edit_distance(cap).diff_bytes(&old, &new);
+        assert_eq!(
+            diff.apply_with_inserts(&old, &new).as_deref(),
+            Some(new.as_slice()),
+            "old={old:?} new={new:?} cap={cap} ops={:?}",
+            diff.ops
+        );
+        let expected_cost = old.len() + new.len() - 2 * lcs_len(&old, &new);
+        if diff.truncated {
+            assert!(
+                expected_cost > cap,
+                "old={old:?} new={new:?} cap={cap} cost={expected_cost}"
+            );
+        } else {
+            assert_eq!(
+                diff.edit_cost(),
+                expected_cost,
+                "old={old:?} new={new:?} cap={cap} ops={:?}",
+                diff.ops
+            );
+        }
+    }
+}
+
+#[test]
+fn apply_with_inserts_rejects_inconsistent_scripts() {
+    let diff = diff_bytes_for(b"abc", b"axc");
+    // Inserted bytes come from the second argument, so changing only the
+    // inserted region still produces a consistent application.
+    assert_eq!(
+        diff.apply_with_inserts(b"abc", b"ayc").as_deref(),
+        Some(&b"ayc"[..])
+    );
+    // Equal regions must match on both sides.
+    assert_eq!(diff.apply_with_inserts(b"abc", b"ayd"), None);
+    assert_eq!(diff.apply_with_inserts(b"abd", b"axc"), None);
+    assert_eq!(diff.apply(b"abc"), None);
+}
+
+fn diff_bytes_for(old: &[u8], new: &[u8]) -> diff_engine::Diff {
+    DiffEngine::new().diff_bytes(old, new)
+}

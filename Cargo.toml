@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/diff-core", "crates/diff-cli"]
+members = ["crates/diff-core", "crates/diff-cli", "crates/diff-engine"]
 resolver = "2"
 
 [workspace.package]

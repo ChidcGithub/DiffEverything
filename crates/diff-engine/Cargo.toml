@@ -1,0 +1,17 @@
+[package]
+name = "diff-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental zero-dependency fast diff engine with nanosecond-scale fast paths"
+publish = false
+
+[lib]
+name = "diff_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "diff-engine-bench"
+path = "src/bin/diff-engine-bench.rs"
