@@ -1,3 +1,5 @@
+![DiffEverything social preview](docs/assets/social-preview.png)
+
 # DiffEverything
 
 [![CI](https://github.com/ChidcGithub/DiffEverything/actions/workflows/ci.yml/badge.svg)](https://github.com/ChidcGithub/DiffEverything/actions/workflows/ci.yml)
