@@ -1,0 +1,44 @@
+name: social-preview
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - docs/assets/social-preview.png
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: social-preview
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install image dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core
+          python -m pip install --quiet pillow
+      - name: Generate social preview from a recent diff
+        run: python tools/generate-social-preview.py --output docs/assets/social-preview.png
+      - name: Commit refreshed preview
+        run: |
+          if ! git diff --quiet -- docs/assets/social-preview.png; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add docs/assets/social-preview.png
+            git commit -m "chore: refresh social preview"
+            git push
+          fi
