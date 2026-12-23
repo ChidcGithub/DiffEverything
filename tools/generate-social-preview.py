@@ -7,9 +7,10 @@ multiple non-repeating snippets (2-8 lines each, mixing red deletions and green
 additions) from mixed hunks of a randomly selected recent commit. Snippets are
 slanted 21 degrees and placed by a scored offset search that favors a small
 overlap with existing snippets (but not excessive overlap), covers empty banner
-space, and blurs farther from the center. Placement scores every glyph/character
+space, and blurs farther from the center. Organic blue-noise anchors avoid a
+grid/zone feel; each anchor offset is refined by scoring every glyph/character
 pixel by proximity: too close (overlap) and too far both lower the score, and
-neighbouring perimeter slots favor contrasting line counts. If the selected
+nearby overlapping placements favor contrasting line counts. If the selected
 commit has only additions or only deletions, no new image is written.
 
 The GitHub Actions `social-preview` workflow runs this on pushes to main and on
@@ -43,7 +44,6 @@ MAX_LINE_CHARS = 38
 SECOND_LINE_FONT_SIZE = 50
 DIFF_FONT_SIZE = 29
 DIFF_LINE_HEIGHT = 44
-TARGET_OVERLAP = 0.06
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -314,15 +314,39 @@ def crop_at(mask: Image.Image, qx: int, qy: int) -> tuple[Image.Image, int, int]
     return crop, sx, sy
 
 
+def blue_noise_centers(count: int, rng: random.Random) -> list[tuple[float, float]]:
+    """Randomly distribute center anchors evenly without a visible grid."""
+    points: list[tuple[float, float]] = []
+    if count <= 0:
+        return points
+    points.append((rng.uniform(WIDTH * 0.08, WIDTH * 0.92), rng.uniform(HEIGHT * 0.10, HEIGHT * 0.90)))
+    for _ in range(1, count):
+        best_point: tuple[float, float] | None = None
+        best_distance = -1.0
+        for _ in range(600):
+            px = rng.uniform(-WIDTH * 0.05, WIDTH * 1.05)
+            py = rng.uniform(HEIGHT * 0.02, HEIGHT * 0.98)
+            nearest = min(
+                ((px - qx) ** 2 + (py - qy) ** 2) ** 0.5 for qx, qy in points
+            )
+            if nearest > best_distance:
+                best_distance = nearest
+                best_point = (px, py)
+        assert best_point is not None
+        points.append(best_point)
+    return points
+
+
 def compute_placements(
     blocks: list[Image.Image],
     line_counts: list[int],
     rng: random.Random,
 ) -> list[tuple[int, int]]:
-    """Place snippets on perimeter slots with per-character density scoring."""
+    """Anchor snippets organically and refine each offset by character score."""
     grid_w, grid_h = WIDTH // 4, HEIGHT // 4
     cell_total = grid_w * grid_h
     occupancy = Image.new("L", (grid_w, grid_h), 0)
+    line_grid = Image.new("L", (grid_w, grid_h), 0)
     title_mask = Image.new("L", (grid_w, grid_h), 0)
     title_draw = ImageDraw.Draw(title_mask)
     title_draw.ellipse(
@@ -335,25 +359,25 @@ def compute_placements(
         fill=255,
     )
 
-    # Eight perimeter slots around the centered title. Adjacent slots receive
-    # alternating very tall / short snippets (large line-count contrast).
-    perimeter = [
-        (WIDTH * 0.18, HEIGHT * 0.20),
-        (WIDTH * 0.50, HEIGHT * 0.12),
-        (WIDTH * 0.82, HEIGHT * 0.20),
-        (WIDTH * 0.88, HEIGHT * 0.50),
-        (WIDTH * 0.82, HEIGHT * 0.80),
-        (WIDTH * 0.50, HEIGHT * 0.88),
-        (WIDTH * 0.18, HEIGHT * 0.80),
-        (WIDTH * 0.12, HEIGHT * 0.50),
+    sigma = 14.0
+    ideal_density = 42.0
+    width = 50.0
+    density_lut = [
+        math.exp(-(((value - ideal_density) / width) ** 2))
+        for value in range(256)
     ]
-    count = len(blocks)
-    slot_indices = list(range(len(perimeter)))
-    rng.shuffle(slot_indices)
-    slot_indices = sorted(slot_indices[:count])
-    rotation = rng.randrange(len(perimeter))
-    chosen_slots = [perimeter[(index + rotation) % len(perimeter)] for index in slot_indices]
 
+    count = len(blocks)
+    anchors = blue_noise_centers(count, rng)
+    rotation = rng.uniform(0, math.tau)
+    anchors.sort(
+        key=lambda point: (
+            math.atan2(point[1] - HEIGHT / 2, point[0] - WIDTH / 2) - rotation
+        )
+        % math.tau
+    )
+    # Assign large/small snippets alternately around the anchor sequence so
+    # nearby placements contrast in line count.
     sorted_blocks = sorted(range(count), key=lambda index: line_counts[index])
     arranged: list[int] = []
     low, high = 0, count - 1
@@ -363,38 +387,29 @@ def compute_placements(
         if low <= high:
             arranged.append(sorted_blocks[low])
             low += 1
-    assignments = list(zip(arranged, chosen_slots))
-
-    # Per-character density score lookup: density from Gaussian-blurred
-    # occupancy peaks at an ideal "slight proximity" value. Very close
-    # (high density / overlap) and too far (zero density) both score lower.
-    sigma = 14.0
-    ideal_density = 55.0
-    width = 42.0
-    density_lut = [
-        math.exp(-(((value - ideal_density) / width) ** 2))
-        for value in range(256)
-    ]
+    assignments = list(zip(arranged, anchors))
 
     results: list[tuple[int, int] | None] = [None] * count
     density = occupancy.filter(ImageFilter.GaussianBlur(sigma))
-    for block_index, (slot_x, slot_y) in assignments:
+
+    for block_index, (anchor_x, anchor_y) in assignments:
         block = blocks[block_index]
+        new_lines = max(2, min(8, line_counts[block_index]))
         mask = coverage_mask(block)
         candidates: list[tuple[int, int]] = []
-        for dy in (-80, -40, 0, 40, 80):
-            for dx in (-130, -65, 0, 65, 130):
+        for dy in (-75, -38, 0, 38, 75):
+            for dx in (-110, -55, 0, 55, 110):
                 candidates.append(
                     (
-                        int(slot_x + dx + rng.uniform(-16, 16)),
-                        int(slot_y + dy + rng.uniform(-12, 12)),
+                        int(anchor_x + dx + rng.uniform(-12, 12)),
+                        int(anchor_y + dy + rng.uniform(-10, 10)),
                     )
                 )
-        for _ in range(80):
+        for _ in range(70):
             candidates.append(
                 (
-                    int(slot_x + rng.uniform(-155, 155)),
-                    int(slot_y + rng.uniform(-105, 105)),
+                    int(anchor_x + rng.uniform(-135, 135)),
+                    int(anchor_y + rng.uniform(-95, 95)),
                 )
             )
         rng.shuffle(candidates)
@@ -413,41 +428,64 @@ def compute_placements(
             existing = occupancy.crop((sx, sy, sx + crop.width, sy + crop.height))
             in_title = title_mask.crop((sx, sy, sx + crop.width, sy + crop.height))
             density_crop = density.crop((sx, sy, sx + crop.width, sy + crop.height))
+            line_crop = line_grid.crop((sx, sy, sx + crop.width, sy + crop.height))
             overlap = ImageChops.multiply(crop, existing).histogram()[255]
+            overlap_title = ImageChops.multiply(crop, in_title).histogram()[255]
 
-            # Score every glyph/character pixel individually by its local
-            # proximity to already placed diff characters.
+            # Score every glyph/character pixel individually by its proximity
+            # to already placed diff characters.
             weighted_density = ImageChops.multiply(crop, density_crop)
             hist = weighted_density.histogram()
             summed = 0.0
             nonzero_pixels = 0
             for value in range(1, 256):
-                count_pixels = hist[value]
-                if count_pixels:
-                    summed += count_pixels * density_lut[value]
-                    nonzero_pixels += count_pixels
+                pixel_count = hist[value]
+                if pixel_count:
+                    summed += pixel_count * density_lut[value]
+                    nonzero_pixels += pixel_count
             zero_pixels = max(0, inside - nonzero_pixels)
             char_score = (summed + zero_pixels * density_lut[0]) / inside
 
-            title_overlap = ImageChops.multiply(crop, in_title).histogram()[255]
-            title_fraction = title_overlap / inside
+            overlapping_line_pixels = ImageChops.multiply(crop, line_crop)
+            line_hist = overlapping_line_pixels.histogram()
+            line_overlap_total = sum(line_hist[1:9])
+            contrast_bonus = 0.0
+            if line_overlap_total > 0:
+                weighted_gap = sum(
+                    line_hist[value] * abs(value - new_lines)
+                    for value in range(1, 9)
+                )
+                contrast_bonus = min(1.0, weighted_gap / (line_overlap_total * 5.0))
+
             overlap_fraction = overlap / inside
+            title_fraction = overlap_title / inside
             new_coverage = (inside - overlap) / cell_total
+            anchor_distance = (
+                (xc - anchor_x) ** 2 + (yc - anchor_y) ** 2
+            ) ** 0.5
             score = (
-                char_score * 2.4
-                + new_coverage * 1.2
-                - 3.0 * max(0.0, overlap_fraction - 0.22)
-                - 2.5 * title_fraction
-                + rng.uniform(0.0, 0.008)
+                char_score * 1.2
+                + new_coverage * 1.4
+                + contrast_bonus * 0.7
+                - 1.5 * abs(overlap_fraction - 0.06)
+                - 5.0 * max(0.0, overlap_fraction - 0.22)
+                - 2.0 * title_fraction
+                - 0.0015 * anchor_distance
+                + rng.uniform(0.0, 0.01)
             )
             if best is None or score > best[0]:
                 best = (score, qx, qy, crop, sx, sy)
         if best is None:
-            results[block_index] = (int(slot_x), int(slot_y))
+            results[block_index] = (int(anchor_x), int(anchor_y))
             continue
         _, qx, qy, crop, sx, sy = best
         region = occupancy.crop((sx, sy, sx + crop.width, sy + crop.height))
         occupancy.paste(ImageChops.lighter(region, crop), (sx, sy))
+        line_grid.paste(
+            Image.new("L", (crop.width, crop.height), new_lines),
+            (sx, sy),
+            crop,
+        )
         density = occupancy.filter(ImageFilter.GaussianBlur(sigma))
         paste_x = qx * 4
         paste_y = qy * 4
