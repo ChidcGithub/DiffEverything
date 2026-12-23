@@ -1030,7 +1030,7 @@ fn json_output_is_machine_readable() {
     assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], "2.0");
-    assert_eq!(value["version"], "2.0.0-pre2 (Cyprus)");
+    assert_eq!(value["version"], "2.0.0-pre3 (Cyprus)");
     assert_eq!(value["status"], "different");
     assert_eq!(value["root"]["body"]["type"], "structured");
     assert_eq!(value["summary"]["structured_changes"], 5);
@@ -2695,7 +2695,7 @@ fn version_reports_codename_and_build_info() {
     assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
     let text = stdout(&long);
     for field in [
-        "2.0.0-pre2 (Cyprus)",
+        "2.0.0-pre3 (Cyprus)",
         "Commit:",
         "Build:",
         "Built:",
@@ -2713,7 +2713,7 @@ fn version_reports_codename_and_build_info() {
     let text = stdout(&short);
     assert!(
         text.trim()
-            .starts_with("diff-everything 2.0.0-pre2 (Cyprus) built "),
+            .starts_with("diff-everything 2.0.0-pre3 (Cyprus) built "),
         "{text}"
     );
     assert!(text.trim().ends_with(" UTC"), "{text}");
