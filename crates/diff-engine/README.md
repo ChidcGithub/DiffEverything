@@ -19,6 +19,12 @@ Experimental zero-dependency diff engine focused on nanosecond-scale fast paths.
     smaller chunk sizes before falling back to one valid replacement.
   - `AutoDiff::strategy` reports `Direct`, `SmallFile`, or
     `Chunked { chunks, anchors, small_files }`.
+- `AutoDiffEngine::diff_tokens(old, new)` applies the same dispatch to token
+  sequences (used by `diff-core` for large repetitive text-line ranges that
+  have no unique line anchors). It first tries exact bounded token Myers within
+  `token_exact_work_budget`, preserving minimal edit scripts for large sparse
+  line diffs, and switches to small-file chunking only when that budget is
+  exceeded.
 
 ## Benchmark
 

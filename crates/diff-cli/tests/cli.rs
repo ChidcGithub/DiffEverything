@@ -2059,6 +2059,59 @@ fn unified_default_keeps_complete_hunks() {
 }
 
 #[test]
+fn large_repetitive_text_diff_keeps_quality() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_path = dir.path().join("old.txt");
+    let new_path = dir.path().join("new.txt");
+    let variants: Vec<String> = (0..5)
+        .map(|index| format!("variant-{index} {}\n", "x".repeat(40)))
+        .collect();
+    let changed = format!("CHANGED   {}\n", "x".repeat(40));
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..6_000 {
+        left.push_str(&variants[index % variants.len()]);
+        if index <= 5_900 && index % 100 == 0 {
+            right.push_str(&changed);
+        } else {
+            right.push_str(&variants[index % variants.len()]);
+        }
+    }
+    std::fs::write(&old_path, &left).unwrap();
+    std::fs::write(&new_path, &right).unwrap();
+    let output = run_str(&[
+        old_path.to_str().unwrap(),
+        new_path.to_str().unwrap(),
+        "--format",
+        "json",
+        "--detail",
+        "full",
+        "--context",
+        "0",
+        "--no-color",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let body = &report["root"]["body"];
+    assert_eq!(body["left_lines"], 6_000, "{body}");
+    assert_eq!(body["right_lines"], 6_000, "{body}");
+    assert_eq!(body["added_lines"], 60, "{body}");
+    assert_eq!(body["removed_lines"], 60, "{body}");
+    let hunks = body["hunks"].as_array().unwrap();
+    assert_eq!(hunks.len(), 60, "hunks={}", hunks.len());
+    assert_eq!(hunks[0]["old_start"], 1);
+    assert_eq!(hunks[0]["new_start"], 1);
+    let lines = hunks[0]["lines"].as_array().unwrap();
+    assert!(
+        lines.iter().any(|line| line["tag"] == "delete"
+            && line["text"].as_str().unwrap().starts_with("variant-0"))
+    );
+    assert!(lines.iter().any(
+        |line| line["tag"] == "insert" && line["text"].as_str().unwrap().starts_with("CHANGED")
+    ));
+}
+
+#[test]
 fn unified_reports_missing_final_newline() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("old.txt");

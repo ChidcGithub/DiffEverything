@@ -1,4 +1,5 @@
 use crate::model::{InlineSpan, LineEnding, TextDiff, TextHunk, TextLine, TextTag};
+use diff_engine::{AutoDiffEngine, TokenEditOp};
 use similar::{Algorithm, ChangeTag, TextDiff as SimilarDiff};
 use std::collections::HashMap;
 
@@ -371,6 +372,64 @@ fn append_line_diff_ops(
     }
 }
 
+/// Diff a large range that has no unique line anchors by interning exact line
+/// IDs and letting `diff-engine` split the token sequence into small files.
+/// This preserves matching repeated lines instead of replacing the whole range.
+fn append_token_chunk_diff(
+    changes: &mut Vec<LineChange>,
+    left: &[&str],
+    right: &[&str],
+    old_lo: usize,
+    old_end: usize,
+    new_lo: usize,
+    new_end: usize,
+) {
+    let old_len = old_end - old_lo;
+    let new_len = new_end - new_lo;
+    let mut ids: HashMap<&str, u64> = HashMap::with_capacity(old_len.saturating_add(new_len));
+    let mut next_id = 0u64;
+    let mut old_ids = Vec::with_capacity(old_len);
+    for &line in &left[old_lo..old_end] {
+        let id = *ids.entry(line).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        old_ids.push(id);
+    }
+    let mut new_ids = Vec::with_capacity(new_len);
+    for &line in &right[new_lo..new_end] {
+        let id = *ids.entry(line).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        new_ids.push(id);
+    }
+    let auto = AutoDiffEngine::new().diff_tokens(&old_ids, &new_ids);
+    for op in auto.diff.ops {
+        match op {
+            TokenEditOp::Equal {
+                old_start,
+                new_start,
+                len,
+            } => emit_lines(
+                changes,
+                ChangeTag::Equal,
+                old_lo + old_start,
+                new_lo + new_start,
+                len,
+            ),
+            TokenEditOp::Delete { old_start, len } => {
+                emit_lines(changes, ChangeTag::Delete, old_lo + old_start, 0, len);
+            }
+            TokenEditOp::Insert { new_start, len } => {
+                emit_lines(changes, ChangeTag::Insert, 0, new_lo + new_start, len);
+            }
+        }
+    }
+}
+
 /// Patience diff over already split lines with a bounded fallback. Unlike the
 /// `similar` implementation, anchors are matched with an LIS over lines unique
 /// on both sides, avoiding a Myers pass over every unique line. That keeps
@@ -458,10 +517,18 @@ fn fast_line_diff(left: &[&str], right: &[&str]) -> Vec<LineChange> {
                     }
                 }
                 if pairs.is_empty() {
-                    // No unique anchors on both sides: fall back to a bounded
-                    // proportional diff instead of risking quadratic Myers.
-                    emit_lines(&mut changes, ChangeTag::Delete, old_lo, 0, old_len);
-                    emit_lines(&mut changes, ChangeTag::Insert, 0, new_lo, new_len);
+                    // No unique anchors on both sides: split the token sequence
+                    // into content-defined small files instead of replacing
+                    // the whole range, keeping repeated matching lines.
+                    append_token_chunk_diff(
+                        &mut changes,
+                        left,
+                        right,
+                        old_lo,
+                        old_end,
+                        new_lo,
+                        new_end,
+                    );
                     continue;
                 }
                 let mut tails: Vec<usize> = Vec::new();

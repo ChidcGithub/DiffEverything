@@ -19,6 +19,7 @@
 
 mod chunked;
 mod myers;
+mod tokens;
 
 /// Result of a zero-allocation prefix/suffix trim.
 ///
@@ -440,6 +441,69 @@ impl AutoDiff {
     }
 }
 
+/// One operation in a token-sequence edit script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenEditOp {
+    Equal {
+        old_start: usize,
+        new_start: usize,
+        len: usize,
+    },
+    Delete {
+        old_start: usize,
+        len: usize,
+    },
+    Insert {
+        new_start: usize,
+        len: usize,
+    },
+}
+
+impl TokenEditOp {
+    #[inline]
+    pub const fn is_equal(&self) -> bool {
+        matches!(self, Self::Equal { .. })
+    }
+}
+
+/// A complete token-sequence edit script.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TokenDiff {
+    pub ops: Vec<TokenEditOp>,
+    pub truncated: bool,
+}
+
+impl TokenDiff {
+    #[inline]
+    pub fn is_equal(&self) -> bool {
+        self.ops.iter().all(TokenEditOp::is_equal)
+    }
+
+    pub fn edit_cost(&self) -> usize {
+        self.ops
+            .iter()
+            .map(|op| match op {
+                TokenEditOp::Equal { .. } => 0,
+                TokenEditOp::Delete { len, .. } | TokenEditOp::Insert { len, .. } => *len,
+            })
+            .sum()
+    }
+}
+
+/// Result of [`AutoDiffEngine::diff_tokens`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoTokenDiff {
+    pub diff: TokenDiff,
+    pub strategy: DiffStrategy,
+}
+
+impl AutoTokenDiff {
+    #[inline]
+    pub fn into_diff(self) -> TokenDiff {
+        self.diff
+    }
+}
+
 /// Automatic diff engine dispatcher.
 ///
 /// Small or localized differences stay on the direct/Meyers fast paths. Once
@@ -452,6 +516,9 @@ pub struct AutoDiffEngine {
     pub max_edit_distance: usize,
     /// Changed-middle size at which the chunked small-file path activates.
     pub small_file_limit: usize,
+    /// Work budget for trying exact token Myers before switching to small
+    /// files. Keeps large sparse line diffs minimal while bounding dense ones.
+    pub token_exact_work_budget: usize,
 }
 
 impl Default for AutoDiffEngine {
@@ -465,6 +532,7 @@ impl AutoDiffEngine {
         Self {
             max_edit_distance: 1024,
             small_file_limit: 4 * 1024,
+            token_exact_work_budget: 16_000_000,
         }
     }
 
@@ -475,6 +543,11 @@ impl AutoDiffEngine {
 
     pub const fn with_small_file_limit(mut self, small_file_limit: usize) -> Self {
         self.small_file_limit = small_file_limit;
+        self
+    }
+
+    pub const fn with_token_exact_work_budget(mut self, work_budget: usize) -> Self {
+        self.token_exact_work_budget = work_budget;
         self
     }
 
@@ -534,6 +607,12 @@ impl AutoDiffEngine {
     #[inline]
     pub fn diff_bytes(&self, old: &[u8], new: &[u8]) -> Diff {
         self.diff(old, new).diff
+    }
+
+    /// Compare two token sequences (for example interned line IDs) with the
+    /// same automatic direct/small-file/chunked dispatch.
+    pub fn diff_tokens(&self, old: &[u64], new: &[u64]) -> AutoTokenDiff {
+        tokens::auto_diff_tokens(self, old, new)
     }
 }
 
@@ -621,4 +700,10 @@ pub fn diff_bytes(old: &[u8], new: &[u8]) -> Diff {
 #[inline]
 pub fn auto_diff(old: &[u8], new: &[u8]) -> AutoDiff {
     AutoDiffEngine::new().diff(old, new)
+}
+
+/// Convenience wrapper for automatic token-sequence dispatch.
+#[inline]
+pub fn auto_diff_tokens(old: &[u64], new: &[u64]) -> AutoTokenDiff {
+    AutoDiffEngine::new().diff_tokens(old, new)
 }

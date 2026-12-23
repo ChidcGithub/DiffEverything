@@ -1,13 +1,48 @@
 use crate::MiddleOp;
 
+pub(crate) enum MyersOutcome {
+    Diff(Vec<MiddleOp>),
+    DistanceExceeded,
+    WorkExceeded,
+}
+
 /// Bounded Myers diff over the changed middle slices.
 ///
 /// Returns `None` when the minimal edit distance exceeds `max_distance`.
-pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<Vec<MiddleOp>> {
+pub(crate) fn myers_diff<T: Eq>(
+    old: &[T],
+    new: &[T],
+    max_distance: usize,
+) -> Option<Vec<MiddleOp>> {
+    match myers_diff_limited(old, new, max_distance, None) {
+        MyersOutcome::Diff(ops) => Some(ops),
+        MyersOutcome::DistanceExceeded | MyersOutcome::WorkExceeded => None,
+    }
+}
+
+#[inline]
+fn charge(work: &mut usize, budget: Option<usize>) -> bool {
+    if let Some(budget) = budget {
+        if *work >= budget {
+            return false;
+        }
+        *work += 1;
+    }
+    true
+}
+
+/// Bounded Myers with an optional operation budget so callers can abandon an
+/// expensive exact search and switch to the small-file engine.
+pub(crate) fn myers_diff_limited<T: Eq>(
+    old: &[T],
+    new: &[T],
+    max_distance: usize,
+    work_budget: Option<usize>,
+) -> MyersOutcome {
     let n = old.len();
     let m = new.len();
     if n == 0 {
-        return Some(if m == 0 {
+        return MyersOutcome::Diff(if m == 0 {
             Vec::new()
         } else {
             vec![MiddleOp::Insert {
@@ -17,7 +52,7 @@ pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<
         });
     }
     if m == 0 {
-        return Some(vec![MiddleOp::Delete {
+        return MyersOutcome::Diff(vec![MiddleOp::Delete {
             old_start: 0,
             len: n,
         }]);
@@ -32,6 +67,7 @@ pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<
     // `(D + 1)^2` instead of `max_distance * D`.
     let mut trace: Vec<isize> = Vec::new();
     let mut found_d = None;
+    let mut work = 0usize;
 
     'search: for d in 0..=limit {
         let d_i = d as isize;
@@ -41,6 +77,9 @@ pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<
 
         let mut k = -d_i;
         while k <= d_i {
+            if !charge(&mut work, work_budget) {
+                return MyersOutcome::WorkExceeded;
+            }
             let index = (k + offset) as usize;
             let mut x = if k == -d_i || (k != d_i && v[index - 1] < v[index + 1]) {
                 v[index + 1]
@@ -48,12 +87,13 @@ pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<
                 v[index - 1] + 1
             };
             let mut y = x - k;
-            while x >= 0
-                && y >= 0
-                && (x as usize) < n
-                && (y as usize) < m
-                && old[x as usize] == new[y as usize]
-            {
+            while x >= 0 && y >= 0 && (x as usize) < n && (y as usize) < m {
+                if !charge(&mut work, work_budget) {
+                    return MyersOutcome::WorkExceeded;
+                }
+                if old[x as usize] != new[y as usize] {
+                    break;
+                }
                 x += 1;
                 y += 1;
             }
@@ -66,7 +106,9 @@ pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<
         }
     }
 
-    let found_d = found_d?;
+    let Some(found_d) = found_d else {
+        return MyersOutcome::DistanceExceeded;
+    };
     let mut rev: Vec<MiddleOp> = Vec::with_capacity(found_d * 2 + 1);
     let mut x = n as isize;
     let mut y = m as isize;
@@ -181,5 +223,5 @@ pub(crate) fn myers_diff(old: &[u8], new: &[u8], max_distance: usize) -> Option<
         write += 1;
     }
     rev.truncate(write);
-    Some(rev)
+    MyersOutcome::Diff(rev)
 }

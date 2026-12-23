@@ -1354,6 +1354,7 @@ dependencies = [
  "calamine",
  "chardetng",
  "csv",
+ "diff-engine",
  "diffy",
  "droidsaw-dex",
  "encoding_rs",

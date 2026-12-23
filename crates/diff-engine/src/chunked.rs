@@ -5,8 +5,8 @@ use crate::{AutoDiffEngine, Diff, DiffEngine, EditOp, push_delete, push_equal, p
 
 /// Parameters for content-defined chunking used by the large-diff small-file
 /// accelerator.
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const MAX_CANDIDATES_PER_CHUNK: usize = 8;
 const MAX_CHUNK_DEPTH: usize = 2;
 
@@ -57,7 +57,7 @@ const fn make_gear_table() -> [u64; 256] {
 const GEAR_TABLE: [u64; 256] = make_gear_table();
 
 /// Only the low boundary bits matter, so scanning uses a compact 16-bit table.
-const GEAR_LOW: [u16; 256] = {
+pub(crate) const GEAR_LOW: [u16; 256] = {
     let mut table = [0u16; 256];
     let mut index = 0usize;
     while index < table.len() {
@@ -68,7 +68,7 @@ const GEAR_LOW: [u16; 256] = {
 };
 
 #[derive(Default)]
-struct U64Hasher(u64);
+pub(crate) struct U64Hasher(u64);
 
 impl Hasher for U64Hasher {
     fn finish(&self) -> u64 {
@@ -88,7 +88,7 @@ impl Hasher for U64Hasher {
     }
 }
 
-type ChunkMap = HashMap<u64, Vec<usize>, BuildHasherDefault<U64Hasher>>;
+pub(crate) type ChunkMap = HashMap<u64, Vec<usize>, BuildHasherDefault<U64Hasher>>;
 
 #[inline]
 fn hash_chunk(bytes: &[u8]) -> u64 {

@@ -1,4 +1,7 @@
-use diff_engine::{AutoDiffEngine, DiffEngine, DiffStrategy, EditOp, auto_diff, fast_diff};
+use diff_engine::{
+    AutoDiffEngine, DiffEngine, DiffStrategy, EditOp, TokenEditOp, auto_diff, auto_diff_tokens,
+    fast_diff,
+};
 
 fn naive_trim(old: &[u8], new: &[u8]) -> (usize, usize, usize, usize) {
     let common = old.len().min(new.len());
@@ -296,6 +299,140 @@ fn apply_with_inserts_rejects_inconsistent_scripts() {
 
 fn diff_bytes_for(old: &[u8], new: &[u8]) -> diff_engine::Diff {
     DiffEngine::new().diff_bytes(old, new)
+}
+
+fn assert_token_script_is_well_formed(diff: &diff_engine::TokenDiff, old: &[u64], new: &[u64]) {
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    for op in &diff.ops {
+        match *op {
+            TokenEditOp::Equal {
+                old_start,
+                new_start,
+                len,
+            } => {
+                assert_eq!(old_start, old_cursor);
+                assert_eq!(new_start, new_cursor);
+                assert!(len > 0);
+                assert_eq!(
+                    old[old_cursor..old_cursor + len],
+                    new[new_cursor..new_cursor + len]
+                );
+                old_cursor += len;
+                new_cursor += len;
+            }
+            TokenEditOp::Delete { old_start, len } => {
+                assert_eq!(old_start, old_cursor);
+                assert!(len > 0);
+                old_cursor += len;
+            }
+            TokenEditOp::Insert { new_start, len } => {
+                assert_eq!(new_start, new_cursor);
+                assert!(len > 0);
+                new_cursor += len;
+            }
+        }
+    }
+    assert_eq!(old_cursor, old.len());
+    assert_eq!(new_cursor, new.len());
+}
+
+#[test]
+fn auto_token_engine_preserves_repeated_line_matches() {
+    let old: Vec<u64> = (0..6_000).map(|index| index % 5).collect();
+    let mut new = old.clone();
+    for index in (0..=5_900).step_by(100) {
+        new[index] = 9;
+    }
+    let result = auto_diff_tokens(&old, &new);
+    assert_eq!(result.strategy, DiffStrategy::SmallFile);
+    assert!(!result.diff.truncated);
+    assert_token_script_is_well_formed(&result.diff, &old, &new);
+    assert_eq!(result.diff.edit_cost(), 60 * 2);
+}
+
+#[test]
+fn auto_token_engine_large_periodic_quality() {
+    let old: Vec<u64> = (0..9_000).map(|index| index % 5).collect();
+    let mut new = old.clone();
+    let mut changes = 0usize;
+    for index in (0..=8_800).step_by(100) {
+        new[index] = 9;
+        changes += 1;
+    }
+    let result = auto_diff_tokens(&old, &new);
+    assert_eq!(result.strategy, DiffStrategy::SmallFile);
+    assert!(!result.diff.truncated);
+    assert_token_script_is_well_formed(&result.diff, &old, &new);
+    assert_eq!(result.diff.edit_cost(), changes * 2);
+}
+
+#[test]
+fn auto_token_engine_chunked_uses_small_files() {
+    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let old: Vec<u64> = (0..9_000).map(|_| next()).collect();
+    let mut new = old.clone();
+    let mut changes = 0usize;
+    for index in (0..=8_500).step_by(500) {
+        new[index] = next();
+        changes += 1;
+    }
+    let engine = AutoDiffEngine::new().with_token_exact_work_budget(0);
+    let result = engine.diff_tokens(&old, &new);
+    assert!(
+        matches!(
+            result.strategy,
+            DiffStrategy::Chunked { anchors, .. } if anchors > 0
+        ),
+        "strategy={:?}",
+        result.strategy
+    );
+    assert!(!result.diff.truncated);
+    assert_token_script_is_well_formed(&result.diff, &old, &new);
+    assert_eq!(result.diff.edit_cost(), changes * 2);
+}
+
+#[test]
+fn auto_token_engine_random_reconstructs_losslessly() {
+    let mut rng = XorShift(0xa076_1d64_78bd_642f);
+    for case in 0..120 {
+        let old_len = rng.below(180);
+        let old: Vec<u64> = (0..old_len).map(|_| rng.below(8) as u64).collect();
+        let mut new = old.clone();
+        for _ in 0..rng.below(6) {
+            match rng.below(3) {
+                0 if !new.is_empty() => {
+                    let index = rng.below(new.len());
+                    new[index] = rng.below(12) as u64;
+                }
+                1 if !new.is_empty() => {
+                    let index = rng.below(new.len());
+                    let remove = rng.below(4).min(new.len() - index);
+                    new.drain(index..index + remove);
+                }
+                _ => {
+                    let index = rng.below(new.len() + 1);
+                    let insert: Vec<u64> =
+                        (0..rng.below(4)).map(|_| rng.below(12) as u64).collect();
+                    new.splice(index..index, insert);
+                }
+            }
+        }
+        let engine = AutoDiffEngine::new()
+            .with_small_file_limit(16)
+            .with_max_edit_distance(1_000_000)
+            .with_token_exact_work_budget(0);
+        let first = engine.diff_tokens(&old, &new);
+        let second = engine.diff_tokens(&old, &new);
+        assert_eq!(first, second, "case {case}");
+        assert_token_script_is_well_formed(&first.diff, &old, &new);
+    }
 }
 
 fn assert_script_is_well_formed(diff: &diff_engine::Diff, old: &[u8], new: &[u8]) {

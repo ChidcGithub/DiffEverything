@@ -71,6 +71,7 @@ calamine = "0.38.0"
 chardetng.workspace = true
 csv = "1.4.0"
 diffy = "0.5.2"
+diff-engine = { path = "../diff-engine" }
 encoding_rs.workspace = true
 flate2 = "1.1.11"
 globset = "0.4.22"

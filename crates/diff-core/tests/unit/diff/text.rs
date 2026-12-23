@@ -373,6 +373,56 @@ fn large_modified_text_uses_bounded_patience_diff() {
 }
 
 #[test]
+fn large_repetitive_text_keeps_repeated_matching_lines() {
+    let variants = [
+        "variant-0 ".to_string() + &"x".repeat(40) + "\n",
+        "variant-1 ".to_string() + &"x".repeat(40) + "\n",
+        "variant-2 ".to_string() + &"x".repeat(40) + "\n",
+        "variant-3 ".to_string() + &"x".repeat(40) + "\n",
+        "variant-4 ".to_string() + &"x".repeat(40) + "\n",
+    ];
+    let changed = "CHANGED   ".to_string() + &"x".repeat(40) + "\n";
+    let mut left = String::new();
+    let mut right = String::new();
+    for index in 0..6_000 {
+        left.push_str(&variants[index % variants.len()]);
+        if index <= 5_900 && index % 100 == 0 {
+            right.push_str(&changed);
+        } else {
+            right.push_str(&variants[index % variants.len()]);
+        }
+    }
+    assert!(left.len() > 256 * 1024);
+    let diff = compare_text(&left, &right, 0, 1_000);
+    assert_eq!(diff.left_lines, 6_000);
+    assert_eq!(diff.right_lines, 6_000);
+    assert_eq!(diff.added_lines, 60);
+    assert_eq!(diff.removed_lines, 60);
+    assert_eq!(diff.hunks.len(), 60);
+    assert!(!diff.truncated);
+    assert_eq!(diff.hunks[0].old_start, 1);
+    assert_eq!(diff.hunks[0].new_start, 1);
+    let hunk = &diff.hunks[0];
+    assert!(
+        hunk.lines
+            .iter()
+            .any(|line| line.tag == TextTag::Delete && line.text.starts_with("variant-0"))
+    );
+    assert!(
+        hunk.lines
+            .iter()
+            .any(|line| line.tag == TextTag::Insert && line.text.starts_with("CHANGED"))
+    );
+    let matches = diff
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .filter(|line| line.tag == TextTag::Equal)
+        .count();
+    assert_eq!(matches, 0, "context 0 should not include equal lines");
+}
+
+#[test]
 fn word_spans_reconstruct_changed_lines() {
     let diff = compare_text("let value = 1;\n", "let value = 22;\n", 3, 100);
     let hunk = &diff.hunks[0];
