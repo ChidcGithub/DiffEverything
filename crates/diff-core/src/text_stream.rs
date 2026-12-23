@@ -87,59 +87,167 @@ fn byte_at(file: &mut File, position: u64, length: u64) -> io::Result<Option<u8>
     Ok(Some(byte[0]))
 }
 
-fn scan_file(file: &mut File, length: u64) -> io::Result<FileStats> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut buffer = vec![0u8; CHUNK_BYTES + 4];
-    let mut carry = 0usize;
-    let mut valid_utf8 = true;
-    let mut counter = LineCounter::default();
-    let mut total_read = 0u64;
-    loop {
-        let read = file.read(&mut buffer[carry..carry + CHUNK_BYTES])?;
-        if read == 0 {
-            break;
+struct Utf8State {
+    valid: bool,
+    carry: usize,
+}
+
+impl Utf8State {
+    fn new() -> Self {
+        Self {
+            valid: true,
+            carry: 0,
         }
-        total_read += read as u64;
-        let new_bytes_start = carry;
-        let new_bytes_end = carry + read;
-        if valid_utf8 {
-            match std::str::from_utf8(&buffer[..new_bytes_end]) {
-                Ok(_) => carry = 0,
-                Err(error) => {
-                    if error.error_len().is_some() {
-                        valid_utf8 = false;
+    }
+
+    fn process(&mut self, buffer: &mut [u8], new_end: usize) {
+        if !self.valid {
+            self.carry = 0;
+            return;
+        }
+        match std::str::from_utf8(&buffer[..new_end]) {
+            Ok(_) => self.carry = 0,
+            Err(error) => {
+                if error.error_len().is_some() {
+                    self.valid = false;
+                    self.carry = 0;
+                } else {
+                    let valid = error.valid_up_to();
+                    let remaining = new_end - valid;
+                    if remaining > 3 {
+                        self.valid = false;
+                        self.carry = 0;
                     } else {
-                        let valid = error.valid_up_to();
-                        let remaining = new_bytes_end - valid;
-                        if remaining > 3 {
-                            valid_utf8 = false;
-                        } else {
-                            buffer.copy_within(valid..new_bytes_end, 0);
-                            carry = remaining;
-                        }
+                        buffer.copy_within(valid..new_end, 0);
+                        self.carry = remaining;
                     }
                 }
             }
         }
-        counter.feed(&buffer[new_bytes_start..new_bytes_end]);
-        if total_read > length {
-            break;
+    }
+}
+
+struct PairScan {
+    left: FileStats,
+    right: FileStats,
+    prefix: u64,
+    changed_bytes: u64,
+}
+
+fn differing_bytes(left: &[u8], right: &[u8]) -> u64 {
+    let mut changed = 0u64;
+    let (left_chunks, left_tail) = left.as_chunks::<8>();
+    let (right_chunks, right_tail) = right.as_chunks::<8>();
+    for (a, b) in left_chunks.iter().zip(right_chunks.iter()) {
+        let a_word = u64::from_ne_bytes(*a);
+        let b_word = u64::from_ne_bytes(*b);
+        let xor = a_word ^ b_word;
+        if xor != 0 {
+            changed += xor.to_ne_bytes().iter().filter(|byte| **byte != 0).count() as u64;
         }
     }
-    if carry != 0 {
-        valid_utf8 = false;
+    for (a, b) in left_tail.iter().zip(right_tail.iter()) {
+        if a != b {
+            changed += 1;
+        }
     }
-    if total_read != length {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "text file changed while scanning",
-        ));
+    changed
+}
+
+/// Scan both files once from start to end: validate UTF-8, count lines,
+/// compute the common prefix and count differing aligned bytes for the ratio.
+fn scan_pair(
+    left: &mut File,
+    right: &mut File,
+    left_length: u64,
+    right_length: u64,
+) -> io::Result<PairScan> {
+    left.seek(SeekFrom::Start(0))?;
+    right.seek(SeekFrom::Start(0))?;
+    let common_length = left_length.min(right_length);
+    let max_length = left_length.max(right_length);
+    let mut left_buffer = vec![0u8; CHUNK_BYTES + 4];
+    let mut right_buffer = vec![0u8; CHUNK_BYTES + 4];
+    let mut left_utf8 = Utf8State::new();
+    let mut right_utf8 = Utf8State::new();
+    let mut left_counter = LineCounter::default();
+    let mut right_counter = LineCounter::default();
+    let mut offset = 0u64;
+    let mut prefix = 0u64;
+    let mut prefix_done = false;
+    let mut changed_bytes = left_length.abs_diff(right_length);
+
+    while offset < max_length {
+        let left_start = left_utf8.carry;
+        let right_start = right_utf8.carry;
+        let want_left = (left_length.saturating_sub(offset)).min(CHUNK_BYTES as u64) as usize;
+        let want_right = (right_length.saturating_sub(offset)).min(CHUNK_BYTES as u64) as usize;
+        if want_left > 0 {
+            left.read_exact(&mut left_buffer[left_start..left_start + want_left])?;
+        }
+        if want_right > 0 {
+            right.read_exact(&mut right_buffer[right_start..right_start + want_right])?;
+        }
+        let left_end = left_start + want_left;
+        let right_end = right_start + want_right;
+        let left_new = &left_buffer[left_start..left_end];
+        let right_new = &right_buffer[right_start..right_end];
+        let compare_len = want_left.min(want_right);
+        if compare_len > 0 {
+            let left_part = &left_new[..compare_len];
+            let right_part = &right_new[..compare_len];
+            if !prefix_done {
+                if left_part == right_part {
+                    prefix += compare_len as u64;
+                } else {
+                    let mismatch = left_part
+                        .iter()
+                        .zip(right_part)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(compare_len);
+                    prefix += mismatch as u64;
+                    prefix_done = true;
+                }
+            }
+            if offset < common_length {
+                let common_part = (common_length - offset).min(compare_len as u64) as usize;
+                changed_bytes +=
+                    differing_bytes(&left_part[..common_part], &right_part[..common_part]);
+            }
+        }
+        // Feed line counters before UTF-8 validation may move carry bytes.
+        left_counter.feed(left_new);
+        right_counter.feed(right_new);
+        left_utf8.process(&mut left_buffer, left_end);
+        right_utf8.process(&mut right_buffer, right_end);
+        offset += CHUNK_BYTES as u64;
     }
-    let final_newline = length == 0 || matches!(counter.last_byte, Some(b'\n' | b'\r'));
-    Ok(FileStats {
-        lines: counter.lines(),
-        final_newline,
-        valid_utf8,
+    if left_utf8.carry != 0 {
+        left_utf8.valid = false;
+    }
+    if right_utf8.carry != 0 {
+        right_utf8.valid = false;
+    }
+    if !prefix_done {
+        prefix = common_length;
+    }
+    let left_final_newline =
+        left_length == 0 || matches!(left_counter.last_byte, Some(b'\n' | b'\r'));
+    let right_final_newline =
+        right_length == 0 || matches!(right_counter.last_byte, Some(b'\n' | b'\r'));
+    Ok(PairScan {
+        left: FileStats {
+            lines: left_counter.lines(),
+            final_newline: left_final_newline,
+            valid_utf8: left_utf8.valid,
+        },
+        right: FileStats {
+            lines: right_counter.lines(),
+            final_newline: right_final_newline,
+            valid_utf8: right_utf8.valid,
+        },
+        prefix,
+        changed_bytes,
     })
 }
 
@@ -157,27 +265,27 @@ fn count_lines_range(file: &mut File, start: u64, length: u64) -> io::Result<usi
     Ok(counter.lines())
 }
 
-fn common_prefix_files(left: &mut File, right: &mut File, max: u64) -> io::Result<u64> {
-    left.seek(SeekFrom::Start(0))?;
-    right.seek(SeekFrom::Start(0))?;
-    let mut left_buffer = vec![0u8; CHUNK_BYTES];
-    let mut right_buffer = vec![0u8; CHUNK_BYTES];
-    let mut offset = 0u64;
-    while offset < max {
-        let want = (max - offset).min(CHUNK_BYTES as u64) as usize;
-        left.read_exact(&mut left_buffer[..want])?;
-        right.read_exact(&mut right_buffer[..want])?;
-        if left_buffer[..want] != right_buffer[..want] {
-            let mismatch = left_buffer[..want]
-                .iter()
-                .zip(&right_buffer[..want])
-                .position(|(a, b)| a != b)
-                .unwrap_or(want);
-            return Ok(offset + mismatch as u64);
-        }
-        offset += want as u64;
+fn prefix_and_suffix_line_counts_file(
+    file: &mut File,
+    prefix_end: u64,
+    suffix_start: u64,
+    length: u64,
+    total_lines: usize,
+) -> io::Result<(usize, usize)> {
+    let prefix_end = prefix_end.min(length);
+    let suffix_start = suffix_start.max(prefix_end).min(length);
+    let lengths = [prefix_end, suffix_start - prefix_end, length - suffix_start];
+    let starts = [0u64, prefix_end, suffix_start];
+    let mut order = [0usize, 1, 2];
+    order.sort_unstable_by_key(|&index| lengths[index]);
+    let mut counts = [0usize; 3];
+    for &index in &order[..2] {
+        counts[index] = count_lines_range(file, starts[index], lengths[index])?;
     }
-    Ok(max)
+    let counted = counts[0] + counts[1] + counts[2];
+    debug_assert!(counted <= total_lines);
+    counts[order[2]] = total_lines.saturating_sub(counted);
+    Ok((counts[0], counts[2]))
 }
 
 fn common_suffix_files(
@@ -312,52 +420,17 @@ fn advance_lines_file(
     Ok(position)
 }
 
-fn byte_difference_ratio_files(
-    left: &mut File,
-    right: &mut File,
-    left_length: u64,
-    right_length: u64,
-    prefix: u64,
-) -> io::Result<f64> {
+fn byte_difference_ratio(changed_bytes: u64, left_length: u64, right_length: u64) -> f64 {
     if left_length == 0 && right_length == 0 {
-        return Ok(0.0);
+        return 0.0;
     }
     if left_length == 0 || right_length == 0 {
-        return Ok(1.0);
+        return 1.0;
     }
-    let common = left_length.min(right_length);
-    let start = prefix.min(common);
-    let mut changed = left_length.abs_diff(right_length);
-    let mut offset = start;
-    let mut left_buffer = vec![0u8; CHUNK_BYTES];
-    let mut right_buffer = vec![0u8; CHUNK_BYTES];
-    while offset < common {
-        let want = (common - offset).min(CHUNK_BYTES as u64) as usize;
-        read_exact_at(left, offset, &mut left_buffer[..want])?;
-        read_exact_at(right, offset, &mut right_buffer[..want])?;
-        let a = &left_buffer[..want];
-        let b = &right_buffer[..want];
-        let chunks = want / 8;
-        for index in 0..chunks {
-            let base = index * 8;
-            let a_word = u64::from_ne_bytes(a[base..base + 8].try_into().unwrap());
-            let b_word = u64::from_ne_bytes(b[base..base + 8].try_into().unwrap());
-            let xor = a_word ^ b_word;
-            if xor != 0 {
-                changed += xor.to_ne_bytes().iter().filter(|byte| **byte != 0).count() as u64;
-            }
-        }
-        for index in chunks * 8..want {
-            if a[index] != b[index] {
-                changed += 1;
-            }
-        }
-        offset += want as u64;
-    }
-    let changed = changed as f64;
+    let changed = changed_bytes as f64;
     let left_len = left_length as f64;
     let right_len = right_length as f64;
-    Ok(((changed / left_len + changed / right_len) / 2.0).clamp(0.0, 1.0))
+    ((changed / left_len + changed / right_len) / 2.0).clamp(0.0, 1.0)
 }
 
 fn read_range_string(file: &mut File, start: u64, length: u64) -> io::Result<String> {
@@ -401,13 +474,12 @@ fn try_text_window_inner(
     right_length: u64,
     context: usize,
 ) -> io::Result<Option<TextWindow>> {
-    let left_stats = scan_file(left, left_length)?;
-    let right_stats = scan_file(right, right_length)?;
-    if !left_stats.valid_utf8 || !right_stats.valid_utf8 {
+    let scan = scan_pair(left, right, left_length, right_length)?;
+    if !scan.left.valid_utf8 || !scan.right.valid_utf8 {
         return Ok(None);
     }
 
-    let prefix = common_prefix_files(left, right, left_length.min(right_length))?;
+    let prefix = scan.prefix;
     if prefix == left_length && prefix == right_length {
         // Let the normal byte-equality shortcut produce the single equal-file
         // report (and avoid scanning identical files twice).
@@ -422,8 +494,6 @@ fn try_text_window_inner(
     } else {
         line_start_before_file(left, prefix.saturating_sub(1), left_length)?
     };
-    let prefix_lines = count_lines_range(left, 0, prefix_end)?;
-
     let suffix = common_suffix_files(left, right, left_length, right_length, prefix)?;
     let left_suffix_byte_start = left_length - suffix;
     let right_suffix_byte_start = right_length - suffix;
@@ -462,10 +532,12 @@ fn try_text_window_inner(
     }
     let left_suffix_line_start = left_suffix_byte_start + suffix_offset;
     let right_suffix_line_start = right_suffix_byte_start + suffix_offset;
-    let suffix_lines = count_lines_range(
+    let (prefix_lines, suffix_lines) = prefix_and_suffix_line_counts_file(
         left,
+        prefix_end,
         left_suffix_line_start,
-        left_length - left_suffix_line_start,
+        left_length,
+        scan.left.lines,
     )?;
 
     let middle_start_line = prefix_lines.saturating_sub(context);
@@ -498,16 +570,16 @@ fn try_text_window_inner(
     let left_middle = read_range_string(left, middle_start, left_middle_length)?;
     let right_middle = read_range_string(right, middle_start, right_middle_length)?;
     let byte_difference_ratio =
-        byte_difference_ratio_files(left, right, left_length, right_length, prefix)?;
+        byte_difference_ratio(scan.changed_bytes, left_length, right_length);
 
     Ok(Some(TextWindow {
         left_middle,
         right_middle,
         middle_start_line,
-        left_lines: left_stats.lines,
-        right_lines: right_stats.lines,
-        left_final_newline: left_stats.final_newline,
-        right_final_newline: right_stats.final_newline,
+        left_lines: scan.left.lines,
+        right_lines: scan.right.lines,
+        left_final_newline: scan.left.final_newline,
+        right_final_newline: scan.right.final_newline,
         byte_difference_ratio,
     }))
 }
@@ -517,27 +589,12 @@ mod tests {
     use super::*;
     use crate::diff::text;
 
-    #[test]
-    fn window_matches_full_text_diff_across_chunks() {
+    fn assert_window_matches_full(left: &str, right: &str) {
         let dir = tempfile::tempdir().unwrap();
         let left_path = dir.path().join("left.txt");
         let right_path = dir.path().join("right.txt");
-        let mut left = "x".repeat(CHUNK_BYTES - 1);
-        left.push('é');
-        left.push_str("\r\n");
-        let mut right = left.clone();
-        for index in 0..8_000 {
-            if index == 4_000 {
-                left.push_str("record-middle old\r\n");
-                right.push_str("record-middle new\r\n");
-            } else {
-                let line = format!("record-{index:05} payload=0123456789abcdef\r\n");
-                left.push_str(&line);
-                right.push_str(&line);
-            }
-        }
-        std::fs::write(&left_path, &left).unwrap();
-        std::fs::write(&right_path, &right).unwrap();
+        std::fs::write(&left_path, left).unwrap();
+        std::fs::write(&right_path, right).unwrap();
         let window = try_text_window(
             &left_path,
             &right_path,
@@ -547,8 +604,7 @@ mod tests {
         )
         .unwrap()
         .expect("valid UTF-8 text window");
-
-        let full = text::compare_text_options(&left, &right, 3, 1_000, false, false);
+        let full = text::compare_text_options(left, right, 3, 1_000, false, false);
         let mut windowed = text::compare_text_options(
             &window.left_middle,
             &window.right_middle,
@@ -578,6 +634,49 @@ mod tests {
             serde_json::to_value(&windowed).unwrap(),
             serde_json::to_value(&full).unwrap()
         );
+    }
+
+    #[test]
+    fn window_matches_full_text_diff_across_chunks() {
+        let mut left = "x".repeat(CHUNK_BYTES - 1);
+        left.push('é');
+        left.push_str("\r\n");
+        let mut right = left.clone();
+        for index in 0..8_000 {
+            if index == 4_000 {
+                left.push_str("record-middle old\r\n");
+                right.push_str("record-middle new\r\n");
+            } else {
+                let line = format!("record-{index:05} payload=0123456789abcdef\r\n");
+                left.push_str(&line);
+                right.push_str(&line);
+            }
+        }
+        assert_window_matches_full(&left, &right);
+    }
+
+    #[test]
+    fn window_matches_full_diff_for_unequal_files() {
+        let mut left = "x".repeat(CHUNK_BYTES - 1);
+        left.push('é');
+        left.push_str("\r\n");
+        let mut right = left.clone();
+        for index in 0..8_000 {
+            let line = format!("record-{index:05} payload=0123456789abcdef\r\n");
+            let changed = if index == 900 {
+                "record-00900 payload=changed-line\r\n".to_string()
+            } else {
+                line.clone()
+            };
+            left.push_str(&changed);
+            if index == 1_500 {
+                right.push_str("inserted-line-at-boundary\r\n");
+            }
+            if index != 6_000 {
+                right.push_str(&changed);
+            }
+        }
+        assert_window_matches_full(&left, &right);
     }
 
     #[test]

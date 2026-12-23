@@ -2,6 +2,50 @@ use crate::model::{InlineSpan, LineEnding, TextDiff, TextHunk, TextLine, TextTag
 use diff_engine::{AutoDiffEngine, TokenEditOp};
 use similar::{Algorithm, ChangeTag, TextDiff as SimilarDiff};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast deterministic hasher for line-string map keys. Hash-map iteration order
+/// is never observed, and equality still compares full strings.
+#[derive(Default)]
+struct LineHasher(u64);
+
+impl Hasher for LineHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut value = self.0;
+        value ^= value >> 33;
+        value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        value ^ (value >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0 ^ 0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64);
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            hash ^= u64::from_ne_bytes(*chunk);
+            hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            hash = hash.rotate_left(29);
+        }
+        for &byte in remainder {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write(&[value]);
+    }
+}
+
+type LineMap<'a, V> = HashMap<&'a str, V, BuildHasherDefault<LineHasher>>;
+
+#[inline]
+fn line_map_with_capacity<'a, V>(capacity: usize) -> LineMap<'a, V> {
+    LineMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default())
+}
 
 /// Split text into lines the same way `similar`'s line tokenizer does:
 /// `\r\n`, `\n`, and bare `\r` all terminate a line, and terminators stay
@@ -12,24 +56,21 @@ fn split_lines_inclusive(text: &str) -> Vec<&str> {
     let mut line_start = 0usize;
     let mut index = 0usize;
     while index < bytes.len() {
-        match bytes[index] {
-            b'\r' => {
-                if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
-                    lines.push(&text[line_start..index + 2]);
-                    index += 2;
-                } else {
-                    lines.push(&text[line_start..=index]);
-                    index += 1;
-                }
-                line_start = index;
-            }
-            b'\n' => {
-                lines.push(&text[line_start..=index]);
-                index += 1;
-                line_start = index;
-            }
-            _ => index += 1,
+        let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[index..]) else {
+            break;
+        };
+        let terminator = index + offset;
+        if bytes[terminator] == b'\r'
+            && terminator + 1 < bytes.len()
+            && bytes[terminator + 1] == b'\n'
+        {
+            lines.push(&text[line_start..terminator + 2]);
+            index = terminator + 2;
+        } else {
+            lines.push(&text[line_start..=terminator]);
+            index = terminator + 1;
         }
+        line_start = index;
     }
     if line_start < text.len() {
         lines.push(&text[line_start..]);
@@ -386,7 +427,7 @@ fn append_token_chunk_diff(
 ) {
     let old_len = old_end - old_lo;
     let new_len = new_end - new_lo;
-    let mut ids: HashMap<&str, u64> = HashMap::with_capacity(old_len.saturating_add(new_len));
+    let mut ids: LineMap<'_, u64> = line_map_with_capacity(old_len.saturating_add(new_len));
     let mut next_id = 0u64;
     let mut old_ids = Vec::with_capacity(old_len);
     for &line in &left[old_lo..old_end] {
@@ -478,6 +519,13 @@ fn fast_line_diff(left: &[&str], right: &[&str]) -> Vec<LineChange> {
                 }
                 let old_len = old_end - old_lo;
                 let new_len = new_end - new_lo;
+                if old_len == 1 && new_len == 1 {
+                    // Single-line replacement is the most common hunk in
+                    // modified files; avoid the generic Myers setup.
+                    emit_lines(&mut changes, ChangeTag::Delete, old_lo, 0, 1);
+                    emit_lines(&mut changes, ChangeTag::Insert, 0, new_lo, 1);
+                    continue;
+                }
                 if old_len.saturating_add(new_len) <= 8192 {
                     let ops = similar::capture_diff_slices(
                         Algorithm::Myers,
@@ -488,15 +536,14 @@ fn fast_line_diff(left: &[&str], right: &[&str]) -> Vec<LineChange> {
                     continue;
                 }
 
-                let mut left_unique: HashMap<&str, Option<usize>> = HashMap::with_capacity(old_len);
+                let mut left_unique: LineMap<'_, Option<usize>> = line_map_with_capacity(old_len);
                 for (offset, line) in left[old_lo..old_end].iter().enumerate() {
                     left_unique
                         .entry(*line)
                         .and_modify(|index| *index = None)
                         .or_insert(Some(old_lo + offset));
                 }
-                let mut right_unique: HashMap<&str, Option<usize>> =
-                    HashMap::with_capacity(new_len);
+                let mut right_unique: LineMap<'_, Option<usize>> = line_map_with_capacity(new_len);
                 for (offset, line) in right[new_lo..new_end].iter().enumerate() {
                     right_unique
                         .entry(*line)
@@ -598,7 +645,38 @@ fn fast_line_diff(left: &[&str], right: &[&str]) -> Vec<LineChange> {
     }
     changes
 }
-fn byte_difference_ratio_from_prefix(left: &str, right: &str, prefix: usize) -> f64 {
+/// Count the lines before `prefix_end` and after `suffix_start` while scanning
+/// only the two smallest of the prefix / middle / suffix byte regions.
+fn prefix_and_suffix_line_counts(
+    bytes: &[u8],
+    prefix_end: usize,
+    suffix_start: usize,
+    total_lines: usize,
+) -> (usize, usize) {
+    let prefix_end = prefix_end.min(bytes.len());
+    let suffix_start = suffix_start.max(prefix_end).min(bytes.len());
+    let regions = [
+        (prefix_end, 0usize),
+        (suffix_start - prefix_end, 1usize),
+        (bytes.len() - suffix_start, 2usize),
+    ];
+    let mut order = [0usize, 1, 2];
+    order.sort_unstable_by_key(|&index| regions[index].0);
+    let mut counts = [0usize; 3];
+    let starts = [0usize, prefix_end, suffix_start];
+    for &index in &order[..2] {
+        let start = starts[index];
+        let end = start + regions[index].0;
+        counts[index] = count_lines(&bytes[start..end]);
+    }
+    let counted = counts[0] + counts[1] + counts[2];
+    debug_assert!(counted <= total_lines);
+    let largest = order[2];
+    counts[largest] = total_lines.saturating_sub(counted);
+    (counts[0], counts[2])
+}
+
+fn byte_difference_ratio_from_range(left: &str, right: &str, prefix: usize, common: usize) -> f64 {
     let left_bytes = left.as_bytes();
     let right_bytes = right.as_bytes();
     if left_bytes.is_empty() && right_bytes.is_empty() {
@@ -607,7 +685,7 @@ fn byte_difference_ratio_from_prefix(left: &str, right: &str, prefix: usize) -> 
     if left_bytes.is_empty() || right_bytes.is_empty() {
         return 1.0;
     }
-    let common = left_bytes.len().min(right_bytes.len());
+    let common = common.min(left_bytes.len()).min(right_bytes.len());
     let prefix = prefix.min(common);
     let mut changed = left_bytes.len().abs_diff(right_bytes.len()) as u64;
     let left_rest = &left_bytes[prefix..common];
@@ -674,7 +752,6 @@ fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: us
     } else {
         line_start_before_index(lb, prefix.saturating_sub(1))
     };
-    let prefix_lines = count_lines(&lb[..prefix_end]);
 
     // Limit suffix matching to bytes after the common prefix so the two equal
     // regions can never overlap.
@@ -713,7 +790,12 @@ fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: us
     }
     let left_suffix_line_start = left_suffix_byte_start + suffix_offset;
     let right_suffix_line_start = right_suffix_byte_start + suffix_offset;
-    let suffix_lines = count_lines(&lb[left_suffix_line_start..]);
+    let (prefix_lines, suffix_lines) = prefix_and_suffix_line_counts(
+        lb,
+        prefix_end.min(left_suffix_line_start),
+        left_suffix_line_start,
+        total_left_lines,
+    );
 
     let middle_start_line = prefix_lines.saturating_sub(context);
     let middle_start = if prefix_lines <= context {
@@ -738,19 +820,21 @@ fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: us
     let left_middle_lines = split_lines_inclusive(left_middle);
     let right_middle_lines = split_lines_inclusive(right_middle);
 
-    let changes: Vec<LineChange> =
-        if left_middle.len().saturating_add(right_middle.len()) > 256 * 1024 {
-            fast_line_diff(&left_middle_lines, &right_middle_lines)
-        } else {
-            SimilarDiff::from_lines(left_middle, right_middle)
-                .iter_all_changes()
-                .map(|change| LineChange {
-                    tag: change.tag(),
-                    old_index: change.old_index(),
-                    new_index: change.new_index(),
-                })
-                .collect()
-        };
+    let changes: Vec<LineChange> = if left_middle.len().saturating_add(right_middle.len())
+        > 256 * 1024
+    {
+        fast_line_diff(&left_middle_lines, &right_middle_lines)
+    } else {
+        let mut changes = Vec::with_capacity(
+            left_middle_lines
+                .len()
+                .saturating_add(right_middle_lines.len()),
+        );
+        let ops =
+            similar::capture_diff_slices(Algorithm::Myers, &left_middle_lines, &right_middle_lines);
+        append_line_diff_ops(&mut changes, ops, 0, 0);
+        changes
+    };
     let added_lines = changes
         .iter()
         .filter(|change| change.tag() == ChangeTag::Insert)
@@ -763,6 +847,9 @@ fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: us
     let mut hunks: Vec<TextHunk> = Vec::new();
     let mut truncated = false;
     let mut index = 0usize;
+    let mut before_cursor = 0usize;
+    let mut old_before = 0usize;
+    let mut new_before = 0usize;
     while index < changes.len() {
         while index < changes.len() && changes[index].tag() == ChangeTag::Equal {
             index += 1;
@@ -802,15 +889,17 @@ fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: us
         let slice_end = last_change
             .saturating_add(context)
             .min(changes.len().saturating_sub(1));
+        while before_cursor < slice_start {
+            let change = changes[before_cursor];
+            if change.old_index().is_some() {
+                old_before += 1;
+            }
+            if change.new_index().is_some() {
+                new_before += 1;
+            }
+            before_cursor += 1;
+        }
         let slice = &changes[slice_start..=slice_end];
-        let old_before = changes[..slice_start]
-            .iter()
-            .filter(|change| change.old_index().is_some())
-            .count();
-        let new_before = changes[..slice_start]
-            .iter()
-            .filter(|change| change.new_index().is_some())
-            .count();
         let old_start = slice
             .iter()
             .find_map(|change| change.old_index())
@@ -880,7 +969,14 @@ fn compare_text_impl_fast(left: &str, right: &str, context: usize, max_hunks: us
         right_lines: total_right_lines,
         left_final_newline: left.is_empty() || left.ends_with(['\n', '\r']),
         right_final_newline: right.is_empty() || right.ends_with(['\n', '\r']),
-        byte_difference_ratio: byte_difference_ratio_from_prefix(left, right, prefix),
+        byte_difference_ratio: {
+            let common_end = if lb.len() == rb.len() {
+                lb.len().saturating_sub(suffix)
+            } else {
+                lb.len().min(rb.len())
+            };
+            byte_difference_ratio_from_range(left, right, prefix, common_end)
+        },
         added_lines,
         removed_lines,
         hunks,
@@ -974,6 +1070,9 @@ fn compare_text_impl(
     let mut hunks: Vec<TextHunk> = Vec::new();
     let mut truncated = false;
     let mut index = 0usize;
+    let mut before_cursor = 0usize;
+    let mut old_before = 0usize;
+    let mut new_before = 0usize;
     while index < changes.len() {
         while index < changes.len() && changes[index].tag() == ChangeTag::Equal {
             index += 1;
@@ -1015,18 +1114,20 @@ fn compare_text_impl(
         let slice_end = last_change
             .saturating_add(context)
             .min(changes.len().saturating_sub(1));
-        let slice = &changes[slice_start..=slice_end];
         // For a zero-length range (pure insertion/deletion) unified headers
-        // point at the line *before* the edit. Count the old/new lines that
-        // precede the slice instead of using the first line of the slice.
-        let old_before = changes[..slice_start]
-            .iter()
-            .filter(|change| change.old_index().is_some())
-            .count();
-        let new_before = changes[..slice_start]
-            .iter()
-            .filter(|change| change.new_index().is_some())
-            .count();
+        // point at the line *before* the edit. Advance the line counters once
+        // per hunk instead of rescanning the full prefix for every hunk.
+        while before_cursor < slice_start {
+            let change = &changes[before_cursor];
+            if change.old_index().is_some() {
+                old_before += 1;
+            }
+            if change.new_index().is_some() {
+                new_before += 1;
+            }
+            before_cursor += 1;
+        }
+        let slice = &changes[slice_start..=slice_end];
         let old_start = slice
             .iter()
             .find_map(|change| change.old_index())
