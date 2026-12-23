@@ -5,7 +5,7 @@
 - Windows / PowerShell
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
-- Current package/display version: `2.0.0-pre1` (Cyprus)
+- Current package/display version: `2.0.0-pre2` (Cyprus)
 
 ## Adversarial Input Hardening and Boundary Audit (v2.0.0-Epre working tree)
 

@@ -77,9 +77,9 @@ def transform(version: str, codename: str) -> dict[Path, str]:
     path, text = load("Cargo.lock")
     text = replace_exact(
         text,
-        rf'^(name = "diff-(?:cli|core)"\nversion = "){version_re}(")',
+        rf'^(name = "diff-(?:cli|core|engine)"\nversion = "){version_re}(")',
         rf"\g<1>{version}\g<2>",
-        2,
+        3,
         path,
     )
     files[path] = text

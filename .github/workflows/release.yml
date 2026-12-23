@@ -68,11 +68,6 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - variant: minimal
-            features: "--no-default-features"
-            os: macos-26
-            target: aarch64-apple-darwin
-            archive: tar.gz
           - variant: standard
             features: "--no-default-features --features syntax-core"
             os: windows-latest
@@ -83,11 +78,6 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - variant: standard
-            features: "--no-default-features --features syntax-core"
-            os: macos-26
-            target: aarch64-apple-darwin
-            archive: tar.gz
           - variant: full
             features: "--all-features"
             os: windows-latest
@@ -97,11 +87,6 @@ jobs:
             features: "--all-features"
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-          - variant: full
-            features: "--all-features"
-            os: macos-26
-            target: aarch64-apple-darwin
             archive: tar.gz
     runs-on: ${{ matrix.os }}
     env:
@@ -157,8 +142,67 @@ jobs:
           path: dist/diff-everything-*
           if-no-files-found: error
 
+  build-macos:
+    needs: preflight
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: macos-26
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check version metadata
+        run: python tools/bump-version.py --check
+      - name: Build all variants (macOS arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          variants=(
+            "minimal|--no-default-features"
+            "standard|--no-default-features --features syntax-core"
+            "full|--all-features"
+          )
+          for entry in "${variants[@]}"; do
+            variant="${entry%%|*}"
+            features="${entry#*|}"
+            echo "::group::Clippy (${variant})"
+            cargo clippy --workspace --all-targets --locked ${features} -- -D warnings
+            echo "::endgroup::"
+            echo "::group::Tests (${variant})"
+            cargo test --workspace --locked ${features}
+            echo "::endgroup::"
+            echo "::group::Build (${variant})"
+            cargo build --release --locked -p diff-cli ${features}
+            echo "::endgroup::"
+            pkg="dist/pkg-${variant}"
+            mkdir -p "${pkg}"
+            cp target/release/diff-everything README.md LICENSE THIRD_PARTY_LICENSES.md "${pkg}/"
+            tar -czf "dist/diff-everything-${VERSION}-${variant}-aarch64-apple-darwin.tar.gz" \
+              -C "${pkg}" diff-everything README.md LICENSE THIRD_PARTY_LICENSES.md
+          done
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/diff-everything-*
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-aarch64-apple-darwin
+          path: dist/diff-everything-*.tar.gz
+          if-no-files-found: error
+
   release:
-    needs: [preflight, build]
+    needs: [preflight, build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

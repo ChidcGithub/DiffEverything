@@ -42,7 +42,7 @@ cargo build --release -p diff-cli                 # standard (default syntax-cor
 cargo build --release -p diff-cli --all-features  # full
 ```
 
-**Current release: 2.0.0-pre1 (Cyprus)** — a 2.0 pre-release, not marked Latest. See the [release notes](docs/releases/v2.0.0-pre1.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md).
+**Current release: 2.0.0-pre2 (Cyprus)** — a 2.0 pre-release, not marked Latest. See the [release notes](docs/releases/v2.0.0-pre2.md), [Build Variants](#build-variants) and [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Quick Start
 
@@ -65,7 +65,7 @@ Example output:
 
 ```text
 $ diff-everything fixtures/structured/old.yaml fixtures/structured/new.yaml
-DiffEverything 2.0.0-pre1 (Cyprus)
+DiffEverything 2.0.0-pre2 (Cyprus)
 left     old.yaml  [yaml | 119 B]
 right    new.yaml  [yaml | 136 B]
 status   [DIFFERENT]
@@ -338,7 +338,7 @@ Build locally with `cargo build --release -p diff-cli` (standard), add `--no-def
 `--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
 
 ```text
-diff-everything 2.0.0-pre1 (Cyprus) built 2026-12-19 02:16:09 UTC
+diff-everything 2.0.0-pre2 (Cyprus) built 2026-12-19 02:16:09 UTC
 Commit:     <git-commit>
 Build:      release / <target-triple>
 Built:      <build-time>
@@ -498,7 +498,7 @@ Coverage includes every leaf format and key path/cell/line assertions, invalid-i
 - Example terminal layout (colors omitted):
 
 ```text
-DiffEverything 2.0.0-pre1 (Cyprus)
+DiffEverything 2.0.0-pre2 (Cyprus)
 ========================================================================
 left     fixtures\text\old.txt  [text | 105 B]
 right    fixtures\text\new.txt  [text | 160 B]
