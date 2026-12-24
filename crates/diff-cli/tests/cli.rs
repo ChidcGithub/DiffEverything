@@ -4503,3 +4503,77 @@ fn piped_output_has_no_ansi_escapes() {
         "color escapes leaked into piped output"
     );
 }
+
+#[test]
+fn bench_runs_official_case_matrix_and_rejects_positional_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "text-prefix",
+            "text-prefix/left.txt",
+            "text-prefix/right.txt",
+        ),
+        (
+            "text-prefix-large",
+            "text-prefix-large/left.txt",
+            "text-prefix-large/right.txt",
+        ),
+        (
+            "text-insert",
+            "text-insert/left.txt",
+            "text-insert/right.txt",
+        ),
+        (
+            "json-large",
+            "json-large/left.json",
+            "json-large/right.json",
+        ),
+        ("directory-10k", "directory-10k/left", "directory-10k/right"),
+        ("zip-10k", "zip-10k/left.zip", "zip-10k/right.zip"),
+        ("tar-10k", "tar-10k/left.tar", "tar-10k/right.tar"),
+        ("pdf-1000", "pdf-1000/left.pdf", "pdf-1000/right.pdf"),
+        ("docx-1000", "docx-1000/left.docx", "docx-1000/right.docx"),
+        (
+            "docx-multipart",
+            "docx-multipart/left.docx",
+            "docx-multipart/right.docx",
+        ),
+        (
+            "odt-multipart",
+            "odt-multipart/left.odt",
+            "odt-multipart/right.odt",
+        ),
+        ("pptx-500", "pptx-500/left.pptx", "pptx-500/right.pptx"),
+        ("xlsx-100", "xlsx-100/left.xlsx", "xlsx-100/right.xlsx"),
+    ];
+    for (_, left, right) in cases {
+        let left_path = dir.path().join(left);
+        let right_path = dir.path().join(right);
+        std::fs::create_dir_all(left_path.parent().unwrap()).unwrap();
+        std::fs::write(&left_path, b"left\n").unwrap();
+        std::fs::write(&right_path, b"right\n").unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_diff-everything"))
+        .arg("--bench")
+        .env("DIFF_EVERYTHING_BENCH_CORPUS", dir.path())
+        .output()
+        .expect("failed to run --bench");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("DiffEverything official benchmark"), "{text}");
+    for (case, _, _) in cases {
+        assert!(text.contains(case), "missing {case} in {text}");
+    }
+    assert!(text.contains("expanded_mb"), "{text}");
+
+    let help = run_str(&["--help"]);
+    assert!(stdout(&help).contains("--bench"), "{}", stdout(&help));
+
+    let conflict = run_str(&["--bench", "left", "right"]);
+    assert_eq!(conflict.status.code(), Some(2), "{}", stdout(&conflict));
+    assert!(
+        stderr(&conflict).contains("--bench"),
+        "{}",
+        stderr(&conflict)
+    );
+}

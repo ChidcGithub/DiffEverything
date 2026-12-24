@@ -34,6 +34,17 @@ fn detects_common_formats() {
 }
 
 #[test]
+fn detects_dot_email_extension_as_eml() {
+    assert_eq!(
+        detect_bytes(
+            "a.email",
+            b"From: a@example.com\nTo: b@example.com\nSubject: Hi\n\nHello\n"
+        ),
+        FileKind::Eml
+    );
+}
+
+#[test]
 fn detects_structured_and_tabular_formats() {
     assert_eq!(detect_bytes("a.yaml", b"name: x\n"), FileKind::Yaml);
     assert_eq!(detect_bytes("a.toml", b"name = 'x'\n"), FileKind::Toml);

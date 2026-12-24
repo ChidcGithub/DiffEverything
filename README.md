@@ -128,9 +128,9 @@ The 2.0 tree splits heavy optional subsystems behind Cargo features. GitHub rele
 |---|---|---|---:|
 | `minimal` | `--no-default-features` | Local comparisons and all non-optional formats; no Tree-sitter grammars, no HTTP(S)/remote inputs, no PDF fallback or PDF report export | 34.1 MiB |
 | `standard` (default) | `syntax-core` | `minimal` plus Tree-sitter token/tree/graph modes for Rust, Python, JavaScript, C, Go, Java and Lua | 34.5 MiB |
-| `full` | `--all-features` (`full`) | `standard` plus Tree-sitter for Bash, C++, C#, Ruby, Swift, TypeScript/TSX, Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell and Zig; HTTP(S) linked inputs with embedded Windows aria2; WebDAV/SFTP/SMB remote inputs; `pdf-extract` fallback; `report.pdf`/`report-overlay.pdf` export | 50.0 MiB |
+| `full` | `--all-features` (`full`) | `standard` plus Tree-sitter for Bash, C++, C#, Ruby, Swift, TypeScript/TSX, Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell and Zig; HTTP(S) linked inputs with embedded Windows aria2; WebDAV/SFTP/SMB remote inputs; `pdf-extract` fallback; `report.pdf`/`report-overlay.pdf` export | 50.4 MiB |
 
-Tree-sitter grammar tables are not linked as raw static arrays: the bundled lexer/scanner code is linked normally, while parser tables are stored as zlib-compressed feature-gated blobs and lazily decompressed into memory the first time a language is used. This reduces the full Windows x86_64 binary from 96.6 MiB to 50.0 MiB; only enabled language features contribute compressed blobs to the binary.
+Tree-sitter grammar tables are not linked as raw static arrays: the bundled lexer/scanner code is linked normally, while parser tables are stored as zlib-compressed feature-gated blobs and lazily decompressed into memory the first time a language is used. This reduces the full Windows x86_64 binary from 96.6 MiB to 50.4 MiB; only enabled language features contribute compressed blobs to the binary.
 
 Feature names:
 
@@ -400,6 +400,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | `--max-inflight-bytes <BYTES>` | In-flight file bytes held by workers (default 256 MiB, `0` = unlimited) |
 | **Performance & progress** | |
 | `--lazy` / `-lazy` | Minimal-memory mode: invoke only the parser selected for each input kind, defer tree-sitter probing and ProGuard mappings until needed, skip eager worker pools (defaults to `--jobs 1` unless `--jobs` is explicit), stream equal files, binary diffs, large UTF-8 text windows and file-backed ZIP/TAR inputs. Reports and exit codes stay identical; container comparisons can use an explicit `--jobs N` |
+| `--bench` | Run the official 13-case benchmark suite (uses `.private/bench/corpus` or `DIFF_EVERYTHING_BENCH_CORPUS` when present, otherwise generates the deterministic corpus in a temporary directory; best of 5 runs after a warmup) |
 | `--jobs <N>` | Worker threads for directories/archives; default 4, `0` = all cores, `1` = sequential |
 | `--progress` / `--no-progress` | Force/hide progress on stderr; auto when stderr is a terminal |
 | **Media & OCR** | |

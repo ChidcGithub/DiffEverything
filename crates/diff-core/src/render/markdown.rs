@@ -50,14 +50,14 @@ fn render_impl(report: &DiffReport, summary_only: bool, show_verdict: bool) -> S
     let _ = writeln!(out, "|---|---|");
     let _ = writeln!(
         out,
-        "| Left | {} ({} , {}) |",
+        "| Left | {} ({}, {}) |",
         inline_code(&report.left.path),
         report.left.kind.label(),
         human_size(report.left.size)
     );
     let _ = writeln!(
         out,
-        "| Right | {} ({} , {}) |",
+        "| Right | {} ({}, {}) |",
         inline_code(&report.right.path),
         report.right.kind.label(),
         human_size(report.right.size)

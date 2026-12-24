@@ -84,6 +84,7 @@ quick-xml = { workspace = true, optional = true }
 ratatui = "0.30.2"
 serde_json.workspace = true
 sha2.workspace = true
+tar = "0.4.46"
 tokio = { version = "1", features = ["rt"], optional = true }
 ssh2 = { version = "0.9", optional = true }
 tempfile = "3"
@@ -91,11 +92,11 @@ ureq = { version = "2", optional = true }
 url = "2"
 walkdir.workspace = true
 smb2 = { version = "0.35", optional = true }
+zip.workspace = true
 zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 image.workspace = true
-zip.workspace = true
 tempfile.workspace = true
 tiny_http = "0.12.0"
 

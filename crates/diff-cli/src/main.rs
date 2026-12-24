@@ -15,6 +15,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod bench;
 mod error_report;
 mod greeting;
 mod link;
@@ -359,9 +360,13 @@ struct Cli {
     )]
     progress: bool,
 
-    /// Hide progress output (auto-enabled when stderr is a terminal)
+    /// Hide progress output (progress is enabled automatically when stderr is a terminal)
     #[arg(help_heading = "Performance & progress", long)]
     no_progress: bool,
+
+    /// Run the official benchmark suite
+    #[arg(help_heading = "Performance & progress", long)]
+    bench: bool,
 
     /// Write an image diff heatmap
     #[arg(help_heading = "Media & OCR", long, value_name = "FILE")]
@@ -859,6 +864,14 @@ fn run() -> Result<i32> {
             Some(message) => println!("{message}"),
             None => println!("Hello diffeverything!"),
         }
+        return Ok(0);
+    }
+    if cli.bench {
+        if cli.left.is_some() || cli.right.is_some() {
+            anyhow::bail!("do not pass LEFT/RIGHT together with --bench");
+        }
+        let text = bench::run()?;
+        emit(&text, &cli.output)?;
         return Ok(0);
     }
     if !(0.0..=1.0).contains(&cli.image_threshold) {

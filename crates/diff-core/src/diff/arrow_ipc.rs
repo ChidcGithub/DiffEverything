@@ -118,12 +118,19 @@ impl<'a> Fb<'a> {
 
     fn check_table(&self, table: usize) -> Result<usize, String> {
         let offset = self.i32(table)?;
-        if offset <= 0 {
+        if offset == 0 {
             return Err("Arrow IPC: invalid FlatBuffers vtable offset".to_string());
         }
-        let vtable = table
-            .checked_sub(offset as usize)
-            .ok_or_else(|| "Arrow IPC: invalid FlatBuffers vtable".to_string())?;
+        // FlatBuffers stores a signed soffset: a positive value points back to a
+        // vtable written before the table, while a negative value points forward
+        // to a deduplicated vtable shared with a later table (common for
+        // multi-column and nested schemas emitted by pyarrow).
+        let vtable = if offset > 0 {
+            table.checked_sub(offset as usize)
+        } else {
+            table.checked_add(offset.unsigned_abs() as usize)
+        }
+        .ok_or_else(|| "Arrow IPC: invalid FlatBuffers vtable".to_string())?;
         let vtable_len = self.u16(vtable)? as usize;
         if vtable_len < 4 {
             return Err("Arrow IPC: malformed FlatBuffers vtable length".to_string());

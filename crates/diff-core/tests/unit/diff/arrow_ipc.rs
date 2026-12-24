@@ -1957,3 +1957,31 @@ fn truncates_large_dictionary_payloads() {
     assert_eq!(column["dictionary_truncated"], true);
     assert_eq!(column["values"], serde_json::json!([0]));
 }
+
+#[test]
+fn accepts_forward_shared_vtable_with_negative_soffset() {
+    // FlatBuffers deduplicates identical vtables and may place the shared copy
+    // after the table, which encodes as a negative soffset (pyarrow emits this
+    // for multi-column and nested schemas).
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&4u32.to_le_bytes()); // root table at offset 4
+    buf.extend_from_slice(&(-16i32).to_le_bytes()); // table at 4 -> vtable at 20
+    buf.extend_from_slice(&[0u8; 12]); // table slots 8..20
+    buf.extend_from_slice(&8u16.to_le_bytes()); // vtable length
+    buf.extend_from_slice(&20u16.to_le_bytes()); // table object length
+    buf.extend_from_slice(&0u16.to_le_bytes()); // field 0 absent
+    buf.extend_from_slice(&4u16.to_le_bytes()); // field 1 at table + 4
+
+    let fb = super::Fb { data: &buf };
+    let root = fb.root().expect("negative vtable soffset must be accepted");
+    assert_eq!(root, 4);
+    assert_eq!(fb.field(root, 0).expect("field 0"), None);
+    assert_eq!(fb.field(root, 1).expect("field 1"), Some(8));
+
+    let mut out_of_bounds = buf.clone();
+    out_of_bounds[4..8].copy_from_slice(&i32::MIN.to_le_bytes());
+    let bad = super::Fb {
+        data: &out_of_bounds,
+    };
+    assert!(bad.root().is_err());
+}

@@ -884,7 +884,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "odp" => FileKind::Odp,
         "epub" => FileKind::Epub,
         "rtf" => FileKind::Rtf,
-        "eml" => FileKind::Eml,
+        "eml" | "email" => FileKind::Eml,
         "squashfs" | "sqfs" | "sfs" => FileKind::Squashfs,
         "snap" => FileKind::Snap,
         "appimage" => FileKind::AppImage,

@@ -187,6 +187,21 @@ powershell -File .private/bench/run_bench.ps1 `
 
 The saved CSVs from this pass are under `.private/bench/results/`.
 
+## Built-in official benchmark (`--bench`)
+
+`diff-everything --bench` runs the same 13-case synthetic corpus used by the
+official harness without requiring Python or PowerShell:
+
+- It uses `.private/bench/corpus` when run from the repository checkout and
+  every official pair is present, or `DIFF_EVERYTHING_BENCH_CORPUS` when set.
+  Otherwise it generates the deterministic corpus (text pairs, 50k-record JSON,
+  10k-file directory, 10k-entry ZIP/TAR, 1000-page PDF, office documents,
+  multipart DOCX/ODT, PPTX and XLSX) into a temporary directory.
+- Each case runs one warmup and five measured CLI subprocesses with the
+  official flags (`--quiet --jobs 4 --max-entries 20000`); the table reports
+  the best wall time in milliseconds and the JSON report `expanded_bytes` (MiB).
+- Results are printed to stdout and can be written to a file with `--output`.
+
 ## Environment
 
 | Item | Value |
