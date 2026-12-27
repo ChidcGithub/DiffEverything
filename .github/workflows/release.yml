@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (for example v2.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,12 +22,15 @@ jobs:
   preflight:
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       codename: ${{ steps.meta.outputs.codename }}
       title: ${{ steps.meta.outputs.title }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -32,17 +41,24 @@ jobs:
       - name: Validate tag and derive release metadata
         id: meta
         shell: bash
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           codename=$(sed -n 's/^pub const TOOL_CODENAME: &str = "\(.*\)";/\1/p' crates/diff-core/src/model.rs)
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+          if [ -z "${TAG_NAME}" ]; then
+            echo "release tag is empty" >&2
+            exit 1
+          fi
+          if [ "v${version}" != "${TAG_NAME}" ]; then
+            echo "tag ${TAG_NAME} does not match Cargo.toml version ${version}" >&2
             exit 1
           fi
           prerelease=false
           case "${version}" in
             *-*) prerelease=true ;;
           esac
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "codename=${codename}" >> "$GITHUB_OUTPUT"
           echo "title=${version} (${codename})" >> "$GITHUB_OUTPUT"
@@ -94,6 +110,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
@@ -144,6 +161,7 @@ jobs:
 
   build-macos:
     needs: preflight
+    continue-on-error: true
     permissions:
       contents: read
       id-token: write
@@ -154,6 +172,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
@@ -203,11 +222,14 @@ jobs:
 
   release:
     needs: [preflight, build, build-macos]
+    if: ${{ always() && needs.preflight.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -239,7 +261,7 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.preflight.outputs.tag }}
           TITLE: ${{ needs.preflight.outputs.title }}
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |

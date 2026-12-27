@@ -4,7 +4,11 @@ Releases are cut from a tag on `main`. The tag-triggered workflow
 `.github/workflows/release.yml` validates version metadata, runs Clippy and the
 test suite for each build variant on Windows, Linux and macOS, builds the
 release binaries, emits SBOMs/checksums/attestations, and creates the GitHub
-release.
+release. The macOS job is optional (`continue-on-error: true`): if it fails or
+is cancelled (for example when a macOS runner is unavailable), the release job
+still publishes the Windows and Linux artifacts and simply omits macOS assets.
+The workflow can also be dispatched manually for an existing tag with
+`workflow_dispatch` and the `tag` input.
 
 ## Build variants
 
