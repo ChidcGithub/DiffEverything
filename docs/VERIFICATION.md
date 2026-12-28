@@ -7,6 +7,49 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.1` (Cyprus)
 
+## Multi-Agent Diff Capability Expansion (post-2.0.1 working tree)
+
+Five parallel workstreams extended semantic diff coverage without changing the
+report schema or existing CLI semantics:
+
+- **Arrow IPC**: `LZ4_FRAME`/`ZSTD` `BodyCompression` record-batch and
+  dictionary-batch bodies decode per buffer with exact-size streaming
+  decompression and explicit 64 MiB per-buffer / 128 MiB per-batch caps;
+  YearMonth/DayTime/MonthDayNano interval columns decode with endian/validity
+  handling in both file and stream containers.
+- **Redis RDB**: CRC64 footer verification (reflected Jones polynomial, known
+  vectors, nonzero mismatch rejection, zero checksum recorded disabled) plus
+  semantic decoding of listpack, ziplist, intset, zipmap and quicklist nodes
+  with bounded per-key fallback markers and semantic digests.
+- **PyTorch**: bounded per-tensor numeric statistics honoring byteorder,
+  storage offset and strides, additive `stats_status` markers for unsupported
+  dtypes/invalid layouts, and pairwise numeric delta comparisons through
+  `model_diff` for matching checkpoint tensors.
+- **GLB / glTF 2.0**: new `FileKind::Glb` detection/parser/support entry with
+  bounded GLB v2 container/chunk validation, spec-compliant ignored unknown
+  chunks recorded with bounded digests, full glTF JSON preservation, scene/node
+  hierarchy and mesh/accessor/bufferView validation summaries, and bounded
+  BIN/bufferView/data-URI hashes.
+- **Inline text diff**: bounded monotonic similarity alignment for multi-line
+  delete/insert blocks (word/camelCase tokens plus character-bigram Dice
+  overlap) with deterministic tie-breaking and work-budget fallbacks.
+
+Regression coverage adds Arrow compressed/interval tests, Redis CRC64 and
+compact-encoding tests, PyTorch stats/model-diff/tensor-stats tests, GLB
+parser/detection/engine integration tests, and multi-line inline-diff tests.
+
+Verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings passed
+cargo test --workspace --all-features --locked                              passed: 1445 tests
+cargo test --workspace --locked                                             passed: 1416 tests
+cargo test --workspace --locked --no-default-features                       passed: 1375 tests
+python tools/bump-version.py --check                                         passed: 2.0.1 (Cyprus)
+```
+
 ## Post-2.0.0 Security and Stability Audit (working tree)
 
 A focused audit covered filesystem mutation, extraction paths, remote inputs,

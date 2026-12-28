@@ -546,3 +546,484 @@ fn engine_decodes_bomless_utf16_unknown_extensions_instead_of_utf8_nul_text() {
         other => panic!("expected text diff, got {other:?}"),
     }
 }
+
+fn find_line<'a>(diff: &'a TextDiff, tag: TextTag, text: &str) -> &'a TextLine {
+    diff.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .find(|line| line.tag == tag && line.text == text)
+        .unwrap_or_else(|| panic!("missing {tag:?} line {text:?}"))
+}
+
+fn assert_spans_reconstruct(line: &TextLine) {
+    let reconstructed: String = line.spans.iter().map(|span| span.text.as_str()).collect();
+    assert_eq!(
+        reconstructed, line.text,
+        "spans must reconstruct {:?}",
+        line.text
+    );
+}
+
+fn changed_span_text(line: &TextLine) -> String {
+    line.spans
+        .iter()
+        .filter(|span| span.changed)
+        .map(|span| span.text.as_str())
+        .collect()
+}
+
+fn has_unchanged_text(line: &TextLine, needle: &str) -> bool {
+    line.spans
+        .iter()
+        .any(|span| !span.changed && span.text.contains(needle))
+}
+
+fn make_line(tag: TextTag, text: &str) -> TextLine {
+    TextLine {
+        tag,
+        old_lineno: (tag == TextTag::Delete).then_some(1),
+        new_lineno: (tag == TextTag::Insert).then_some(1),
+        text: text.to_string(),
+        ending: LineEnding::Lf,
+        spans: Vec::new(),
+    }
+}
+
+fn annotate_direct_block(deleted: &[&str], inserted: &[&str]) -> (Vec<TextLine>, Vec<TextLine>) {
+    let mut lines: Vec<TextLine> = deleted
+        .iter()
+        .map(|text| make_line(TextTag::Delete, text))
+        .collect();
+    lines.extend(inserted.iter().map(|text| make_line(TextTag::Insert, text)));
+    let mut hunks = vec![TextHunk {
+        old_start: 1,
+        old_len: deleted.len(),
+        new_start: 1,
+        new_len: inserted.len(),
+        lines,
+    }];
+    annotate_word_changes(&mut hunks);
+    let lines = hunks.pop().unwrap().lines;
+    let inserted_lines = lines[deleted.len()..].to_vec();
+    let deleted_lines = lines[..deleted.len()].to_vec();
+    (deleted_lines, inserted_lines)
+}
+
+#[test]
+fn multi_line_replacement_aligns_after_inserted_header_line() {
+    let left = "alpha_value = 1;\nbeta_value = 2;\ngamma_value = 3;\n";
+    let right = "// unrelated zzz header\nalpha_value = 10;\nbeta_value = 20;\ngamma_value = 30;\n";
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+
+    let header = find_line(&diff, TextTag::Insert, "// unrelated zzz header");
+    assert!(
+        header.spans.is_empty(),
+        "unmatched insertion must stay unspanned"
+    );
+
+    for (old_text, new_text, marker) in [
+        ("alpha_value = 1;", "alpha_value = 10;", "alpha_value"),
+        ("beta_value = 2;", "beta_value = 20;", "beta_value"),
+        ("gamma_value = 3;", "gamma_value = 30;", "gamma_value"),
+    ] {
+        let deleted = find_line(&diff, TextTag::Delete, old_text);
+        let inserted = find_line(&diff, TextTag::Insert, new_text);
+        assert!(!deleted.spans.is_empty(), "{old_text} should be paired");
+        assert!(!inserted.spans.is_empty(), "{new_text} should be paired");
+        assert_spans_reconstruct(deleted);
+        assert_spans_reconstruct(inserted);
+        assert!(
+            has_unchanged_text(deleted, marker),
+            "old {old_text} paired wrongly"
+        );
+        assert!(
+            has_unchanged_text(inserted, marker),
+            "new {new_text} paired wrongly"
+        );
+        assert!(!changed_span_text(deleted).is_empty());
+        assert!(!changed_span_text(inserted).is_empty());
+    }
+}
+
+#[test]
+fn multi_line_replacement_aligns_around_inserted_middle_line() {
+    let left = "fn alpha() { return 1; }\nfn beta() { return 2; }\n";
+    let right = "fn alpha() { return 10; }\nzzz unrelated insertion\nfn beta() { return 20; }\n";
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+
+    let inserted_extra = find_line(&diff, TextTag::Insert, "zzz unrelated insertion");
+    assert!(inserted_extra.spans.is_empty());
+
+    for (old_text, new_text, marker) in [
+        (
+            "fn alpha() { return 1; }",
+            "fn alpha() { return 10; }",
+            "alpha",
+        ),
+        (
+            "fn beta() { return 2; }",
+            "fn beta() { return 20; }",
+            "beta",
+        ),
+    ] {
+        let deleted = find_line(&diff, TextTag::Delete, old_text);
+        let inserted = find_line(&diff, TextTag::Insert, new_text);
+        assert!(!deleted.spans.is_empty());
+        assert!(!inserted.spans.is_empty());
+        assert_spans_reconstruct(deleted);
+        assert_spans_reconstruct(inserted);
+        assert!(has_unchanged_text(deleted, marker));
+        assert!(has_unchanged_text(inserted, marker));
+    }
+}
+
+#[test]
+fn unequal_replacement_blocks_align_corresponding_lines() {
+    let left = concat!(
+        "alpha_record = 1;\n",
+        "obsolete first block zzz\n",
+        "beta_record = 2;\n",
+        "obsolete second block qqq\n",
+    );
+    let right = "alpha_record = 10;\nbeta_record = 20;\n";
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    for obsolete in ["obsolete first block zzz", "obsolete second block qqq"] {
+        let line = find_line(&diff, TextTag::Delete, obsolete);
+        assert!(
+            line.spans.is_empty(),
+            "unmatched delete must stay unspanned"
+        );
+    }
+    for (old_text, new_text, marker) in [
+        ("alpha_record = 1;", "alpha_record = 10;", "alpha_record"),
+        ("beta_record = 2;", "beta_record = 20;", "beta_record"),
+    ] {
+        let deleted = find_line(&diff, TextTag::Delete, old_text);
+        let inserted = find_line(&diff, TextTag::Insert, new_text);
+        assert_spans_reconstruct(deleted);
+        assert_spans_reconstruct(inserted);
+        assert!(has_unchanged_text(deleted, marker));
+        assert!(has_unchanged_text(inserted, marker));
+    }
+
+    let left = "alpha_record = 1;\nbeta_record = 2;\n";
+    let right = concat!(
+        "inserted header zzz\n",
+        "alpha_record = 10;\n",
+        "inserted middle qqq\n",
+        "beta_record = 20;\n",
+    );
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    for extra in ["inserted header zzz", "inserted middle qqq"] {
+        let line = find_line(&diff, TextTag::Insert, extra);
+        assert!(
+            line.spans.is_empty(),
+            "unmatched insert must stay unspanned"
+        );
+    }
+    for (old_text, new_text, marker) in [
+        ("alpha_record = 1;", "alpha_record = 10;", "alpha_record"),
+        ("beta_record = 2;", "beta_record = 20;", "beta_record"),
+    ] {
+        let deleted = find_line(&diff, TextTag::Delete, old_text);
+        let inserted = find_line(&diff, TextTag::Insert, new_text);
+        assert_spans_reconstruct(deleted);
+        assert_spans_reconstruct(inserted);
+        assert!(has_unchanged_text(deleted, marker));
+        assert!(has_unchanged_text(inserted, marker));
+    }
+}
+
+#[test]
+fn reordered_similar_lines_match_monotonically_and_skip_cross_pairs() {
+    let left = concat!(
+        "alpha function body one\n",
+        "beta function body two\n",
+        "gamma function body three\n",
+    );
+    let right = concat!(
+        "gamma function body THREE\n",
+        "alpha function body ONE\n",
+        "beta function body TWO\n",
+    );
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    let hunk = &diff.hunks[0];
+    let deleted: Vec<&TextLine> = hunk
+        .lines
+        .iter()
+        .filter(|line| line.tag == TextTag::Delete)
+        .collect();
+    let inserted: Vec<&TextLine> = hunk
+        .lines
+        .iter()
+        .filter(|line| line.tag == TextTag::Insert)
+        .collect();
+    assert_eq!(deleted.len(), 3);
+    assert_eq!(inserted.len(), 3);
+
+    let spanned_deleted: Vec<usize> = deleted
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.spans.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    let spanned_inserted: Vec<usize> = inserted
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.spans.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(spanned_deleted, vec![0, 1], "alpha and beta should match");
+    assert_eq!(spanned_inserted, vec![1, 2], "in new-order positions");
+    for &index in &spanned_deleted {
+        assert_spans_reconstruct(deleted[index]);
+    }
+    for &index in &spanned_inserted {
+        assert_spans_reconstruct(inserted[index]);
+    }
+    assert!(
+        deleted[0]
+            .spans
+            .iter()
+            .any(|span| span.text.contains("alpha"))
+    );
+    assert!(
+        deleted[1]
+            .spans
+            .iter()
+            .any(|span| span.text.contains("beta"))
+    );
+    assert!(
+        inserted[1]
+            .spans
+            .iter()
+            .any(|span| span.text.contains("alpha"))
+    );
+    assert!(
+        inserted[2]
+            .spans
+            .iter()
+            .any(|span| span.text.contains("beta"))
+    );
+    assert!(deleted[2].spans.is_empty());
+    assert!(inserted[0].spans.is_empty());
+}
+
+#[test]
+fn unrelated_multiline_replacement_does_not_create_nonsense_highlights() {
+    let left = "aaaaaaaa bbbbbbbb\ncccccccc dddddddd\n";
+    let right = "eeeeeeee ffffffff\ngggggggg hhhhhhhh\n";
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    for line in &diff.hunks[0].lines {
+        if line.tag != TextTag::Equal {
+            assert!(
+                line.spans.is_empty(),
+                "unrelated line {:?} should not be highlighted",
+                line.text
+            );
+        }
+    }
+}
+
+#[test]
+fn large_replacement_block_falls_back_to_bounded_positional_pairs() {
+    let mut old_lines = Vec::new();
+    let mut new_lines = Vec::new();
+    new_lines.push("inserted zzz unrelated".to_string());
+    for index in 0..100 {
+        old_lines.push(format!("row-{index:03} old value"));
+        if index < 99 {
+            new_lines.push(format!("row-{index:03} new value"));
+        }
+    }
+    let mut lines = Vec::new();
+    for text in &old_lines {
+        lines.push(make_line(TextTag::Delete, text));
+    }
+    for text in &new_lines {
+        lines.push(make_line(TextTag::Insert, text));
+    }
+    assert_eq!(old_lines.len().saturating_mul(new_lines.len()), 10_000);
+    let mut hunks = vec![TextHunk {
+        old_start: 1,
+        old_len: old_lines.len(),
+        new_start: 1,
+        new_len: new_lines.len(),
+        lines,
+    }];
+    annotate_word_changes(&mut hunks);
+    let lines = &hunks[0].lines;
+    let deleted: Vec<&TextLine> = lines
+        .iter()
+        .filter(|line| line.tag == TextTag::Delete)
+        .collect();
+    let inserted: Vec<&TextLine> = lines
+        .iter()
+        .filter(|line| line.tag == TextTag::Insert)
+        .collect();
+    assert!(deleted.iter().all(|line| !line.spans.is_empty()));
+    assert!(inserted.iter().all(|line| !line.spans.is_empty()));
+    for line in deleted.iter().copied().chain(inserted.iter().copied()) {
+        assert_spans_reconstruct(line);
+    }
+    // Positional fallback pairs the unrelated first insertion with old line 0,
+    // unlike the DP path which would leave it unmatched.
+    assert_spans_reconstruct(inserted[0]);
+}
+
+#[test]
+fn crlf_multiline_replacement_spans_reconstruct_non_ascii_text() {
+    let left = "café = 1;\r\nbeta = 2;\r\ngamma = 3;\r\n";
+    let right = "// zzz inserted\r\ncafé = 10;\r\nbeta = 20;\r\ngamma = 30;\r\n";
+    let diff = compare_text(left, right, 0, 100);
+    assert_eq!(diff.hunks.len(), 1);
+    let hunk = &diff.hunks[0];
+    for line in &hunk.lines {
+        assert_eq!(line.ending, LineEnding::Crlf);
+    }
+    let header = find_line(&diff, TextTag::Insert, "// zzz inserted");
+    assert!(header.spans.is_empty());
+    for line in &hunk.lines {
+        if line.tag == TextTag::Equal
+            || (line.tag == TextTag::Insert && line.text == "// zzz inserted")
+        {
+            continue;
+        }
+        assert!(!line.spans.is_empty(), "paired line {:?}", line.text);
+        assert_spans_reconstruct(line);
+    }
+    assert_eq!(
+        find_line(&diff, TextTag::Delete, "café = 1;").text,
+        "café = 1;"
+    );
+    assert_eq!(
+        find_line(&diff, TextTag::Insert, "café = 10;").text,
+        "café = 10;"
+    );
+}
+
+#[test]
+fn direct_block_handles_empty_lines_and_shifted_matches() {
+    let (deleted, inserted) = annotate_direct_block(
+        &["", "alpha value one", "beta value two"],
+        &[
+            "",
+            "zzz unrelated insert",
+            "alpha value ONE",
+            "beta value TWO",
+        ],
+    );
+    assert!(deleted[0].spans.is_empty());
+    assert!(inserted[0].spans.is_empty());
+    assert!(inserted[1].spans.is_empty());
+    for (old_index, new_index, marker) in [(1usize, 2usize, "alpha"), (2, 3, "beta")] {
+        assert_spans_reconstruct(&deleted[old_index]);
+        assert_spans_reconstruct(&inserted[new_index]);
+        assert!(!deleted[old_index].spans.is_empty());
+        assert!(!inserted[new_index].spans.is_empty());
+        assert!(has_unchanged_text(&deleted[old_index], marker));
+        assert!(has_unchanged_text(&inserted[new_index], marker));
+    }
+
+    let (deleted, inserted) = annotate_direct_block(
+        &["", "alpha value one"],
+        &["zzz unrelated", "alpha value ONE"],
+    );
+    assert!(deleted[0].spans.is_empty());
+    assert!(inserted[0].spans.is_empty());
+    assert!(!deleted[1].spans.is_empty());
+    assert!(!inserted[1].spans.is_empty());
+    assert_spans_reconstruct(&deleted[1]);
+    assert_spans_reconstruct(&inserted[1]);
+
+    // A crossed blank line must not steal the alignment from the real line.
+    let (deleted, inserted) =
+        annotate_direct_block(&["", "alpha value one"], &["alpha value ONE", ""]);
+    assert!(deleted[0].spans.is_empty());
+    assert!(inserted[1].spans.is_empty());
+    assert!(!deleted[1].spans.is_empty());
+    assert!(!inserted[0].spans.is_empty());
+    assert_spans_reconstruct(&deleted[1]);
+    assert_spans_reconstruct(&inserted[0]);
+}
+
+#[test]
+fn normalized_whitespace_and_case_lines_still_pair() {
+    let (deleted, inserted) = annotate_direct_block(
+        &["  Café   Bar  ", "old second value"],
+        &["café bar", "new second value"],
+    );
+    for index in 0..2 {
+        assert!(!deleted[index].spans.is_empty());
+        assert!(!inserted[index].spans.is_empty());
+        assert_spans_reconstruct(&deleted[index]);
+        assert_spans_reconstruct(&inserted[index]);
+    }
+    assert_eq!(deleted[0].text, "  Café   Bar  ");
+    assert_eq!(inserted[0].text, "café bar");
+    assert!(deleted[0].spans.iter().any(|span| span.changed));
+}
+
+#[test]
+fn single_line_replacement_keeps_existing_word_span_behaviour() {
+    let diff = compare_text("foo\n", "bar\n", 0, 100);
+    let deleted = find_line(&diff, TextTag::Delete, "foo");
+    let inserted = find_line(&diff, TextTag::Insert, "bar");
+    assert!(!deleted.spans.is_empty());
+    assert!(!inserted.spans.is_empty());
+    assert_spans_reconstruct(deleted);
+    assert_spans_reconstruct(inserted);
+    assert!(!changed_span_text(deleted).is_empty());
+    assert!(!changed_span_text(inserted).is_empty());
+}
+
+#[test]
+fn word_spans_handles_non_ascii_and_enforces_length_cap() {
+    let old = "日本語のテキスト = 1";
+    let new = "日本語のテキスト = 2";
+    let (old_spans, new_spans) = word_spans(old, new);
+    let old_reconstructed: String = old_spans.iter().map(|span| span.text.as_str()).collect();
+    let new_reconstructed: String = new_spans.iter().map(|span| span.text.as_str()).collect();
+    assert_eq!(old_reconstructed, old);
+    assert_eq!(new_reconstructed, new);
+
+    let at_cap_old = "a".repeat(4000);
+    let at_cap_new = format!("{}b", "a".repeat(3999));
+    let (old_spans, new_spans) = word_spans(&at_cap_old, &at_cap_new);
+    let old_reconstructed: String = old_spans.iter().map(|span| span.text.as_str()).collect();
+    let new_reconstructed: String = new_spans.iter().map(|span| span.text.as_str()).collect();
+    assert_eq!(old_reconstructed, at_cap_old);
+    assert_eq!(new_reconstructed, at_cap_new);
+
+    let too_long_old = "a".repeat(4001);
+    let too_long_new = "b".repeat(4001);
+    let (old_spans, new_spans) = word_spans(&too_long_old, &too_long_new);
+    assert!(old_spans.is_empty());
+    assert!(new_spans.is_empty());
+}
+
+#[test]
+fn hunk_line_cap_still_skips_word_annotation() {
+    let mut lines = Vec::with_capacity(4_001);
+    for index in 0..2_001 {
+        lines.push(make_line(TextTag::Delete, &format!("alpha old {index}")));
+    }
+    for index in 0..2_000 {
+        lines.push(make_line(TextTag::Insert, &format!("alpha new {index}")));
+    }
+    let mut hunks = vec![TextHunk {
+        old_start: 1,
+        old_len: 2_001,
+        new_start: 1,
+        new_len: 2_000,
+        lines,
+    }];
+    annotate_word_changes(&mut hunks);
+    assert!(hunks[0].lines.iter().all(|line| line.spans.is_empty()));
+}

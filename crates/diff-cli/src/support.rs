@@ -1231,6 +1231,25 @@ const FORMATS: &[FormatInfo] = &[
         ],
     },
     FormatInfo {
+        name: "glb",
+        category: "3D models",
+        aliases: &["glb", "gltf-binary"],
+        summary: "glTF Binary 2.0 (.glb) 3D scene and asset containers.",
+        features: &[
+            "Bounded GLB v2 header/chunk validation (JSON first, optional second BIN chunk, 4-byte alignment, space/NUL padding, spec-compliant unknown-chunk recording)",
+            "Semantic glTF JSON diff preserving scenes, nodes, meshes, materials, accessors, bufferViews, buffers, textures, images, samplers, animations, skins, cameras, extensions and extras",
+            "Derived scene/node hierarchy and transforms, mesh primitive attributes/materials/modes/value counts and animation channel/sampler counts",
+            "Accessor and bufferView validation (componentType, type, count, byteOffset/byteStride alignment and bounds)",
+            "BIN chunk, bufferView slice and embedded data URI SHA-256 digests with explicit truncation markers",
+            "Unknown chunks after JSON/BIN are ignored for glTF parsing but recorded with type code, size and bounded SHA-256 digest",
+        ],
+        notes: &[
+            "Hashing is bounded per resource (16 MiB) and in total (64 MiB), marking truncated digests; external URIs are recorded but not fetched.",
+            "Unknown chunk types are ignored per glTF 2.0 and still diffed through recorded payload digests; unknown chunks before JSON and BIN chunks outside the second slot are rejected.",
+            "Text `.gltf` JSON files remain JSON structured comparisons; malformed GLB containers fall back to binary diff.",
+        ],
+    },
+    FormatInfo {
         name: "flatbuffers",
         category: "Serialized data",
         aliases: &["flatbuffers", "fbs", "fb", "flatbuffer"],

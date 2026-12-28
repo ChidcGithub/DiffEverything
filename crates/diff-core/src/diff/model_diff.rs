@@ -53,6 +53,13 @@ pub fn compare_model_numeric(
             right_value,
             &mut comparisons,
         ),
+        FileKind::PyTorch => crate::diff::pytorch::compare_pytorch(
+            left_bytes,
+            right_bytes,
+            left_value,
+            right_value,
+            &mut comparisons,
+        ),
         _ => {}
     }
     comparisons

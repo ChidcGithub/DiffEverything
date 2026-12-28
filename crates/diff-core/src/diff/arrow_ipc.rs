@@ -2,15 +2,18 @@
 //!
 //! The parser reads the FlatBuffers `Footer`/`Schema`/`RecordBatch`/
 //! `DictionaryBatch` metadata and decodes bounded prefix samples of flat
-//! record-batch column values (primitive, binary/string, bool, decimal and
-//! temporal types). Record batch and dictionary body payloads remain covered
-//! by SHA-256 digests, nested/dictionary-encoded columns are summarized
-//! without decoding, and all work is bounded and deterministic.
+//! record-batch column values (primitive, binary/string, bool, decimal,
+//! temporal and interval types). Record batch and dictionary body payloads
+//! remain covered by SHA-256 digests, compressed bodies are decompressed with
+//! bounded per-buffer caps, nested/dictionary-encoded columns are decoded
+//! where layouts are supported, and all work is bounded and deterministic.
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Read as _;
 
 const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MESSAGE_METADATA_BYTES: usize = 64 * 1024 * 1024;
@@ -28,6 +31,9 @@ const MAX_DECODED_VALUES_PER_BATCH: usize = 16_384;
 const MAX_DECODED_COLUMNS: usize = 256;
 const MAX_DECODED_VALUE_BYTES: usize = 256;
 const MAX_DECODED_DICTIONARY_VALUES: usize = 4096;
+const MAX_DECOMPRESSED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_BATCH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COMPRESSED_BATCH_INPUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Detection helper for the Arrow IPC file magic (`ARROW1` followed by the
 /// two alignment padding bytes).
@@ -880,7 +886,292 @@ fn column_summary(field: &Value, node: Option<&Value>, reason: &str) -> Value {
     Value::Object(object)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyCompressionCodec {
+    Lz4Frame,
+    Zstd,
+}
+
+struct PreparedBatch<'a> {
+    body: Cow<'a, [u8]>,
+    buffers: Cow<'a, [Value]>,
+}
+
+fn compressed_buffer_error(detail: impl std::fmt::Display) -> String {
+    format!("Arrow IPC: compressed buffer decompression failed: {detail}")
+}
+
+fn parse_body_compression(record_batch: &Value) -> Result<Option<BodyCompressionCodec>, String> {
+    let Some(compression) = record_batch.get("compression") else {
+        return Ok(None);
+    };
+    let method = compression
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if method != "buffer" {
+        return Err(format!("unsupported body compression method '{method}'"));
+    }
+    let codec = compression
+        .get("codec")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    match codec {
+        "lz4_frame" => Ok(Some(BodyCompressionCodec::Lz4Frame)),
+        "zstd" => Ok(Some(BodyCompressionCodec::Zstd)),
+        other => Err(format!("unsupported body compression codec '{other}'")),
+    }
+}
+
+fn decompress_buffer_with_reader<R: std::io::Read>(
+    decoder: R,
+    expected: usize,
+    codec: &str,
+) -> Result<Vec<u8>, String> {
+    let limit = expected
+        .checked_add(1)
+        .ok_or_else(|| format!("{codec} uncompressed length overflow"))?;
+    let mut limited = decoder.take(limit as u64);
+    let mut decoded = Vec::new();
+    let initial = expected.min(64 * 1024);
+    decoded
+        .try_reserve(initial)
+        .map_err(|_| format!("{codec} decompression buffer exceeds address space"))?;
+    limited
+        .read_to_end(&mut decoded)
+        .map_err(|error| format!("{codec} decode error: {error}"))?;
+    if decoded.len() > expected {
+        return Err(format!(
+            "{codec} output exceeds declared uncompressed length {expected}"
+        ));
+    }
+    if decoded.len() != expected {
+        return Err(format!(
+            "{codec} decompressed length {} does not match declared length {expected}",
+            decoded.len()
+        ));
+    }
+    Ok(decoded)
+}
+
+fn decompress_compressed_payload(
+    codec: BodyCompressionCodec,
+    payload: &[u8],
+    expected: usize,
+) -> Result<Vec<u8>, String> {
+    match codec {
+        BodyCompressionCodec::Lz4Frame => {
+            let decoder = lz4_flex::frame::FrameDecoder::new(payload);
+            decompress_buffer_with_reader(decoder, expected, "lz4_frame")
+        }
+        BodyCompressionCodec::Zstd => {
+            let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(payload))
+                .map_err(|error| format!("zstd decode error: {error}"))?;
+            decompress_buffer_with_reader(decoder, expected, "zstd")
+        }
+    }
+}
+
+fn append_prepared_buffer(destination: &mut Vec<u8>, data: &[u8]) -> Result<(i64, i64), String> {
+    if data.is_empty() {
+        return Ok((0, 0));
+    }
+    let aligned = align8(destination.len())?;
+    let padding = aligned
+        .checked_sub(destination.len())
+        .ok_or_else(|| "prepared body alignment overflow".to_string())?;
+    let additional = padding
+        .checked_add(data.len())
+        .ok_or_else(|| "prepared body size overflow".to_string())?;
+    destination
+        .try_reserve(additional)
+        .map_err(|_| "prepared body exceeds address space".to_string())?;
+    destination.resize(aligned, 0);
+    let offset = i64::try_from(destination.len())
+        .map_err(|_| "prepared buffer offset exceeds address space".to_string())?;
+    destination.extend_from_slice(data);
+    let length = i64::try_from(data.len())
+        .map_err(|_| "prepared buffer length exceeds address space".to_string())?;
+    Ok((offset, length))
+}
+
+fn prepare_single_compressed_buffer(
+    codec: BodyCompressionCodec,
+    body: &[u8],
+    buffer: &Value,
+    prepared_body: &mut Vec<u8>,
+    decompressed_total: &mut usize,
+    compressed_input_total: &mut usize,
+) -> Result<(i64, i64), String> {
+    let offset_i64 = buffer
+        .get("offset")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "buffer metadata is missing offset".to_string())?;
+    let length_i64 = buffer
+        .get("length")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "buffer metadata is missing length".to_string())?;
+    if offset_i64 < 0 || length_i64 < 0 {
+        return Err("negative buffer offset or length".to_string());
+    }
+    let offset = usize::try_from(offset_i64)
+        .map_err(|_| "buffer offset exceeds address space".to_string())?;
+    let length = usize::try_from(length_i64)
+        .map_err(|_| "buffer length exceeds address space".to_string())?;
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| "buffer range overflow".to_string())?;
+    let stored = body
+        .get(offset..end)
+        .ok_or_else(|| "buffer extends past message body".to_string())?;
+    if stored.is_empty() {
+        return Ok((0, 0));
+    }
+    let prefix = stored
+        .get(..8)
+        .ok_or_else(|| "buffer is too short for uncompressed length prefix".to_string())?;
+    let declared = i64::from_le_bytes([
+        prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7],
+    ]);
+    let payload = &stored[8..];
+    let remaining = MAX_DECOMPRESSED_BATCH_BYTES.saturating_sub(*decompressed_total);
+    if declared == -1 {
+        if payload.len() > remaining {
+            return Err(format!(
+                "uncompressed buffer length {} exceeds remaining batch limit {remaining}",
+                payload.len()
+            ));
+        }
+        let result = append_prepared_buffer(prepared_body, payload)?;
+        *decompressed_total = decompressed_total
+            .checked_add(payload.len())
+            .ok_or_else(|| "decompressed batch size overflow".to_string())?;
+        return Ok(result);
+    }
+    if declared < 0 {
+        return Err(format!("invalid uncompressed length prefix {declared}"));
+    }
+    let expected = usize::try_from(declared)
+        .map_err(|_| format!("declared uncompressed length {declared} exceeds address space"))?;
+    if expected > MAX_DECOMPRESSED_BUFFER_BYTES {
+        return Err(format!(
+            "declared uncompressed length {expected} exceeds buffer limit {MAX_DECOMPRESSED_BUFFER_BYTES}"
+        ));
+    }
+    if expected == 0 && payload.is_empty() {
+        return Ok((0, 0));
+    }
+    if expected > remaining {
+        return Err(format!(
+            "declared uncompressed length {expected} exceeds remaining batch limit {remaining}"
+        ));
+    }
+    let input_remaining = MAX_COMPRESSED_BATCH_INPUT_BYTES.saturating_sub(*compressed_input_total);
+    if payload.len() > input_remaining {
+        return Err(format!(
+            "compressed input length {} exceeds batch limit {MAX_COMPRESSED_BATCH_INPUT_BYTES}",
+            payload.len()
+        ));
+    }
+    let input_total = compressed_input_total
+        .checked_add(payload.len())
+        .ok_or_else(|| "compressed input size overflow".to_string())?;
+    *compressed_input_total = input_total;
+    let decoded = decompress_compressed_payload(codec, payload, expected)?;
+    if decoded.len() != expected {
+        return Err(format!(
+            "decompressed length {} does not match declared length {expected}",
+            decoded.len()
+        ));
+    }
+    let result = append_prepared_buffer(prepared_body, &decoded)?;
+    *decompressed_total = decompressed_total
+        .checked_add(decoded.len())
+        .ok_or_else(|| "decompressed batch size overflow".to_string())?;
+    Ok(result)
+}
+
+fn error_buffer_value(error: &str) -> Value {
+    json!({
+        "offset": 0,
+        "length": 0,
+        "decode_error": error,
+    })
+}
+
+fn prepare_batch_body<'a>(
+    record_batch: &Value,
+    buffers: &'a [Value],
+    body: &'a [u8],
+) -> PreparedBatch<'a> {
+    let codec = match parse_body_compression(record_batch) {
+        Ok(Some(codec)) => codec,
+        Ok(None) => {
+            return PreparedBatch {
+                body: Cow::Borrowed(body),
+                buffers: Cow::Borrowed(buffers),
+            };
+        }
+        Err(error) => {
+            let error = compressed_buffer_error(error);
+            return PreparedBatch {
+                body: Cow::Borrowed(body),
+                buffers: Cow::Owned(buffers.iter().map(|_| error_buffer_value(&error)).collect()),
+            };
+        }
+    };
+    let mut prepared_body = Vec::new();
+    let mut prepared_buffers = Vec::with_capacity(buffers.len());
+    let mut cache: BTreeMap<(i64, i64), Result<(i64, i64), String>> = BTreeMap::new();
+    let mut decompressed_total = 0usize;
+    let mut compressed_input_total = 0usize;
+    for buffer in buffers {
+        let key = match (
+            buffer.get("offset").and_then(Value::as_i64),
+            buffer.get("length").and_then(Value::as_i64),
+        ) {
+            (Some(offset), Some(length)) => Some((offset, length)),
+            _ => None,
+        };
+        let result = if let Some(key) = key {
+            if let Some(cached) = cache.get(&key) {
+                cached.clone()
+            } else {
+                let prepared = prepare_single_compressed_buffer(
+                    codec,
+                    body,
+                    buffer,
+                    &mut prepared_body,
+                    &mut decompressed_total,
+                    &mut compressed_input_total,
+                )
+                .map_err(compressed_buffer_error);
+                cache.insert(key, prepared.clone());
+                prepared
+            }
+        } else {
+            Err(compressed_buffer_error(
+                "buffer metadata is missing offset or length",
+            ))
+        };
+        match result {
+            Ok((offset, length)) => prepared_buffers.push(json!({
+                "offset": offset,
+                "length": length,
+            })),
+            Err(error) => prepared_buffers.push(error_buffer_value(&error)),
+        }
+    }
+    PreparedBatch {
+        body: Cow::Owned(prepared_body),
+        buffers: Cow::Owned(prepared_buffers),
+    }
+}
+
 fn read_column_buffer<'a>(body: &'a [u8], buffer: &Value) -> Result<&'a [u8], String> {
+    if let Some(error) = buffer.get("decode_error").and_then(Value::as_str) {
+        return Err(error.to_string());
+    }
     let offset = buffer
         .get("offset")
         .and_then(Value::as_i64)
@@ -1054,7 +1345,7 @@ fn validate_validity_length(validity: &[u8], rows: usize) -> Result<(), String> 
 fn flat_type_supported(type_id: u8) -> bool {
     matches!(
         type_id,
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 15 | 18 | 19 | 20
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 18 | 19 | 20
     )
 }
 
@@ -1421,6 +1712,68 @@ fn decode_flat_column(
                     values.push(Value::from(read_column_signed(
                         data, offset, 8, big_endian,
                     )?));
+                }
+            }
+            11 => {
+                let unit = ty.get("unit").and_then(Value::as_str).unwrap_or("unknown");
+                let width = match unit {
+                    "year_month" => 4usize,
+                    "day_time" => 8,
+                    "month_day_nano" => 16,
+                    other => {
+                        return Err(format!("Arrow IPC: unsupported interval unit {other}"));
+                    }
+                };
+                let required = total
+                    .checked_mul(width)
+                    .ok_or_else(|| "Arrow IPC: data buffer size overflow".to_string())?;
+                if data.len() < required {
+                    return Err("Arrow IPC: interval data buffer is truncated".to_string());
+                }
+                for row in 0..limit {
+                    if !validity_bit(validity, row, null_count)? {
+                        nulls_decoded += 1;
+                        values.push(Value::Null);
+                        continue;
+                    }
+                    let offset = row
+                        .checked_mul(width)
+                        .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                    match unit {
+                        "year_month" => {
+                            let months = read_column_signed(data, offset, 4, big_endian)?;
+                            values.push(json!({"months": months}));
+                        }
+                        "day_time" => {
+                            let days = read_column_signed(data, offset, 4, big_endian)?;
+                            let milliseconds_offset = offset
+                                .checked_add(4)
+                                .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                            let milliseconds =
+                                read_column_signed(data, milliseconds_offset, 4, big_endian)?;
+                            values.push(json!({
+                                "days": days,
+                                "milliseconds": milliseconds,
+                            }));
+                        }
+                        _ => {
+                            let months = read_column_signed(data, offset, 4, big_endian)?;
+                            let days_offset = offset
+                                .checked_add(4)
+                                .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                            let days = read_column_signed(data, days_offset, 4, big_endian)?;
+                            let nanoseconds_offset = offset
+                                .checked_add(8)
+                                .ok_or_else(|| "Arrow IPC: data offset overflow".to_string())?;
+                            let nanoseconds =
+                                read_column_signed(data, nanoseconds_offset, 8, big_endian)?;
+                            values.push(json!({
+                                "months": months,
+                                "days": days,
+                                "nanoseconds": nanoseconds,
+                            }));
+                        }
+                    }
                 }
             }
             other => {
@@ -2748,7 +3101,7 @@ fn decode_column_node(
     }
     let (type_id, type_name) = column_type_parts(field);
     match type_id {
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 15 | 18 | 19 | 20 => {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 15 | 18 | 19 | 20 => {
             let own_buffers = buffers
                 .get(..layout.self_buffers)
                 .ok_or_else(|| "Arrow IPC: column buffer metadata is truncated".to_string())?;
@@ -3012,7 +3365,9 @@ fn update_dictionary_batch(
         return info;
     }
     let node_slice = &nodes[..layout.nodes];
-    let buffer_slice = &buffers[..layout.buffers];
+    let prepared = prepare_batch_body(data, &buffers[..layout.buffers], body);
+    let buffer_slice: &[Value] = &prepared.buffers;
+    let body: &[u8] = &prepared.body;
     let value_field = field_without_dictionary(field);
     let mut budget = MAX_DECODED_DICTIONARY_VALUES;
     let decoded_column = match decode_column_node(
@@ -3160,6 +3515,9 @@ fn decode_record_batch_columns(
                 .collect(),
         );
     }
+    let prepared = prepare_batch_body(record_batch, buffers, body);
+    let buffers: &[Value] = &prepared.buffers;
+    let body: &[u8] = &prepared.body;
     let variadic_counts: Vec<i64> = record_batch
         .get("variadic_buffer_counts")
         .and_then(Value::as_array)

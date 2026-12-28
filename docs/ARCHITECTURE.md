@@ -39,7 +39,7 @@ crates/
 │  │  ├─ udf.rs              bounded ECMA-167/UDF descriptors and root directory parser
 │  │  ├─ android_lp.rs       bounded Android liblp / super.img metadata parser
 │  │  ├─ rar.rs              bounded RAR4/RAR5 header/metadata parser (no external tools)
-│  │  ├─ arrow_ipc.rs        bounded Arrow IPC metadata/body digest and column value parser
+│  │  ├─ arrow_ipc.rs        bounded Arrow IPC metadata/body digest, compressed batch and column value parser
 │  │  ├─ berkeley_db.rs      bounded Berkeley DB btree/hash metadata reader
 │  │  ├─ rocksdb.rs          bounded RocksDB/LevelDB block-based SSTable reader
 │  │  ├─ duckdb.rs           DuckDB header/storage metadata parser
@@ -48,7 +48,7 @@ crates/
 │  │  ├─ fits.rs             bounded FITS header/HDU/image/table parser
 │  │  ├─ mat.rs              bounded MATLAB v4/v5/v7.3 MAT-file parser
 │  │  ├─ lmdb.rs             LMDB meta-page/B+tree logical entry reader
-│  │  ├─ redis_rdb.rs        bounded Redis RDB parser (LZF, common types)
+│  │  ├─ redis_rdb.rs        bounded Redis RDB parser (LZF, CRC64, compact listpack/ziplist/intset/zipmap semantics)
 │  │  ├─ serialization.rs    CBOR/MessagePack/generic protobuf wire decoding
 │  │  ├─ tabular.rs          Parquet/Avro/ORC schema, row and column-metadata comparison
 │  │  ├─ bson.rs            BSON binary documents
@@ -76,11 +76,12 @@ crates/
 │  │  ├─ model_diff.rs      pairwise AI tensor numeric comparison
 │  │  ├─ numpy.rs           NumPy .npy parser
 │  │  ├─ onnx.rs            ONNX protobuf parser
-│  │  ├─ pytorch.rs         bounded PyTorch ZIP checkpoint/pickle metadata parser
+│  │  ├─ pytorch.rs         bounded PyTorch ZIP checkpoint/pickle metadata and tensor statistics parser
 │  │  ├─ safetensors.rs     safetensors model parser
 │  │  ├─ tensor_stats.rs    bounded tensor statistics and delta metrics
 │  │  ├─ tflite.rs          bounded TensorFlow Lite FlatBuffers model parser
 │  │  ├─ flatbuffers.rs     FlatBuffers .fbs schema parser and generic binary validator
+│  │  ├─ glb.rs             bounded glTF Binary 2.0 container and semantic parser
 │  │  ├─ text_formats.rs    JSONL, properties/.env, subtitles and Markdown parsers
 │  │  └─ binary.rs           hex / byte-level diff
 │  ├─ src/render/
@@ -233,7 +234,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
    - optionally ignore case and whitespace;
    - match using normalized text;
    - restore original lines when rendering so normalized content is not displayed.
-3. `annotate_word_changes`: word-level diff over consecutive deleted/inserted lines, producing `InlineSpan`.
+3. `annotate_word_changes`: word-level diff over consecutive deleted/inserted blocks, producing `InlineSpan`. Multi-line delete/insert blocks use a bounded monotonic similarity alignment (lowercased word tokens plus character bigrams, Dice overlap, weighted DP) so inserted/deleted lines do not shift unrelated highlights; oversized blocks fall back to bounded positional pairing.
 4. Output preserves hunk line numbers and context.
 
 ## Syntax Token / Tree Diff
@@ -292,8 +293,8 @@ The extended-format batch adds bounded semantic parsers under `src/diff/` while 
 - **Serialized/security**: BSON (typed documents/arrays/binary/ObjectId/date/decimal128/code-with-scope), X.509 PEM/DER certificates (issuer/subject DN, validity, public key, extensions, SHA-256), and OpenSSH certificate fields in the existing key parser.
 - **Program databases**: Microsoft PDB files (MSF 7.00 / 2.00). The bounded parser validates the MSF superblock, FPM/block-map pages, stream directory and every stream block reference, then emits deterministic JSON: per-stream names/sizes/SHA-256 digests, PDB info stream header (`guid`/`age`/`signature_timestamp`) and named-stream hash table/features, DBI header, optional debug header, module/object names, file-info source list and section contribution summary, TPI/IPI headers with type-index ranges and record-kind counts/digests (full CodeView type decoding is intentionally out of scope), and `/names` string-table summary. `/LinkInfo` is recorded by stream index/size; MSF 2.00 containers are validated and summarized by stream size/digest without decoding legacy PDB 2.0 stream payloads. Malformed/truncated input returns an error so the engine falls back to binary comparison.
 - **Windows artifacts**: `regf.rs` parses Windows Registry hives (base block sequence/version/FILETIME/file-name/XOR checksum, `hbin` and allocated-cell validation, iterative NK key-tree traversal with depth/key/value/byte caps and cycle detection, VK typed values including inline data, UTF-16LE/ANSI strings, multi-sz, DWORD/QWORD and binary SHA-256/size, and SK security-descriptor digests) into sorted full-path keys; big-data `db` cells and transaction logs are not materialized. `lnk.rs` parses Shell Link headers, LinkTargetIDList item summaries/digests, LinkInfo volume/network/local/UNC paths, Unicode/ANSI StringData and known/unknown ExtraData blocks (Tracker, Console, ConsoleFE, Darwin, Environment, IconEnvironment, KnownFolder, SpecialFolder, Shim, VistaAndAboveIDList, PropertyStore digest). `evtx.rs` validates the 4096-byte file header and 65536-byte chunks with CRC-32 checks, then parses bounded event records and a bounded BinXML token/template/substitution decoder to extract Provider/EventID/Level/Task/Opcode/Keywords/TimeCreated/Computer/Channel fields plus EventData/UserData name-value pairs and per-event digests. Malformed or truncated structural input returns errors so the engine falls back to binary comparison.
-- **AI/model files**: NumPy `.npy` safe header parsing plus payload digest (`.npz` recurses through ZIP), safetensors header/tensor validation and digests, GGUF typed metadata and aligned tensor digests, and schema-aware ONNX protobuf decoding with unknown-field preservation. `tensor_stats.rs` adds deterministic statistics (range, mean/abs mean, std, zero/non-finite counts) capped at 16M decoded elements with `sampled: true` and `sampled_elements` when exceeded; NumPy exposes `scalar_type`/`stats`, safetensors and GGUF add model `summary` totals (parameters, bytes, dtype/type histograms, zero/non-finite counts; GGUF keeps legacy region digests and adds exact `tensor_bytes`/`tensor_sha256`/`padding_bytes`), and GGUF dequantizes Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks for statistics. ONNX graphs add `summary` counts (nodes, operators, initializers, parameters, zero/non-finite counts) plus per-tensor statistics for raw and typed payloads. `model_diff.rs` pairs matching tensors by name/dtype/shape and reports `numeric_comparisons` (`changed_values`, `max_abs_delta`, `mean_abs_delta`, `relative_l2`, `cosine_similarity`, sampled marking) for NumPy, safetensors, GGUF (including dequantized blocks) and ONNX raw initializers; layout offsets are stripped before structural diffing so shifted offsets do not add noise.
-- **PyTorch, TFLite and FlatBuffers**: `pytorch.rs` detects ZIP-based checkpoints by ZIP magic plus `data.pkl` entry names or `.pt`/`.pth`/`.ckpt` extension fallback, validates the bounded ZIP directory, streams SHA-256 per entry, and runs a bounded no-execution pickle virtual machine (protocol/opcodes/memo/mark/reduce state, symbolic `collections.OrderedDict`/`defaultdict` maps, persistent IDs) to extract `_rebuild_tensor*`/parameter tensor metadata and storage entries (`<prefix>/data/<key>`), plus archive `version`/`byteorder`. `tflite.rs` detects the `TFL3` file identifier at offset 4 (and `.tflite` extension fallback, never ZIP), parses the `Model` root with the shared checked minimal FlatBuffers reader (`flatbuffers.rs`) covering operator codes, subgraphs, tensors/quantization, operators/custom option digests, buffers hashed in place, metadata and signature definitions under vtable/table/vector/string/depth/item caps. `flatbuffers.rs` also parses bounded `.fbs` schema text (namespace/include/attribute/enum/union/struct/table/field types, vectors, fixed arrays, defaults, attributes, root_type, file_identifier/file_extension) and structurally validates generic `.fb`/`.flatbuffer` binaries (root offset, vtable/table bounds, optional printable file identifier, bounded table-probe depth, whole-buffer SHA-256; `schema_decoded: false`). Malformed inputs of all three formats fall back safely to binary comparison; TFLite option tables and PyTorch tensor payload values are not decoded semantically.
+- **AI/model files**: NumPy `.npy` safe header parsing plus payload digest (`.npz` recurses through ZIP), safetensors header/tensor validation and digests, GGUF typed metadata and aligned tensor digests, and schema-aware ONNX protobuf decoding with unknown-field preservation. `tensor_stats.rs` adds deterministic statistics (range, mean/abs mean, std, zero/non-finite counts) capped at 16M decoded elements with `sampled: true` and `sampled_elements` when exceeded; NumPy exposes `scalar_type`/`stats`, safetensors and GGUF add model `summary` totals (parameters, bytes, dtype/type histograms, zero/non-finite counts; GGUF keeps legacy region digests and adds exact `tensor_bytes`/`tensor_sha256`/`padding_bytes`), and GGUF dequantizes Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks for statistics. ONNX graphs add `summary` counts (nodes, operators, initializers, parameters, zero/non-finite counts) plus per-tensor statistics for raw and typed payloads. `model_diff.rs` pairs matching tensors by name/dtype/shape and reports `numeric_comparisons` (`changed_values`, `max_abs_delta`, `mean_abs_delta`, `relative_l2`, `cosine_similarity`, sampled marking) for NumPy, safetensors, GGUF (including dequantized blocks), ONNX raw initializers and PyTorch ZIP checkpoints; layout offsets are stripped before structural diffing so shifted offsets do not add noise. PyTorch tensor statistics and comparisons honor checkpoint byteorder, storage_offset and contiguity/strides, with bounded gathers and explicit status markers for unsupported dtypes or invalid layouts.
+- **PyTorch, TFLite and FlatBuffers**: `pytorch.rs` detects ZIP-based checkpoints by ZIP magic plus `data.pkl` entry names or `.pt`/`.pth`/`.ckpt` extension fallback, validates the bounded ZIP directory, streams SHA-256 per entry, and runs a bounded no-execution pickle virtual machine (protocol/opcodes/memo/mark/reduce state, symbolic `collections.OrderedDict`/`defaultdict` maps, persistent IDs) to extract `_rebuild_tensor*`/parameter tensor metadata and storage entries (`<prefix>/data/<key>`), plus archive `version`/`byteorder`. `tflite.rs` detects the `TFL3` file identifier at offset 4 (and `.tflite` extension fallback, never ZIP), parses the `Model` root with the shared checked minimal FlatBuffers reader (`flatbuffers.rs`) covering operator codes, subgraphs, tensors/quantization, operators/custom option digests, buffers hashed in place, metadata and signature definitions under vtable/table/vector/string/depth/item caps. `flatbuffers.rs` also parses bounded `.fbs` schema text (namespace/include/attribute/enum/union/struct/table/field types, vectors, fixed arrays, defaults, attributes, root_type, file_identifier/file_extension) and structurally validates generic `.fb`/`.flatbuffer` binaries (root offset, vtable/table bounds, optional printable file identifier, bounded table-probe depth, whole-buffer SHA-256; `schema_decoded: false`). Malformed inputs of all three formats fall back safely to binary comparison; TFLite option tables remain metadata-only, complex/quantized PyTorch dtypes without scalar decoding are marked explicitly, and unsupported FlatBuffers schemas fall back to binary.
 
 - **Scientific and imaging data**: `dicom.rs` detects Part 10 preamble + `DICM` and structurally validated raw datasets, parses explicit VR little/big endian and implicit VR little endian datasets, bounded defined/undefined sequences with item/sequence delimiters, key patient/study/series/image metadata, a bounded tag digest and pixel-data SHA-256 plus deterministic 8/16-bit uncompressed statistics and histograms with sampling markers. `fits.rs` parses 2880-byte header blocks and 80-character cards (strings, logicals, integers, floats, complex numbers, COMMENT/HISTORY, CONTINUE), walks HDUs sequentially (primary, image, binary table, ASCII table), computes checked data sizes from BITPIX/NAXIS/NAXISn/PCOUNT/GCOUNT, reports EXTEND/EXTNAME/EXTVER, hashes data slices directly and adds primitive image statistics. `mat.rs` detects v4/v5/v7.3 files, parses v5 miMATRIX/miCOMPRESSED elements with bounded zlib decompression and recursion (numeric, logical, char, struct, cell, sparse), exposes bounded inline values or SHA-256/statistics summaries with sampled/values-omitted markers, parses basic v4 matrices and reuses `hdf5.rs` on the v7.3 user-block payload. Truncated/malformed inputs return errors so the engine falls back to binary diff with a warning.
 - **Compression**: LZMA-Alone and Snappy framed single-file streams share the compression parser's depth gate and expanded-bytes budget.
@@ -372,6 +373,51 @@ To avoid linking tens of megabytes of raw parser tables in syntax-enabled builds
 - The packed crate is the single FFI boundary (`#![allow(unsafe_code)]` limited
   to `LanguageFn::from_raw` and C declarations); `diff-core`, `diff-cli` and
   `diff-engine` keep `#![forbid(unsafe_code)]`.
+
+## Post-2.0.1 Multi-Agent Capability Expansion (working tree)
+
+A five-workstream capability pass extended existing diff families and added a
+new 3D asset family without changing report schema or CLI semantics:
+
+- **Arrow IPC compressed bodies and intervals (`arrow_ipc.rs`)**: record-batch
+  and dictionary-batch bodies with `LZ4_FRAME` or `ZSTD` `BodyCompression` are
+  decoded per buffer (8-byte little-endian uncompressed-length prefix, `-1`
+  stored uncompressed) with exact-size streaming decompression, 64 MiB
+  per-buffer/128 MiB per-batch caps and per-column failure markers. Interval
+  `YearMonth`/`DayTime`/`MonthDayNano` values decode to deterministic component
+  objects with endian/validity/row-cap handling; both file and stream
+  containers and nested/dictionary columns are supported.
+- **Redis RDB verification and compact-encoding semantics (`redis_rdb.rs`)**:
+  RDB v5+ CRC64 footers use the reflected Jones polynomial, known-vector
+  tested and reported as `validated`/`computed`/`matches` (zero checksum is
+  `disabled`); non-zero mismatches reject the file. Listpack, ziplist, intset,
+  zipmap and quicklist/quicklist2 nodes are decoded semantically into
+  field/value or member/score/item collections with counts, preview/full
+  arrays, semantic digests, TTL-triple tolerance and bounded
+  malformed/truncated per-key fallback markers. Stream listpack payloads stay
+  digest/summary based.
+- **PyTorch numeric parity (`pytorch.rs`, `tensor_stats.rs`, `model_diff.rs`)**:
+  standard scalar dtypes decode to bounded per-tensor statistics honoring
+  byteorder, `storage_offset`, positive/zero/negative strides and gather caps,
+  with `stats_status` markers for unsupported/invalid cases. Pairwise
+  `numeric_comparisons` read matching storage ZIP entries on both sides under
+  per-side decompression budgets and emit the same delta metrics as NumPy,
+  safetensors, GGUF and ONNX.
+- **GLB / glTF 2.0 (`glb.rs`, `model.rs`, `detect.rs`, `engine.rs`,
+  `structured.rs`, `support.rs`)**: new `FileKind::Glb` semantic parser
+  validates the GLB v2 header/chunks (JSON first, optional BIN second, 4-byte
+  alignment/padding), ignores unknown chunks per spec while recording bounded
+  payload digests, preserves the full glTF JSON under `document`, and derives
+  scene/node hierarchy/transforms/cycles, mesh/material/accessor/bufferView/
+  buffer validation, animation/skin/texture/image/sampler/camera summaries and
+  bounded BIN/bufferView/data-URI SHA-256 digests. Text `.gltf` remains JSON.
+- **Similarity-aware inline word diff (`text.rs`)**: multi-line delete/insert
+  blocks align lines with a bounded weighted monotonic DP over sorted unique
+  word/camelCase tokens and character bigrams (Dice similarity); unmatched
+  extra lines get no spans, dissimilar lines are not force-paired, and
+  per-block/total cell budgets retain the legacy positional fallback for huge
+  blocks. Single-line replacements, case/whitespace normalization, CRLF and
+  non-ASCII handling are preserved.
 
 ## Existing Format Depth Extensions (post-2.0.0-pre3)
 

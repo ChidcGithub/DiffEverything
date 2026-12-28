@@ -1039,6 +1039,18 @@ fn detects_pytorch_tflite_and_flatbuffers_formats() {
 }
 
 #[test]
+fn detects_glb_extension_and_magic() {
+    let header = b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00";
+    assert_eq!(detect_bytes("model.glb", header), FileKind::Glb);
+    assert_eq!(detect_bytes("MODEL.GLB", header), FileKind::Glb);
+    assert_eq!(detect_bytes("unknown", header), FileKind::Glb);
+    assert_eq!(detect_bytes("unknown", b"glTF"), FileKind::Glb);
+    // The extension stays authoritative even for malformed/truncated files.
+    assert_eq!(detect_bytes("model.glb", b"not a glb"), FileKind::Glb);
+    assert_eq!(detect_bytes("model.glb", b"PK\x03\x04zip"), FileKind::Glb);
+}
+
+#[test]
 fn detects_extensionless_gbk_text_and_rejects_binary_lookalikes() {
     let chinese = "这是用来检测中文编码的文本，包含足够多的汉字以便识别。\r\n第二行内容。\r\n";
     let (gbk, _, had_errors) = encoding_rs::GBK.encode(chinese);

@@ -1,12 +1,75 @@
 //! Unit tests for pairwise AI model tensor comparison.
 use super::*;
 use serde_json::json;
+use std::io::Write as _;
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect()
+}
+
+fn f32_be_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect()
+}
+
+fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, options).expect("start zip entry");
+            writer.write_all(data).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+    buffer
+}
+
+fn pytorch_zip(storage: &[u8]) -> Vec<u8> {
+    zip_bytes(&[("archive/data.pkl", b"."), ("archive/data/0", storage)])
+}
+
+fn pytorch_value(
+    dtype: &str,
+    width: u64,
+    shape: &[u64],
+    stride: &[i64],
+    offset: u64,
+    storage_numel: u64,
+) -> serde_json::Value {
+    let numel: u64 = shape.iter().product();
+    json!({
+        "byteorder": "little",
+        "archive": {"prefix": "archive"},
+        "pickle": {
+            "tensors": {
+                "w": {
+                    "dtype": dtype,
+                    "shape": shape,
+                    "numel": numel,
+                    "stride": stride,
+                    "storage_offset": offset,
+                    "storage_key": "0",
+                }
+            },
+            "storages": {
+                "0": {
+                    "dtype": dtype,
+                    "zip_entry": "archive/data/0",
+                    "present": true,
+                    "numel": storage_numel,
+                    "expected_bytes": storage_numel * width,
+                }
+            }
+        }
+    })
 }
 
 #[test]
@@ -187,6 +250,166 @@ fn compares_onnx_raw_initializers_and_strips_layout_offsets() {
         stripped["graph"]["initializers"][0]["raw_data_placeholder"]
             .get("raw_data_offset")
             .is_none()
+    );
+}
+
+#[test]
+fn compares_pytorch_tensor_payloads_with_offsets_strides_and_byteorder() {
+    let left_value = pytorch_value("F32", 4, &[2], &[1], 0, 2);
+    let right_value = left_value.clone();
+    let left_bytes = pytorch_zip(&f32_bytes(&[1.0, 2.0]));
+    let right_bytes = pytorch_zip(&f32_bytes(&[1.0, 2.5]));
+    let comparisons = compare_model_numeric(
+        FileKind::PyTorch,
+        FileKind::PyTorch,
+        &left_bytes,
+        &right_bytes,
+        &left_value,
+        &right_value,
+    );
+    assert_eq!(comparisons.len(), 1);
+    let comparison = &comparisons[0];
+    assert_eq!(comparison.path, "$.pickle.tensors.w");
+    assert_eq!(comparison.dtype, "F32");
+    assert_eq!(comparison.elements, 2);
+    assert_eq!(comparison.compared_elements, 2);
+    assert!(!comparison.sampled);
+    assert_eq!(comparison.changed_values, 1);
+    assert!((comparison.max_abs_delta - 0.5).abs() < 1e-6);
+    assert!((comparison.mean_abs_delta - 0.25).abs() < 1e-6);
+    assert!(comparison.cosine_similarity.unwrap() > 0.99);
+
+    let same = compare_model_numeric(
+        FileKind::PyTorch,
+        FileKind::PyTorch,
+        &left_bytes,
+        &left_bytes,
+        &left_value,
+        &left_value,
+    );
+    assert_eq!(same.len(), 1);
+    assert_eq!(same[0].changed_values, 0);
+    assert_eq!(same[0].max_abs_delta, 0.0);
+    assert_eq!(same[0].mean_abs_delta, 0.0);
+
+    let strided_value = pytorch_value("F32", 4, &[2], &[1], 1, 4);
+    let right_strided_value = strided_value.clone();
+    let left_strided = pytorch_zip(&f32_bytes(&[99.0, 1.0, 2.0, 4.0]));
+    let right_strided = pytorch_zip(&f32_bytes(&[99.0, 1.0, 3.0, 4.0]));
+    let comparisons = compare_model_numeric(
+        FileKind::PyTorch,
+        FileKind::PyTorch,
+        &left_strided,
+        &right_strided,
+        &strided_value,
+        &right_strided_value,
+    );
+    assert_eq!(comparisons.len(), 1);
+    assert_eq!(comparisons[0].elements, 2);
+    assert_eq!(comparisons[0].changed_values, 1);
+    assert!((comparisons[0].max_abs_delta - 1.0).abs() < 1e-6);
+
+    let mut right_big = left_value.clone();
+    right_big["byteorder"] = json!("big");
+    let comparisons = compare_model_numeric(
+        FileKind::PyTorch,
+        FileKind::PyTorch,
+        &left_bytes,
+        &pytorch_zip(&f32_be_bytes(&[1.0, 2.0])),
+        &left_value,
+        &right_big,
+    );
+    assert_eq!(comparisons.len(), 1);
+    assert_eq!(comparisons[0].changed_values, 0);
+    assert_eq!(comparisons[0].max_abs_delta, 0.0);
+}
+
+#[test]
+fn skips_unavailable_or_incompatible_pytorch_tensors() {
+    let left_value = pytorch_value("F32", 4, &[2], &[1], 0, 2);
+    let left_bytes = pytorch_zip(&f32_bytes(&[1.0, 2.0]));
+    let right_bytes = pytorch_zip(&f32_bytes(&[1.0, 3.0]));
+
+    let mut mismatched_shape = left_value.clone();
+    mismatched_shape["pickle"]["tensors"]["w"]["shape"] = json!([1, 2]);
+    mismatched_shape["pickle"]["tensors"]["w"]["numel"] = json!(2);
+    mismatched_shape["pickle"]["tensors"]["w"]["stride"] = json!([2, 1]);
+    assert!(
+        compare_model_numeric(
+            FileKind::PyTorch,
+            FileKind::PyTorch,
+            &left_bytes,
+            &right_bytes,
+            &left_value,
+            &mismatched_shape,
+        )
+        .is_empty()
+    );
+
+    let mut missing_tensor = left_value.clone();
+    missing_tensor["pickle"]["tensors"] = json!({});
+    assert!(
+        compare_model_numeric(
+            FileKind::PyTorch,
+            FileKind::PyTorch,
+            &left_bytes,
+            &right_bytes,
+            &left_value,
+            &missing_tensor,
+        )
+        .is_empty()
+    );
+
+    let missing_storage = zip_bytes(&[("archive/data.pkl", b".")]);
+    assert!(
+        compare_model_numeric(
+            FileKind::PyTorch,
+            FileKind::PyTorch,
+            &left_bytes,
+            &missing_storage,
+            &left_value,
+            &left_value,
+        )
+        .is_empty()
+    );
+
+    assert!(
+        compare_model_numeric(
+            FileKind::PyTorch,
+            FileKind::PyTorch,
+            b"not a zip",
+            &right_bytes,
+            &left_value,
+            &left_value,
+        )
+        .is_empty()
+    );
+
+    let short_storage = pytorch_zip(&[0u8; 4]);
+    assert!(
+        compare_model_numeric(
+            FileKind::PyTorch,
+            FileKind::PyTorch,
+            &left_bytes,
+            &short_storage,
+            &left_value,
+            &left_value,
+        )
+        .is_empty()
+    );
+
+    let mut unsupported = left_value.clone();
+    unsupported["pickle"]["tensors"]["w"]["dtype"] = json!("C64");
+    assert!(
+        compare_model_numeric(
+            FileKind::PyTorch,
+            FileKind::PyTorch,
+            &left_bytes,
+            &right_bytes,
+            &unsupported,
+            &unsupported,
+        )
+        .is_empty()
     );
 }
 

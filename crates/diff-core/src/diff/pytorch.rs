@@ -9,12 +9,20 @@
 //! reconstructs metadata containers and extracts `_rebuild_tensor_v2`-family
 //! tensor records and their storage persistent IDs.
 //!
+//! Tensor payloads with supported scalar dtypes and validated layouts are
+//! decoded on demand into bounded numeric statistics; unsupported dtypes or
+//! invalid layouts record an explicit `stats_status` marker instead.
+//!
 //! Limitations: arbitrary Python objects are not instantiated and reducer
 //! results are recorded symbolically (their arguments/state are scanned for
-//! nested tensors); tensor payload values are not decoded into numeric
-//! statistics here, only mapped to ZIP entries with size/SHA-256; legacy
-//! non-ZIP torch serialization is rejected and falls back to binary diff.
+//! nested tensors); legacy non-ZIP torch serialization is rejected and falls
+//! back to binary diff.
 
+use crate::diff::tensor_stats::{
+    Endian, RawComparison, ScalarType, compare_indexed, decode_scalar, element_count,
+    pytorch_scalar_type, sampling_stride, summarize_indexed,
+};
+use crate::model::NumericComparison;
 use crate::panic_guard::catch_silent;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -44,6 +52,7 @@ const MAX_TRAVERSAL_NODES: usize = 500_000;
 const MAX_TENSORS: usize = 100_000;
 const MAX_STORAGES: usize = 1_000_000;
 const MAX_TENSOR_DIMS: usize = 256;
+const MAX_GATHER_INDEX_OPS: u64 = 32_000_000;
 
 pub(crate) fn is_zip_signature(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04")
@@ -171,6 +180,7 @@ fn parse_pytorch_inner(bytes: &[u8]) -> Result<Value, String> {
     };
 
     let mut entries: BTreeMap<String, EntrySummary> = BTreeMap::new();
+    let mut entry_indices: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
     for entry in &raw_entries {
         if entry.is_dir {
@@ -205,6 +215,7 @@ fn parse_pytorch_inner(bytes: &[u8]) -> Result<Value, String> {
                 compression: compression_name(entry.compression),
             },
         );
+        entry_indices.insert(entry.name.clone(), entry.index);
     }
 
     let pickle_bytes =
@@ -262,6 +273,19 @@ fn parse_pytorch_inner(bytes: &[u8]) -> Result<Value, String> {
     if let Some(version) = version {
         out.insert("archive_version".to_string(), Value::String(version));
     }
+    let stats_endian = match byteorder.as_deref() {
+        None | Some("little") => Some(Endian::Little),
+        Some("big") => Some(Endian::Big),
+        Some(_) => None,
+    };
+    let tensor_stats = compute_pytorch_tensor_stats(
+        &mut archive,
+        &prefix,
+        &entries,
+        &entry_indices,
+        &extractor,
+        stats_endian,
+    );
     if let Some(byteorder) = byteorder {
         out.insert("byteorder".to_string(), Value::String(byteorder));
     }
@@ -313,6 +337,19 @@ fn parse_pytorch_inner(bytes: &[u8]) -> Result<Value, String> {
         }
         if let Some(requires_grad) = info.requires_grad {
             object.insert("requires_grad".to_string(), Value::Bool(requires_grad));
+        }
+        if let Some(outcome) = tensor_stats.get(name) {
+            match outcome {
+                TensorStatsOutcome::Stats(stats) => {
+                    object.insert("stats".to_string(), stats.clone());
+                }
+                TensorStatsOutcome::Status(status) => {
+                    object.insert(
+                        "stats_status".to_string(),
+                        Value::String((*status).to_string()),
+                    );
+                }
+            }
         }
         tensors_values.insert(name.clone(), Value::Object(object));
     }
@@ -2119,6 +2156,665 @@ fn join_args(path: &str, index: usize) -> String {
         format!("args[{index}]")
     } else {
         format!("{path}.args[{index}]")
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Tensor value statistics and bounded pairwise comparison                    */
+/* ------------------------------------------------------------------------- */
+
+#[derive(Clone)]
+struct PreparedTensor {
+    storage_key: String,
+    dtype: String,
+    scalar: ScalarType,
+    shape: Vec<u64>,
+    stride: Vec<i64>,
+    storage_offset: u64,
+    numel: u64,
+}
+
+enum TensorStatsOutcome {
+    Stats(Value),
+    Status(&'static str),
+}
+
+fn compute_pytorch_tensor_stats(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    prefix: &str,
+    entries: &BTreeMap<String, EntrySummary>,
+    entry_indices: &BTreeMap<String, usize>,
+    extractor: &Extractor,
+    endian: Option<Endian>,
+) -> BTreeMap<String, TensorStatsOutcome> {
+    let mut results = BTreeMap::new();
+    let mut prepared: BTreeMap<String, PreparedTensor> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, info) in &extractor.tensors {
+        match prepare_tensor(info) {
+            Ok(tensor) => {
+                groups
+                    .entry(tensor.storage_key.clone())
+                    .or_default()
+                    .push(name.clone());
+                prepared.insert(name.clone(), tensor);
+            }
+            Err(status) => {
+                results.insert(name.clone(), TensorStatsOutcome::Status(status));
+            }
+        }
+    }
+    for (storage_key, names) in groups {
+        let Some(storage) = extractor.storages.get(&storage_key) else {
+            for name in names {
+                results.insert(name, TensorStatsOutcome::Status("storage_missing"));
+            }
+            continue;
+        };
+        let Some(endian) = endian else {
+            for name in names {
+                results.insert(name, TensorStatsOutcome::Status("unsupported_byteorder"));
+            }
+            continue;
+        };
+        let storage_dtype = storage.dtype.as_deref();
+        let storage_scalar = storage_dtype.and_then(pytorch_scalar_type);
+        let expected_bytes = match (storage.numel, storage_scalar) {
+            (Some(numel), Some(scalar)) => match numel.checked_mul(scalar.bytes() as u64) {
+                Some(value) => Some(value),
+                None => {
+                    for name in &names {
+                        results.insert(
+                            name.clone(),
+                            TensorStatsOutcome::Status("storage_size_overflow"),
+                        );
+                    }
+                    continue;
+                }
+            },
+            (None, Some(_)) => None,
+            (_, None) => {
+                for name in &names {
+                    results.insert(
+                        name.clone(),
+                        TensorStatsOutcome::Status("unsupported_dtype"),
+                    );
+                }
+                continue;
+            }
+        };
+        let Some(expected_bytes) = expected_bytes else {
+            for name in &names {
+                results.insert(
+                    name.clone(),
+                    TensorStatsOutcome::Status("storage_size_unknown"),
+                );
+            }
+            continue;
+        };
+        let zip_entry = storage_entry_name(prefix, &storage_key);
+        let Some(entry_summary) = entries.get(&zip_entry) else {
+            for name in &names {
+                results.insert(name.clone(), TensorStatsOutcome::Status("storage_missing"));
+            }
+            continue;
+        };
+        if entry_summary.bytes != expected_bytes {
+            for name in &names {
+                results.insert(
+                    name.clone(),
+                    TensorStatsOutcome::Status("storage_size_mismatch"),
+                );
+            }
+            continue;
+        }
+        let Some(entry_index) = entry_indices.get(&zip_entry).copied() else {
+            for name in &names {
+                results.insert(name.clone(), TensorStatsOutcome::Status("storage_missing"));
+            }
+            continue;
+        };
+        let storage_bytes =
+            match read_entry_bounded(archive, entry_index, expected_bytes, "storage") {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    for name in &names {
+                        results.insert(
+                            name.clone(),
+                            TensorStatsOutcome::Status("storage_read_error"),
+                        );
+                    }
+                    continue;
+                }
+            };
+        for name in names {
+            let Some(tensor) = prepared.get(&name) else {
+                results.insert(name, TensorStatsOutcome::Status("missing_layout"));
+                continue;
+            };
+            if storage_dtype != Some(tensor.dtype.as_str()) {
+                results.insert(name, TensorStatsOutcome::Status("storage_dtype_mismatch"));
+                continue;
+            }
+            let outcome = match summarize_prepared_tensor(&storage_bytes, tensor, endian) {
+                Ok(stats) => TensorStatsOutcome::Stats(stats),
+                Err(status) => TensorStatsOutcome::Status(status),
+            };
+            results.insert(name, outcome);
+        }
+    }
+    results
+}
+
+fn prepare_tensor(info: &TensorInfo) -> Result<PreparedTensor, &'static str> {
+    let dtype = info.dtype.as_deref().ok_or("missing_dtype")?;
+    let scalar = pytorch_scalar_type(dtype).ok_or("unsupported_dtype")?;
+    if dtype_itemsize(dtype) != Some(scalar.bytes() as u64) {
+        return Err("unsupported_dtype");
+    }
+    let storage_key = info.storage_key.as_ref().ok_or("missing_layout")?;
+    let shape = info.shape.as_ref().ok_or("missing_layout")?;
+    let stride = info.stride.as_ref().ok_or("missing_layout")?;
+    let storage_offset = info.storage_offset.ok_or("missing_layout")?;
+    if stride.len() != shape.len() {
+        return Err("stride_rank_mismatch");
+    }
+    let computed_numel = element_count(shape).ok_or("invalid_shape")?;
+    if info.numel != Some(computed_numel) {
+        return Err("invalid_shape");
+    }
+    Ok(PreparedTensor {
+        storage_key: storage_key.clone(),
+        dtype: dtype.to_string(),
+        scalar,
+        shape: shape.clone(),
+        stride: stride.clone(),
+        storage_offset,
+        numel: computed_numel,
+    })
+}
+
+fn summarize_prepared_tensor(
+    bytes: &[u8],
+    tensor: &PreparedTensor,
+    endian: Endian,
+) -> Result<Value, &'static str> {
+    let width = tensor.scalar.bytes();
+    if width == 0 || !bytes.len().is_multiple_of(width) {
+        return Err("storage_size_mismatch");
+    }
+    let storage_elements = (bytes.len() / width) as u64;
+    validate_tensor_layout(tensor, storage_elements)?;
+    if tensor.numel == 0 {
+        return summarize_indexed(0, |_| None).ok_or("invalid_layout");
+    }
+    let contiguous = is_contiguous_layout(&tensor.shape, &tensor.stride);
+    if contiguous {
+        summarize_indexed(tensor.numel, |index| {
+            let element = tensor.storage_offset.checked_add(index)?;
+            decode_tensor_element(bytes, element, tensor.scalar, endian, storage_elements)
+        })
+        .ok_or("storage_out_of_bounds")
+    } else {
+        let step = sampling_stride(tensor.numel);
+        let sample_count = tensor.numel.div_ceil(step);
+        let ops = sample_count
+            .checked_mul(tensor.shape.len() as u64)
+            .ok_or("gather_limit_exceeded")?;
+        if ops > MAX_GATHER_INDEX_OPS {
+            return Err("gather_limit_exceeded");
+        }
+        summarize_indexed(tensor.numel, |index| {
+            let offset =
+                tensor_element_offset(&tensor.shape, &tensor.stride, tensor.storage_offset, index)?;
+            let element = u64::try_from(offset).ok()?;
+            decode_tensor_element(bytes, element, tensor.scalar, endian, storage_elements)
+        })
+        .ok_or("storage_out_of_bounds")
+    }
+}
+
+fn is_contiguous_layout(shape: &[u64], stride: &[i64]) -> bool {
+    if shape.len() != stride.len() {
+        return false;
+    }
+    let mut expected: i128 = 1;
+    for index in (0..shape.len()).rev() {
+        let dim = i128::from(shape[index]);
+        if dim == 0 {
+            return true;
+        }
+        if dim > 1 && i128::from(stride[index]) != expected {
+            return false;
+        }
+        let Some(next) = expected.checked_mul(dim) else {
+            return false;
+        };
+        expected = next;
+    }
+    true
+}
+
+fn validate_tensor_layout(
+    tensor: &PreparedTensor,
+    storage_elements: u64,
+) -> Result<(), &'static str> {
+    if tensor.shape.len() != tensor.stride.len() {
+        return Err("stride_rank_mismatch");
+    }
+    if tensor.numel == 0 {
+        return Ok(());
+    }
+    let mut min = i128::from(tensor.storage_offset);
+    let mut max = min;
+    for (dim, stride) in tensor.shape.iter().zip(tensor.stride.iter()) {
+        if *dim == 0 {
+            return Err("invalid_shape");
+        }
+        let steps = (i128::from(*dim) - 1)
+            .checked_mul(i128::from(*stride))
+            .ok_or("invalid_stride")?;
+        if steps >= 0 {
+            max = max.checked_add(steps).ok_or("invalid_stride")?;
+        } else {
+            min = min.checked_add(steps).ok_or("invalid_stride")?;
+        }
+    }
+    if min < 0 || max >= i128::from(storage_elements) {
+        return Err("storage_out_of_bounds");
+    }
+    Ok(())
+}
+
+fn tensor_element_offset(
+    shape: &[u64],
+    stride: &[i64],
+    storage_offset: u64,
+    mut index: u64,
+) -> Option<i128> {
+    if shape.len() != stride.len() {
+        return None;
+    }
+    let mut offset = i128::from(storage_offset);
+    for position in (0..shape.len()).rev() {
+        let dim = *shape.get(position)?;
+        if dim == 0 {
+            return None;
+        }
+        let coordinate = index % dim;
+        index /= dim;
+        let step = i128::from(*stride.get(position)?);
+        let delta = i128::from(coordinate).checked_mul(step)?;
+        offset = offset.checked_add(delta)?;
+    }
+    if index != 0 {
+        return None;
+    }
+    Some(offset)
+}
+
+fn decode_tensor_element(
+    bytes: &[u8],
+    element: u64,
+    scalar: ScalarType,
+    endian: Endian,
+    storage_elements: u64,
+) -> Option<f64> {
+    if element >= storage_elements {
+        return None;
+    }
+    let width = scalar.bytes();
+    let offset = usize::try_from(element.checked_mul(width as u64)?).ok()?;
+    let end = offset.checked_add(width)?;
+    let slice = bytes.get(offset..end)?;
+    Some(decode_scalar(slice, scalar, endian))
+}
+
+struct PytorchZipReader<'a> {
+    archive: zip::ZipArchive<Cursor<&'a [u8]>>,
+    indices: BTreeMap<String, usize>,
+}
+
+impl<'a> PytorchZipReader<'a> {
+    fn open(bytes: &'a [u8]) -> Option<Self> {
+        if !is_zip_signature(bytes) {
+            return None;
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+        let len = archive.len();
+        if len > MAX_ZIP_ENTRIES {
+            return None;
+        }
+        let mut indices = BTreeMap::new();
+        for index in 0..len {
+            let raw = archive.by_index_raw(index).ok()?;
+            if raw.is_dir() {
+                continue;
+            }
+            indices.insert(raw.name().to_string(), index);
+        }
+        Some(Self { archive, indices })
+    }
+
+    fn read_entry(
+        &mut self,
+        name: &str,
+        expected_bytes: Option<u64>,
+        max_bytes: u64,
+    ) -> Option<Vec<u8>> {
+        let index = *self.indices.get(name)?;
+        let raw_size = {
+            let raw = self.archive.by_index_raw(index).ok()?;
+            if raw.is_dir() || raw.encrypted() {
+                return None;
+            }
+            raw.size()
+        };
+        if raw_size > max_bytes || raw_size > MAX_ENTRY_BYTES {
+            return None;
+        }
+        if let Some(expected) = expected_bytes
+            && raw_size != expected
+        {
+            return None;
+        }
+        let bytes = read_entry_bounded(&mut self.archive, index, raw_size, "storage").ok()?;
+        if bytes.len() as u64 != raw_size {
+            return None;
+        }
+        Some(bytes)
+    }
+}
+
+struct StorageRef {
+    zip_entry: String,
+    expected_bytes: Option<u64>,
+}
+
+fn parse_tensor_layout_json(tensor: &Value) -> Option<PreparedTensor> {
+    let dtype = tensor.get("dtype")?.as_str()?;
+    let scalar = pytorch_scalar_type(dtype)?;
+    if dtype_itemsize(dtype) != Some(scalar.bytes() as u64) {
+        return None;
+    }
+    let shape_values = tensor.get("shape")?.as_array()?;
+    if shape_values.len() > MAX_TENSOR_DIMS {
+        return None;
+    }
+    let mut shape = Vec::with_capacity(shape_values.len());
+    for value in shape_values {
+        shape.push(value.as_u64()?);
+    }
+    let stride_values = tensor.get("stride")?.as_array()?;
+    if stride_values.len() != shape.len() {
+        return None;
+    }
+    let mut stride = Vec::with_capacity(stride_values.len());
+    for value in stride_values {
+        stride.push(value.as_i64()?);
+    }
+    let storage_offset = tensor.get("storage_offset")?.as_u64()?;
+    let storage_key = tensor.get("storage_key")?.as_str()?.to_string();
+    let numel = element_count(&shape)?;
+    if let Some(declared) = tensor.get("numel")
+        && declared.as_u64()? != numel
+    {
+        return None;
+    }
+    Some(PreparedTensor {
+        storage_key,
+        dtype: dtype.to_string(),
+        scalar,
+        shape,
+        stride,
+        storage_offset,
+        numel,
+    })
+}
+
+fn parse_storage_ref_json(
+    storages: &Map<String, Value>,
+    prefix: &str,
+    tensor: &PreparedTensor,
+) -> Option<StorageRef> {
+    let storage = storages.get(&tensor.storage_key)?.as_object()?;
+    if !storage.get("present").and_then(Value::as_bool)? {
+        return None;
+    }
+    if let Some(dtype) = storage.get("dtype").and_then(Value::as_str)
+        && dtype != tensor.dtype
+    {
+        return None;
+    }
+    let width = tensor.scalar.bytes() as u64;
+    let computed_expected = match storage.get("numel").and_then(Value::as_u64) {
+        Some(numel) => Some(numel.checked_mul(width)?),
+        None => None,
+    };
+    let declared = storage.get("expected_bytes").and_then(Value::as_u64);
+    if let (Some(declared), Some(computed)) = (declared, computed_expected)
+        && declared != computed
+    {
+        return None;
+    }
+    let expected_bytes = declared.or(computed_expected);
+    let zip_entry = match storage.get("zip_entry").and_then(Value::as_str) {
+        Some(name) => name.to_string(),
+        None => storage_entry_name(prefix, &tensor.storage_key),
+    };
+    Some(StorageRef {
+        zip_entry,
+        expected_bytes,
+    })
+}
+
+fn read_storage_bounded(
+    reader: &mut PytorchZipReader<'_>,
+    storage: &StorageRef,
+    budget: &mut u64,
+) -> Option<Vec<u8>> {
+    let max_bytes = (*budget).min(MAX_ENTRY_BYTES);
+    let bytes = reader.read_entry(&storage.zip_entry, storage.expected_bytes, max_bytes)?;
+    let len = u64::try_from(bytes.len()).ok()?;
+    *budget = budget.checked_sub(len)?;
+    Some(bytes)
+}
+
+fn json_byteorder(value: &Value) -> Option<Endian> {
+    match value.get("byteorder").and_then(Value::as_str) {
+        None | Some("little") => Some(Endian::Little),
+        Some("big") => Some(Endian::Big),
+        Some(_) => None,
+    }
+}
+
+fn resolve_tensor_element(tensor: &PreparedTensor, contiguous: bool, index: u64) -> Option<u64> {
+    if contiguous {
+        tensor.storage_offset.checked_add(index)
+    } else {
+        let offset =
+            tensor_element_offset(&tensor.shape, &tensor.stride, tensor.storage_offset, index)?;
+        u64::try_from(offset).ok()
+    }
+}
+
+fn compare_prepared_tensors(
+    left_bytes: &[u8],
+    left: &PreparedTensor,
+    left_endian: Endian,
+    right_bytes: &[u8],
+    right: &PreparedTensor,
+    right_endian: Endian,
+) -> Option<RawComparison> {
+    let width = left.scalar.bytes();
+    if left.scalar != right.scalar || width == 0 {
+        return None;
+    }
+    if !left_bytes.len().is_multiple_of(width) || !right_bytes.len().is_multiple_of(width) {
+        return None;
+    }
+    if left.numel != right.numel {
+        return None;
+    }
+    let left_storage_elements = (left_bytes.len() / width) as u64;
+    let right_storage_elements = (right_bytes.len() / width) as u64;
+    validate_tensor_layout(left, left_storage_elements).ok()?;
+    validate_tensor_layout(right, right_storage_elements).ok()?;
+    let left_contiguous = is_contiguous_layout(&left.shape, &left.stride);
+    let right_contiguous = is_contiguous_layout(&right.shape, &right.stride);
+    let step = sampling_stride(left.numel);
+    let sample_count = if left.numel == 0 {
+        0
+    } else {
+        left.numel.div_ceil(step)
+    };
+    let mut index_ops: u64 = 0;
+    if !left_contiguous {
+        let ops = sample_count.checked_mul(left.shape.len() as u64)?;
+        index_ops = index_ops.checked_add(ops)?;
+    }
+    if !right_contiguous {
+        let ops = sample_count.checked_mul(right.shape.len() as u64)?;
+        index_ops = index_ops.checked_add(ops)?;
+    }
+    if index_ops > MAX_GATHER_INDEX_OPS {
+        return None;
+    }
+    compare_indexed(left.numel, |index| {
+        let left_element = resolve_tensor_element(left, left_contiguous, index)?;
+        let right_element = resolve_tensor_element(right, right_contiguous, index)?;
+        Some((
+            decode_tensor_element(
+                left_bytes,
+                left_element,
+                left.scalar,
+                left_endian,
+                left_storage_elements,
+            )?,
+            decode_tensor_element(
+                right_bytes,
+                right_element,
+                right.scalar,
+                right_endian,
+                right_storage_elements,
+            )?,
+        ))
+    })
+}
+
+fn to_numeric_comparison(path: &str, dtype: &str, raw: RawComparison) -> NumericComparison {
+    NumericComparison {
+        path: path.to_string(),
+        dtype: dtype.to_string(),
+        elements: raw.elements,
+        compared_elements: raw.compared_elements,
+        sampled: raw.sampled,
+        changed_values: raw.changed_values,
+        max_abs_delta: raw.max_abs_delta,
+        mean_abs_delta: raw.mean_abs_delta,
+        relative_l2: raw.relative_l2,
+        cosine_similarity: raw.cosine_similarity,
+    }
+}
+
+/// Pair tensors from two parsed PyTorch checkpoints by name and compute
+/// bounded numeric delta metrics from their storage ZIP payloads.
+pub(crate) fn compare_pytorch(
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+    left_value: &Value,
+    right_value: &Value,
+    out: &mut Vec<NumericComparison>,
+) {
+    let (Some(left_endian), Some(right_endian)) =
+        (json_byteorder(left_value), json_byteorder(right_value))
+    else {
+        return;
+    };
+    let (Some(left_pickle), Some(right_pickle)) =
+        (left_value.get("pickle"), right_value.get("pickle"))
+    else {
+        return;
+    };
+    let (Some(left_tensors), Some(right_tensors)) = (
+        left_pickle.get("tensors").and_then(Value::as_object),
+        right_pickle.get("tensors").and_then(Value::as_object),
+    ) else {
+        return;
+    };
+    let (Some(left_storages), Some(right_storages)) = (
+        left_pickle.get("storages").and_then(Value::as_object),
+        right_pickle.get("storages").and_then(Value::as_object),
+    ) else {
+        return;
+    };
+    let left_prefix = left_value
+        .get("archive")
+        .and_then(|archive| archive.get("prefix"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let right_prefix = right_value
+        .get("archive")
+        .and_then(|archive| archive.get("prefix"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (Some(mut left_zip), Some(mut right_zip)) = (
+        PytorchZipReader::open(left_bytes),
+        PytorchZipReader::open(right_bytes),
+    ) else {
+        return;
+    };
+    let mut left_budget = MAX_TOTAL_BYTES;
+    let mut right_budget = MAX_TOTAL_BYTES;
+    for (name, left_tensor_value) in left_tensors {
+        let Some(right_tensor_value) = right_tensors.get(name) else {
+            continue;
+        };
+        let Some(left_tensor) = parse_tensor_layout_json(left_tensor_value) else {
+            continue;
+        };
+        let Some(right_tensor) = parse_tensor_layout_json(right_tensor_value) else {
+            continue;
+        };
+        if left_tensor.dtype != right_tensor.dtype
+            || left_tensor.shape != right_tensor.shape
+            || left_tensor.numel != right_tensor.numel
+        {
+            continue;
+        }
+        let Some(left_storage) = parse_storage_ref_json(left_storages, left_prefix, &left_tensor)
+        else {
+            continue;
+        };
+        let Some(right_storage) =
+            parse_storage_ref_json(right_storages, right_prefix, &right_tensor)
+        else {
+            continue;
+        };
+        let Some(left_data) = read_storage_bounded(&mut left_zip, &left_storage, &mut left_budget)
+        else {
+            continue;
+        };
+        let Some(right_data) =
+            read_storage_bounded(&mut right_zip, &right_storage, &mut right_budget)
+        else {
+            continue;
+        };
+        let Some(comparison) = compare_prepared_tensors(
+            &left_data,
+            &left_tensor,
+            left_endian,
+            &right_data,
+            &right_tensor,
+            right_endian,
+        ) else {
+            continue;
+        };
+        out.push(to_numeric_comparison(
+            &format!("$.pickle.tensors.{name}"),
+            &left_tensor.dtype,
+            comparison,
+        ));
     }
 }
 

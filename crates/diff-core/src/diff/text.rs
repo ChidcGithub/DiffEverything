@@ -1223,10 +1223,288 @@ fn original_line(
     (text.to_string(), ending)
 }
 
+const SIMILARITY_SCALE: u16 = 1000;
+const MIN_LINE_SIMILARITY: u16 = 400;
+const EMPTY_LINE_SIMILARITY: u16 = 500;
+const MAX_FEATURE_CHARS: usize = 512;
+const MAX_FEATURE_TOKENS: usize = 128;
+const MAX_BLOCK_ALIGNMENT_CELLS: usize = 8_192;
+const TOTAL_ALIGNMENT_CELL_BUDGET: usize = 32_768;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeatureCharClass {
+    Lower,
+    Upper,
+    Digit,
+    Caseless,
+}
+
+/// Bounded, deterministic feature set for one line. Tokens are lowercased
+/// words split on whitespace, punctuation, underscores and camelCase
+/// transitions, plus lowercased non-whitespace character bigrams. Both lists
+/// are sorted and deduplicated so overlap counting is allocation-free during
+/// alignment.
+struct LineFeatures {
+    tokens: Vec<String>,
+    bigrams: Vec<u64>,
+}
+
+impl LineFeatures {
+    fn from_line(line: &str) -> Self {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut previous_class = None;
+        let mut token_limit_reached = false;
+        let mut chars = line.chars().take(MAX_FEATURE_CHARS).peekable();
+        while let Some(ch) = chars.next() {
+            if ch.is_alphanumeric() {
+                let class = if ch.is_uppercase() {
+                    FeatureCharClass::Upper
+                } else if ch.is_lowercase() {
+                    FeatureCharClass::Lower
+                } else if ch.is_numeric() {
+                    FeatureCharClass::Digit
+                } else {
+                    FeatureCharClass::Caseless
+                };
+                let next_is_lower = chars.peek().is_some_and(|next| next.is_lowercase());
+                let split = match (previous_class, class) {
+                    (Some(FeatureCharClass::Lower), FeatureCharClass::Upper)
+                    | (Some(FeatureCharClass::Digit), FeatureCharClass::Upper) => true,
+                    (Some(FeatureCharClass::Upper), FeatureCharClass::Upper) => next_is_lower,
+                    _ => false,
+                };
+                if split && !current.is_empty() {
+                    push_feature_token(&mut tokens, &mut current);
+                    if tokens.len() >= MAX_FEATURE_TOKENS {
+                        token_limit_reached = true;
+                        break;
+                    }
+                }
+                for lower in ch.to_lowercase() {
+                    current.push(lower);
+                }
+                previous_class = Some(class);
+            } else if ch.is_whitespace() || ch == '_' {
+                if !current.is_empty() {
+                    push_feature_token(&mut tokens, &mut current);
+                    if tokens.len() >= MAX_FEATURE_TOKENS {
+                        token_limit_reached = true;
+                        break;
+                    }
+                }
+                previous_class = None;
+            } else {
+                if !current.is_empty() {
+                    push_feature_token(&mut tokens, &mut current);
+                    if tokens.len() >= MAX_FEATURE_TOKENS {
+                        token_limit_reached = true;
+                        break;
+                    }
+                }
+                previous_class = None;
+                let mut token = String::new();
+                for lower in ch.to_lowercase() {
+                    token.push(lower);
+                }
+                if !token.is_empty() {
+                    tokens.push(token);
+                    if tokens.len() >= MAX_FEATURE_TOKENS {
+                        token_limit_reached = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !token_limit_reached && !current.is_empty() {
+            push_feature_token(&mut tokens, &mut current);
+        }
+        tokens.sort();
+        tokens.dedup();
+
+        let mut bigrams = Vec::new();
+        let mut previous = None;
+        for ch in line.chars().take(MAX_FEATURE_CHARS) {
+            if ch.is_whitespace() {
+                continue;
+            }
+            for lower in ch.to_lowercase() {
+                if let Some(prev) = previous {
+                    bigrams.push(((prev as u64) << 32) | lower as u64);
+                }
+                previous = Some(lower);
+            }
+        }
+        bigrams.sort_unstable();
+        bigrams.dedup();
+        Self { tokens, bigrams }
+    }
+}
+
+fn push_feature_token(tokens: &mut Vec<String>, current: &mut String) {
+    if current.is_empty() || tokens.len() >= MAX_FEATURE_TOKENS {
+        current.clear();
+        return;
+    }
+    tokens.push(std::mem::take(current));
+}
+
+fn sorted_dice<T: Ord>(left: &[T], right: &[T]) -> u16 {
+    if left.is_empty() || right.is_empty() {
+        return 0;
+    }
+    let mut left_index = 0usize;
+    let mut right_index = 0usize;
+    let mut common = 0u64;
+    while left_index < left.len() && right_index < right.len() {
+        match left[left_index].cmp(&right[right_index]) {
+            std::cmp::Ordering::Less => left_index += 1,
+            std::cmp::Ordering::Greater => right_index += 1,
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                left_index += 1;
+                right_index += 1;
+            }
+        }
+    }
+    let total = (left.len() + right.len()) as u64;
+    ((common * 2 * u64::from(SIMILARITY_SCALE)) / total) as u16
+}
+
+fn line_similarity(left: &LineFeatures, right: &LineFeatures) -> u16 {
+    if left.tokens.is_empty()
+        && left.bigrams.is_empty()
+        && right.tokens.is_empty()
+        && right.bigrams.is_empty()
+    {
+        // Both lines are empty or whitespace-only after normalization. Keep
+        // them matchable, but give them less weight than real content lines so
+        // a shifted blank line never steals an alignment from code lines.
+        return EMPTY_LINE_SIMILARITY;
+    }
+    sorted_dice(&left.tokens, &right.tokens).max(sorted_dice(&left.bigrams, &right.bigrams))
+}
+
+/// Maximum-weight monotonic line matching restricted to pairs whose similarity
+/// reaches `MIN_LINE_SIMILARITY`. Ties during traceback prefer a diagonal
+/// match, then skipping the deleted line, then skipping the inserted line.
+fn align_similar_lines(
+    delete_count: usize,
+    insert_count: usize,
+    similarities: &[u16],
+) -> Vec<(usize, usize)> {
+    let width = insert_count + 1;
+    let mut dp = vec![0u32; (delete_count + 1) * width];
+    for delete_index in 1..=delete_count {
+        for insert_index in 1..=insert_count {
+            let skip_delete = dp[(delete_index - 1) * width + insert_index];
+            let skip_insert = dp[delete_index * width + insert_index - 1];
+            let mut best = skip_delete.max(skip_insert);
+            let similarity = similarities[(delete_index - 1) * insert_count + (insert_index - 1)];
+            if similarity >= MIN_LINE_SIMILARITY {
+                let weight = u32::from(similarity - MIN_LINE_SIMILARITY + 1);
+                let candidate =
+                    dp[(delete_index - 1) * width + insert_index - 1].saturating_add(weight);
+                if candidate > best {
+                    best = candidate;
+                }
+            }
+            dp[delete_index * width + insert_index] = best;
+        }
+    }
+
+    let mut pairs = Vec::new();
+    let mut delete_index = delete_count;
+    let mut insert_index = insert_count;
+    while delete_index > 0 && insert_index > 0 {
+        let current = dp[delete_index * width + insert_index];
+        let similarity = similarities[(delete_index - 1) * insert_count + (insert_index - 1)];
+        let match_score = (similarity >= MIN_LINE_SIMILARITY).then(|| {
+            let weight = u32::from(similarity - MIN_LINE_SIMILARITY + 1);
+            dp[(delete_index - 1) * width + insert_index - 1] + weight
+        });
+        if match_score == Some(current) {
+            pairs.push((delete_index - 1, insert_index - 1));
+            delete_index -= 1;
+            insert_index -= 1;
+        } else if dp[(delete_index - 1) * width + insert_index] == current {
+            delete_index -= 1;
+        } else if dp[delete_index * width + insert_index - 1] == current {
+            insert_index -= 1;
+        } else {
+            break;
+        }
+    }
+    pairs.reverse();
+    pairs
+}
+
+fn annotate_line_pair(deleted: &mut TextLine, inserted: &mut TextLine) {
+    let (old_spans, new_spans) = word_spans(&deleted.text, &inserted.text);
+    deleted.spans = old_spans;
+    inserted.spans = new_spans;
+}
+
+fn annotate_positional_pairs(deleted: &mut [TextLine], inserted: &mut [TextLine]) {
+    for (deleted_line, inserted_line) in deleted.iter_mut().zip(inserted.iter_mut()) {
+        annotate_line_pair(deleted_line, inserted_line);
+    }
+}
+
+fn annotate_line_block(
+    deleted: &mut [TextLine],
+    inserted: &mut [TextLine],
+    remaining_alignment_cells: &mut usize,
+) {
+    let delete_count = deleted.len();
+    let insert_count = inserted.len();
+    if delete_count == 0 || insert_count == 0 {
+        return;
+    }
+    for line in deleted.iter_mut().chain(inserted.iter_mut()) {
+        line.spans.clear();
+    }
+    if delete_count == 1 && insert_count == 1 {
+        // Preserve the exact single-line replacement highlighting behaviour.
+        annotate_line_pair(&mut deleted[0], &mut inserted[0]);
+        return;
+    }
+    let cells = delete_count.saturating_mul(insert_count);
+    if cells > MAX_BLOCK_ALIGNMENT_CELLS || cells > *remaining_alignment_cells {
+        // Bound quadratic work on hostile or huge replacement blocks. Falling
+        // back to the historical positional pairing keeps the old behaviour.
+        annotate_positional_pairs(deleted, inserted);
+        return;
+    }
+    *remaining_alignment_cells -= cells;
+
+    let deleted_features: Vec<LineFeatures> = deleted
+        .iter()
+        .map(|line| LineFeatures::from_line(&line.text))
+        .collect();
+    let inserted_features: Vec<LineFeatures> = inserted
+        .iter()
+        .map(|line| LineFeatures::from_line(&line.text))
+        .collect();
+    let mut similarities = vec![0u16; cells];
+    for (delete_index, delete_features) in deleted_features.iter().enumerate() {
+        let row = delete_index * insert_count;
+        for (insert_index, insert_features) in inserted_features.iter().enumerate() {
+            similarities[row + insert_index] = line_similarity(delete_features, insert_features);
+        }
+    }
+    for (delete_index, insert_index) in
+        align_similar_lines(delete_count, insert_count, &similarities)
+    {
+        annotate_line_pair(&mut deleted[delete_index], &mut inserted[insert_index]);
+    }
+}
+
 fn annotate_word_changes(hunks: &mut [TextHunk]) {
     if hunks.iter().map(|hunk| hunk.lines.len()).sum::<usize>() > 4_000 {
         return;
     }
+    let mut remaining_alignment_cells = TOTAL_ALIGNMENT_CELL_BUDGET;
     for hunk in hunks {
         let mut index = 0;
         while index < hunk.lines.len() {
@@ -1244,16 +1522,15 @@ fn annotate_word_changes(hunks: &mut [TextHunk]) {
                 index += 1;
             }
             let insert_end = index;
-
-            let pairs = (delete_end - delete_start).min(insert_end - insert_start);
-            for offset in 0..pairs {
-                let (old_spans, new_spans) = word_spans(
-                    &hunk.lines[delete_start + offset].text,
-                    &hunk.lines[insert_start + offset].text,
-                );
-                hunk.lines[delete_start + offset].spans = old_spans;
-                hunk.lines[insert_start + offset].spans = new_spans;
+            if insert_start == insert_end {
+                continue;
             }
+            let (before_insert, from_insert) = hunk.lines.split_at_mut(insert_start);
+            annotate_line_block(
+                &mut before_insert[delete_start..delete_end],
+                &mut from_insert[..insert_end - insert_start],
+                &mut remaining_alignment_cells,
+            );
         }
     }
 }

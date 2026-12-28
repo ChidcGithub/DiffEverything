@@ -136,6 +136,11 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     if lower.ends_with(".tflite") {
         return FileKind::Tflite;
     }
+    // glTF Binary 2.0 files are binary containers with a `glTF` magic header;
+    // keep the extension authoritative even for truncated/malformed inputs.
+    if lower.ends_with(".glb") {
+        return FileKind::Glb;
+    }
 
     if let Some(kind) = kind_from_name(&lower)
         && is_container_extension(kind)
@@ -198,6 +203,9 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     }
     if bytes.starts_with(b"GGUF") {
         return FileKind::Gguf;
+    }
+    if crate::diff::glb::looks_like_glb(bytes) {
+        return FileKind::Glb;
     }
     if bytes.starts_with(b"MSWIM\0\0\0") {
         return FileKind::Wim;
@@ -837,6 +845,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         "pt" | "pth" | "ckpt" => FileKind::PyTorch,
         "tflite" => FileKind::Tflite,
         "fbs" | "fb" | "flatbuffer" => FileKind::FlatBuffers,
+        "glb" => FileKind::Glb,
         "pem" | "crt" | "cer" | "der" => FileKind::Certificate,
         "pdb" => FileKind::Pdb,
         "evtx" => FileKind::Evtx,

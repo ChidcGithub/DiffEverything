@@ -167,6 +167,32 @@ fn insert_float(map: &mut Map<String, Value>, key: &str, value: f64) {
     }
 }
 
+/// Deterministic sampling step used for summaries and comparisons.
+pub(crate) fn sampling_stride(total: u64) -> u64 {
+    total.div_ceil(MAX_SAMPLED_ELEMENTS).max(1)
+}
+
+/// Summarize a fixed-width raw tensor payload.
+///
+/// The `value_at` callback is invoked only for deterministically sampled
+/// element indices, so callers can gather strided layouts without decoding
+/// more than [`MAX_SAMPLED_ELEMENTS`] scalars. Returns `None` when a sampled
+/// element cannot be read.
+pub(crate) fn summarize_indexed(
+    total: u64,
+    mut value_at: impl FnMut(u64) -> Option<f64>,
+) -> Option<Value> {
+    let stride = sampling_stride(total);
+    let sampled = stride > 1;
+    let mut accumulator = StatsAccumulator::new();
+    let mut index = 0u64;
+    while index < total {
+        accumulator.push(value_at(index)?);
+        index = index.saturating_add(stride);
+    }
+    Some(accumulator.finish(total, sampled))
+}
+
 /// Summarize fixed-width raw tensor bytes. Returns `None` when the payload is
 /// not an exact multiple of the scalar size.
 pub fn summarize_raw(bytes: &[u8], dtype: ScalarType, endian: Endian) -> Option<Value> {
@@ -175,20 +201,14 @@ pub fn summarize_raw(bytes: &[u8], dtype: ScalarType, endian: Endian) -> Option<
         return None;
     }
     let total = (bytes.len() / width) as u64;
-    let stride = total.div_ceil(MAX_SAMPLED_ELEMENTS).max(1);
-    let sampled = stride > 1;
-    let mut accumulator = StatsAccumulator::new();
-    let mut index = 0u64;
-    while index < total {
+    summarize_indexed(total, |index| {
         let offset = usize::try_from(index.checked_mul(width as u64)?).ok()?;
         let chunk = bytes.get(offset..offset + width)?;
-        accumulator.push(decode_scalar(chunk, dtype, endian));
-        index = index.saturating_add(stride);
-    }
-    Some(accumulator.finish(total, sampled))
+        Some(decode_scalar(chunk, dtype, endian))
+    })
 }
 
-fn decode_scalar(bytes: &[u8], dtype: ScalarType, endian: Endian) -> f64 {
+pub(crate) fn decode_scalar(bytes: &[u8], dtype: ScalarType, endian: Endian) -> f64 {
     // Kept private to the module; `compare_raw` handles both sides below.
     let u16_value = |slice: &[u8]| -> u16 {
         match endian {
@@ -317,6 +337,24 @@ pub fn safetensors_scalar_type(dtype: &str) -> Option<ScalarType> {
     }
 }
 
+/// Map PyTorch storage dtype labels emitted by the checkpoint parser to a
+/// fixed-width scalar layout.
+pub fn pytorch_scalar_type(dtype: &str) -> Option<ScalarType> {
+    match dtype {
+        "F64" => Some(ScalarType::F64),
+        "F32" => Some(ScalarType::F32),
+        "F16" => Some(ScalarType::F16),
+        "BF16" => Some(ScalarType::BF16),
+        "I64" => Some(ScalarType::I64),
+        "I32" => Some(ScalarType::I32),
+        "I16" => Some(ScalarType::I16),
+        "I8" => Some(ScalarType::I8),
+        "U8" => Some(ScalarType::U8),
+        "BOOL" => Some(ScalarType::Bool),
+        _ => None,
+    }
+}
+
 pub fn onnx_scalar_type(data_type: i64) -> Option<ScalarType> {
     match data_type {
         1 => Some(ScalarType::F32),
@@ -426,6 +464,25 @@ impl DeltaAccumulator {
     }
 }
 
+/// Compare two aligned numeric sequences element-by-element using the same
+/// deterministic sampling and NaN semantics as [`compare_raw`]. The
+/// `pair_at` callback is only invoked for sampled indices.
+pub(crate) fn compare_indexed(
+    total: u64,
+    mut pair_at: impl FnMut(u64) -> Option<(f64, f64)>,
+) -> Option<RawComparison> {
+    let stride = sampling_stride(total);
+    let sampled = stride > 1;
+    let mut accumulator = DeltaAccumulator::new();
+    let mut index = 0u64;
+    while index < total {
+        let (left_value, right_value) = pair_at(index)?;
+        accumulator.push(left_value, right_value);
+        index = index.saturating_add(stride);
+    }
+    Some(accumulator.finish(total, sampled))
+}
+
 /// Compare two raw tensor payloads of the same scalar layout. Returns `None`
 /// when the byte lengths are unequal or not aligned to the scalar width.
 pub fn compare_raw(
@@ -440,21 +497,15 @@ pub fn compare_raw(
         return None;
     }
     let total = (left.len() / width) as u64;
-    let stride = total.div_ceil(MAX_SAMPLED_ELEMENTS).max(1);
-    let sampled = stride > 1;
-    let mut accumulator = DeltaAccumulator::new();
-    let mut index = 0u64;
-    while index < total {
+    compare_indexed(total, |index| {
         let offset = usize::try_from(index.checked_mul(width as u64)?).ok()?;
         let left_slice = left.get(offset..offset + width)?;
         let right_slice = right.get(offset..offset + width)?;
-        accumulator.push(
+        Some((
             decode_scalar(left_slice, dtype, left_endian),
             decode_scalar(right_slice, dtype, right_endian),
-        );
-        index = index.saturating_add(stride);
-    }
-    Some(accumulator.finish(total, sampled))
+        ))
+    })
 }
 
 pub fn gguf_scalar_type(tensor_type: u32) -> Option<ScalarType> {
@@ -541,6 +592,28 @@ mod tests {
         assert_eq!(comparison.changed_values, 1);
         assert_eq!(comparison.max_abs_delta, 1.0);
         assert!((comparison.mean_abs_delta - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn indexed_helpers_sample_and_handle_nan_pairs() {
+        let values = [1.0_f64, 2.0, 3.0];
+        let stats = summarize_indexed(3, |index| values.get(index as usize).copied())
+            .expect("indexed summary");
+        assert_eq!(stats["elements"], 3);
+        assert_eq!(stats["mean"], 2.0);
+
+        let comparison = compare_indexed(3, |index| {
+            let left = values.get(index as usize).copied()?;
+            let right = if index == 0 { f64::NAN } else { left };
+            Some((left, right))
+        })
+        .expect("indexed comparison");
+        assert_eq!(comparison.elements, 3);
+        assert_eq!(comparison.compared_elements, 3);
+        assert_eq!(comparison.changed_values, 1);
+
+        let nan_pair = compare_indexed(1, |_| Some((f64::NAN, f64::NAN))).expect("nan comparison");
+        assert_eq!(nan_pair.changed_values, 0);
     }
 
     #[test]

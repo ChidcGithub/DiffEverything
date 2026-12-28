@@ -197,6 +197,16 @@ These are explicit scope choices, not CLI feature defects:
 - Regular HTML reports have no external resources; page images in PDF visual `report.html` are embedded as base64 PNGs.
 - Unknown pickle globals are extracted as readable strings; corrupted pickles return a structured object with `$pickle_error` / `$bytes_hash` / `$readable_strings`.
 
+## Post-2.0.1 Multi-Agent Capability Expansion (working tree)
+
+| Area | Modules | Coverage added | Tests |
+|---|---|---|---|
+| Arrow IPC | `arrow_ipc.rs` | LZ4_FRAME/ZSTD compressed record-batch and dictionary-batch bodies (per-buffer uncompressed-length prefix, bounded exact-size decompression, file/stream/nested/dictionary); Interval YearMonth/DayTime/MonthDayNano value decoding with validity/endian/row caps | `diff::arrow_ipc` 23 |
+| Redis RDB | `redis_rdb.rs` | CRC64 Jones-polynomial footer verification with known vectors and mismatch rejection; semantic listpack, ziplist, intset, zipmap and quicklist/quicklist2 decoding with bounded per-key fallback markers and semantic digests | `diff::redis_rdb` 12 |
+| PyTorch | `pytorch.rs`, `tensor_stats.rs`, `model_diff.rs` | Bounded per-tensor numeric statistics honoring byteorder/storage_offset/strides; explicit status markers; pairwise `numeric_comparisons` for matching checkpoint tensors via bounded ZIP storage reads | `diff::pytorch` 14, `diff::model_diff` 7, `diff::tensor_stats` 7 |
+| GLB / glTF 2.0 | `glb.rs`, `detect.rs`, `engine.rs`, `model.rs`, `structured.rs`, `diff-cli/src/support.rs` | New `FileKind::Glb`; bounded GLB v2 header/chunk validation, JSON-first/optional-BIN-second layout, spec-compliant ignored unknown chunks with recorded bounded hashes, full glTF JSON preservation, scene/node/mesh/accessor/bufferView/image/animation summaries and bounded SHA-256 digests | `diff::glb` 8, `detect` 75, integration GLB test |
+| Inline text diff | `text.rs` | Bounded similarity-aware monotonic alignment for multi-line delete/insert blocks (word/camelCase tokens + character-bigram Dice similarity, deterministic DP, cell-budget positional fallback) | `diff::text` 37 |
+
 ## Local Verification
 
 The maintainer-local verification script runs fmt check, clippy, the full test suite, the release build and 189 smoke tests in sequence. It is not part of the public repository.

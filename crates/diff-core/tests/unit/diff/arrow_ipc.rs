@@ -182,6 +182,7 @@ enum TypeSpec {
     RunEndEncoded,
     BinaryView,
     Utf8View,
+    Unsupported,
 }
 
 #[derive(Clone)]
@@ -208,7 +209,8 @@ fn add_type(fb: &mut Fb, spec: &TypeSpec) -> Table {
         | TypeSpec::Struct
         | TypeSpec::RunEndEncoded
         | TypeSpec::BinaryView
-        | TypeSpec::Utf8View => fb.table(&[]),
+        | TypeSpec::Utf8View
+        | TypeSpec::Unsupported => fb.table(&[]),
         TypeSpec::FixedSizeBinary { byte_width } => fb.table(&[Cell::I32(*byte_width)]),
         TypeSpec::Decimal {
             precision,
@@ -272,6 +274,7 @@ fn add_field(fb: &mut Fb, spec: &FieldSpec) -> Table {
         TypeSpec::Utf8View => 24u8,
         TypeSpec::ListView => 25u8,
         TypeSpec::LargeListView => 26u8,
+        TypeSpec::Unsupported => 250u8,
     };
     let field = fb.table(&[
         Cell::Offset,
@@ -308,8 +311,8 @@ fn add_field(fb: &mut Fb, spec: &FieldSpec) -> Table {
     field
 }
 
-fn add_schema(fb: &mut Fb, fields: &[FieldSpec]) -> Table {
-    let schema = fb.table(&[Cell::I16(0), Cell::Offset, Cell::None, Cell::None]);
+fn add_schema_with_endianness(fb: &mut Fb, fields: &[FieldSpec], endianness: i16) -> Table {
+    let schema = fb.table(&[Cell::I16(endianness), Cell::Offset, Cell::None, Cell::None]);
     let (vector_pos, elements) = fb.vector_offsets(fields.len());
     fb.set_offset(&schema, 1, vector_pos);
     for (spec, element) in fields.iter().zip(elements) {
@@ -319,13 +322,29 @@ fn add_schema(fb: &mut Fb, fields: &[FieldSpec]) -> Table {
     schema
 }
 
-fn add_record_batch(
+fn add_record_batch_options(
     fb: &mut Fb,
     length: i64,
     nodes: &[(i64, i64)],
     buffers: &[(i64, i64)],
+    compression: Option<(u8, u8)>,
+    variadic: Option<&[i64]>,
 ) -> Table {
-    let batch = fb.table(&[Cell::I64(length), Cell::Offset, Cell::Offset]);
+    let batch = fb.table(&[
+        Cell::I64(length),
+        Cell::Offset,
+        Cell::Offset,
+        if compression.is_some() {
+            Cell::Offset
+        } else {
+            Cell::None
+        },
+        if variadic.is_some() {
+            Cell::Offset
+        } else {
+            Cell::None
+        },
+    ]);
     let mut node_bytes = Vec::new();
     for (node_length, null_count) in nodes {
         node_bytes.extend_from_slice(&node_length.to_le_bytes());
@@ -340,7 +359,64 @@ fn add_record_batch(
     }
     let buffers_pos = fb.vector_bytes(buffers.len(), &buffer_bytes);
     fb.set_offset(&batch, 2, buffers_pos);
+    if let Some((codec, method)) = compression {
+        let compression_table = fb.table(&[Cell::U8(codec), Cell::U8(method)]);
+        fb.set_offset(&batch, 3, compression_table.pos);
+    }
+    if let Some(counts) = variadic {
+        let mut bytes = Vec::new();
+        for count in counts {
+            bytes.extend_from_slice(&count.to_le_bytes());
+        }
+        let variadic_pos = fb.vector_bytes(counts.len(), &bytes);
+        fb.set_offset(&batch, 4, variadic_pos);
+    }
     batch
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_message_options(
+    version: i16,
+    header_type: u8,
+    body_len: i64,
+    dictionary: Option<(i64, bool)>,
+    length: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    fields: &[FieldSpec],
+    compression: Option<(u8, u8)>,
+    schema_endianness: i16,
+) -> Vec<u8> {
+    let mut fb = Fb::new();
+    let message = fb.table(&[
+        Cell::I16(version),
+        Cell::U8(header_type),
+        Cell::Offset,
+        Cell::I64(body_len),
+        Cell::None,
+    ]);
+    fb.root(&message);
+    match header_type {
+        1 => {
+            let schema = add_schema_with_endianness(&mut fb, fields, schema_endianness);
+            fb.set_offset(&message, 2, schema.pos);
+        }
+        2 => {
+            let (dict_id, is_delta) = dictionary.expect("dictionary id");
+            let dict_batch = fb.table(&[Cell::I64(dict_id), Cell::Offset, Cell::Bool(is_delta)]);
+            let batch =
+                add_record_batch_options(&mut fb, length, nodes, buffers, compression, None);
+            fb.set_offset(&dict_batch, 1, batch.pos);
+            fb.set_offset(&message, 2, dict_batch.pos);
+        }
+        3 => {
+            let batch =
+                add_record_batch_options(&mut fb, length, nodes, buffers, compression, None);
+            fb.set_offset(&message, 2, batch.pos);
+        }
+        _ => {}
+    }
+    fb.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,34 +430,18 @@ fn build_message(
     buffers: &[(i64, i64)],
     fields: &[FieldSpec],
 ) -> Vec<u8> {
-    let mut fb = Fb::new();
-    let message = fb.table(&[
-        Cell::I16(version),
-        Cell::U8(header_type),
-        Cell::Offset,
-        Cell::I64(body_len),
-        Cell::None,
-    ]);
-    fb.root(&message);
-    match header_type {
-        1 => {
-            let schema = add_schema(&mut fb, fields);
-            fb.set_offset(&message, 2, schema.pos);
-        }
-        2 => {
-            let (dict_id, is_delta) = dictionary.expect("dictionary id");
-            let dict_batch = fb.table(&[Cell::I64(dict_id), Cell::Offset, Cell::Bool(is_delta)]);
-            let batch = add_record_batch(&mut fb, length, nodes, buffers);
-            fb.set_offset(&dict_batch, 1, batch.pos);
-            fb.set_offset(&message, 2, dict_batch.pos);
-        }
-        3 => {
-            let batch = add_record_batch(&mut fb, length, nodes, buffers);
-            fb.set_offset(&message, 2, batch.pos);
-        }
-        _ => {}
-    }
-    fb.finish()
+    build_message_options(
+        version,
+        header_type,
+        body_len,
+        dictionary,
+        length,
+        nodes,
+        buffers,
+        fields,
+        None,
+        0,
+    )
 }
 
 fn add_blocks(fb: &mut Fb, blocks: &[(i64, i32, i64)]) -> usize {
@@ -396,11 +456,12 @@ fn add_blocks(fb: &mut Fb, blocks: &[(i64, i32, i64)]) -> usize {
     fb.vector_bytes(blocks.len(), &bytes)
 }
 
-fn build_footer(
+fn build_footer_with_endianness(
     version: i16,
     fields: &[FieldSpec],
     dictionaries: &[(i64, i32, i64)],
     batches: &[(i64, i32, i64)],
+    endianness: i16,
 ) -> Vec<u8> {
     let mut fb = Fb::new();
     let footer = fb.table(&[
@@ -411,13 +472,22 @@ fn build_footer(
         Cell::None,
     ]);
     fb.root(&footer);
-    let schema = add_schema(&mut fb, fields);
+    let schema = add_schema_with_endianness(&mut fb, fields, endianness);
     fb.set_offset(&footer, 1, schema.pos);
     let dict_blocks = add_blocks(&mut fb, dictionaries);
     fb.set_offset(&footer, 2, dict_blocks);
     let record_blocks = add_blocks(&mut fb, batches);
     fb.set_offset(&footer, 3, record_blocks);
     fb.finish()
+}
+
+fn build_footer(
+    version: i16,
+    fields: &[FieldSpec],
+    dictionaries: &[(i64, i32, i64)],
+    batches: &[(i64, i32, i64)],
+) -> Vec<u8> {
+    build_footer_with_endianness(version, fields, dictionaries, batches, 0)
 }
 
 fn encapsulate(metadata: &[u8], body: &[u8], continuation: bool) -> (Vec<u8>, usize) {
@@ -486,23 +556,38 @@ fn build_file_with_body(body: &[u8], rows: i64) -> Vec<u8> {
     file
 }
 
-fn build_file(
+#[allow(clippy::too_many_arguments)]
+fn build_file_with_options(
     fields: &[FieldSpec],
     rows: i64,
     nodes: &[(i64, i64)],
     buffers: &[(i64, i64)],
     body: &[u8],
+    compression: Option<(u8, u8)>,
+    schema_endianness: i16,
 ) -> Vec<u8> {
-    let meta = build_message(4, 3, body.len() as i64, None, rows, nodes, buffers, fields);
+    let meta = build_message_options(
+        4,
+        3,
+        body.len() as i64,
+        None,
+        rows,
+        nodes,
+        buffers,
+        fields,
+        compression,
+        schema_endianness,
+    );
     let (message, metadata_length) = encapsulate(&meta, body, true);
     let block_offset = 8i64;
     let mut file = b"ARROW1\0\0".to_vec();
     file.extend_from_slice(&message);
-    let footer = build_footer(
+    let footer = build_footer_with_endianness(
         4,
         fields,
         &[],
         &[(block_offset, metadata_length as i32, body.len() as i64)],
+        schema_endianness,
     );
     file.extend_from_slice(&footer);
     file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
@@ -510,7 +595,77 @@ fn build_file(
     file
 }
 
+fn build_file(
+    fields: &[FieldSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    body: &[u8],
+) -> Vec<u8> {
+    build_file_with_options(fields, rows, nodes, buffers, body, None, 0)
+}
+
 type DictionaryBlockSpec = (i64, bool, i64, Vec<(i64, i64)>, Vec<(i64, i64)>, Vec<u8>);
+
+#[allow(clippy::too_many_arguments)]
+fn build_file_with_dictionary_blocks_options(
+    fields: &[FieldSpec],
+    dictionary_blocks: &[DictionaryBlockSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    body: &[u8],
+    dictionary_compression: Option<(u8, u8)>,
+    record_compression: Option<(u8, u8)>,
+    schema_endianness: i16,
+) -> Vec<u8> {
+    let mut file = b"ARROW1\0\0".to_vec();
+    let mut dictionary_block_metadata = Vec::new();
+    for (id, is_delta, length, block_nodes, block_buffers, block_body) in dictionary_blocks {
+        let meta = build_message_options(
+            4,
+            2,
+            block_body.len() as i64,
+            Some((*id, *is_delta)),
+            *length,
+            block_nodes,
+            block_buffers,
+            &[],
+            dictionary_compression,
+            schema_endianness,
+        );
+        let (message, metadata_length) = encapsulate(&meta, block_body, true);
+        let offset = file.len() as i64;
+        file.extend_from_slice(&message);
+        dictionary_block_metadata.push((offset, metadata_length as i32, block_body.len() as i64));
+    }
+    let meta = build_message_options(
+        4,
+        3,
+        body.len() as i64,
+        None,
+        rows,
+        nodes,
+        buffers,
+        fields,
+        record_compression,
+        schema_endianness,
+    );
+    let (message, metadata_length) = encapsulate(&meta, body, true);
+    let block_offset = file.len() as i64;
+    file.extend_from_slice(&message);
+    let footer = build_footer_with_endianness(
+        4,
+        fields,
+        &dictionary_block_metadata,
+        &[(block_offset, metadata_length as i32, body.len() as i64)],
+        schema_endianness,
+    );
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"ARROW1");
+    file
+}
 
 fn build_file_with_dictionary_blocks(
     fields: &[FieldSpec],
@@ -520,38 +675,105 @@ fn build_file_with_dictionary_blocks(
     buffers: &[(i64, i64)],
     body: &[u8],
 ) -> Vec<u8> {
-    let mut file = b"ARROW1\0\0".to_vec();
-    let mut dictionary_block_metadata = Vec::new();
+    build_file_with_dictionary_blocks_options(
+        fields,
+        dictionary_blocks,
+        rows,
+        nodes,
+        buffers,
+        body,
+        None,
+        None,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stream_with_options(
+    fields: &[FieldSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    body: &[u8],
+    compression: Option<(u8, u8)>,
+    schema_endianness: i16,
+) -> Vec<u8> {
+    let schema_meta =
+        build_message_options(4, 1, 0, None, 0, &[], &[], fields, None, schema_endianness);
+    let (schema_msg, _) = encapsulate(&schema_meta, &[], true);
+    let mut padded_body = body.to_vec();
+    pad8(&mut padded_body);
+    let batch_meta = build_message_options(
+        4,
+        3,
+        padded_body.len() as i64,
+        None,
+        rows,
+        nodes,
+        buffers,
+        fields,
+        compression,
+        schema_endianness,
+    );
+    let (batch_msg, _) = encapsulate(&batch_meta, &padded_body, true);
+    let mut stream = schema_msg;
+    stream.extend_from_slice(&batch_msg);
+    stream.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    stream
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stream_with_dictionary_options(
+    fields: &[FieldSpec],
+    dictionary_blocks: &[DictionaryBlockSpec],
+    rows: i64,
+    nodes: &[(i64, i64)],
+    buffers: &[(i64, i64)],
+    body: &[u8],
+    dictionary_compression: Option<(u8, u8)>,
+    record_compression: Option<(u8, u8)>,
+    schema_endianness: i16,
+) -> Vec<u8> {
+    let schema_meta =
+        build_message_options(4, 1, 0, None, 0, &[], &[], fields, None, schema_endianness);
+    let (schema_msg, _) = encapsulate(&schema_meta, &[], true);
+    let mut stream = schema_msg;
     for (id, is_delta, length, block_nodes, block_buffers, block_body) in dictionary_blocks {
-        let meta = build_message(
+        let mut padded_block = block_body.clone();
+        pad8(&mut padded_block);
+        let meta = build_message_options(
             4,
             2,
-            block_body.len() as i64,
+            padded_block.len() as i64,
             Some((*id, *is_delta)),
             *length,
             block_nodes,
             block_buffers,
             &[],
+            dictionary_compression,
+            schema_endianness,
         );
-        let (message, metadata_length) = encapsulate(&meta, block_body, true);
-        let offset = file.len() as i64;
-        file.extend_from_slice(&message);
-        dictionary_block_metadata.push((offset, metadata_length as i32, block_body.len() as i64));
+        let (message, _) = encapsulate(&meta, &padded_block, true);
+        stream.extend_from_slice(&message);
     }
-    let meta = build_message(4, 3, body.len() as i64, None, rows, nodes, buffers, fields);
-    let (message, metadata_length) = encapsulate(&meta, body, true);
-    let block_offset = file.len() as i64;
-    file.extend_from_slice(&message);
-    let footer = build_footer(
+    let mut padded_body = body.to_vec();
+    pad8(&mut padded_body);
+    let batch_meta = build_message_options(
         4,
+        3,
+        padded_body.len() as i64,
+        None,
+        rows,
+        nodes,
+        buffers,
         fields,
-        &dictionary_block_metadata,
-        &[(block_offset, metadata_length as i32, body.len() as i64)],
+        record_compression,
+        schema_endianness,
     );
-    file.extend_from_slice(&footer);
-    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-    file.extend_from_slice(b"ARROW1");
-    file
+    let (batch_msg, _) = encapsulate(&batch_meta, &padded_body, true);
+    stream.extend_from_slice(&batch_msg);
+    stream.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    stream
 }
 
 fn add_record_batch_variadic(
@@ -639,9 +861,37 @@ fn pad8(bytes: &mut Vec<u8>) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TestCompression {
+    Lz4Frame,
+    Zstd,
+}
+
+impl TestCompression {
+    fn wire_codec(self) -> u8 {
+        match self {
+            Self::Lz4Frame => 0,
+            Self::Zstd => 1,
+        }
+    }
+
+    fn compress(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Lz4Frame => {
+                use std::io::Write;
+                let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                encoder.write_all(data).expect("lz4 frame encode");
+                encoder.finish().expect("lz4 frame finish")
+            }
+            Self::Zstd => zstd::stream::encode_all(data, 3).expect("zstd encode"),
+        }
+    }
+}
+
 struct BodyBuilder {
     bytes: Vec<u8>,
     buffers: Vec<(i64, i64)>,
+    compression: Option<TestCompression>,
 }
 
 impl BodyBuilder {
@@ -649,14 +899,56 @@ impl BodyBuilder {
         Self {
             bytes: Vec::new(),
             buffers: Vec::new(),
+            compression: None,
         }
     }
 
-    fn buffer(&mut self, data: &[u8]) {
+    fn new_compressed(compression: TestCompression) -> Self {
+        Self {
+            bytes: Vec::new(),
+            buffers: Vec::new(),
+            compression: Some(compression),
+        }
+    }
+
+    fn raw_buffer(&mut self, data: &[u8]) {
         pad8(&mut self.bytes);
         let offset = self.bytes.len() as i64;
         self.bytes.extend_from_slice(data);
         self.buffers.push((offset, data.len() as i64));
+    }
+
+    fn buffer(&mut self, data: &[u8]) {
+        match self.compression {
+            None => self.raw_buffer(data),
+            Some(codec) => {
+                if data.is_empty() {
+                    self.raw_buffer(&[]);
+                } else {
+                    let compressed = codec.compress(data);
+                    let mut stored = Vec::with_capacity(8 + compressed.len());
+                    stored.extend_from_slice(&(data.len() as i64).to_le_bytes());
+                    stored.extend_from_slice(&compressed);
+                    self.raw_buffer(&stored);
+                }
+            }
+        }
+    }
+
+    fn uncompressed_buffer(&mut self, data: &[u8]) {
+        match self.compression {
+            None => self.raw_buffer(data),
+            Some(_) => {
+                let mut stored = Vec::with_capacity(8 + data.len());
+                stored.extend_from_slice(&(-1i64).to_le_bytes());
+                stored.extend_from_slice(data);
+                self.raw_buffer(&stored);
+            }
+        }
+    }
+
+    fn stored_buffer(&mut self, stored: &[u8]) {
+        self.raw_buffer(stored);
     }
 
     fn empty_buffer(&mut self) {
@@ -692,6 +984,86 @@ fn field_with_children(
         dictionary: None,
         children,
     }
+}
+
+fn write_i32_endian(out: &mut Vec<u8>, value: i32, big_endian: bool) {
+    if big_endian {
+        out.extend_from_slice(&value.to_be_bytes());
+    } else {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn write_i64_endian(out: &mut Vec<u8>, value: i64, big_endian: bool) {
+    if big_endian {
+        out.extend_from_slice(&value.to_be_bytes());
+    } else {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn interval_fields() -> Vec<FieldSpec> {
+    vec![
+        field("ym", true, TypeSpec::Interval { unit: 0 }),
+        field("dt", true, TypeSpec::Interval { unit: 1 }),
+        field("mdn", true, TypeSpec::Interval { unit: 2 }),
+    ]
+}
+
+fn interval_expected_values() -> (Value, Value, Value) {
+    (
+        serde_json::json!([{"months": 12}, null, {"months": -7}]),
+        serde_json::json!([
+            {"days": 4, "milliseconds": 1500},
+            null,
+            {"days": -2, "milliseconds": 250}
+        ]),
+        serde_json::json!([
+            {"months": 1, "days": 2, "nanoseconds": 3_000_000_000i64},
+            null,
+            {"months": -1, "days": -5, "nanoseconds": -123_456_789i64}
+        ]),
+    )
+}
+
+fn build_interval_body(
+    big_endian: bool,
+    compression: Option<TestCompression>,
+) -> (Vec<(i64, i64)>, Vec<u8>) {
+    let mut body = match compression {
+        Some(codec) => BodyBuilder::new_compressed(codec),
+        None => BodyBuilder::new(),
+    };
+    let validity = [0b0000_0101u8];
+    // YearMonth: [12, null, -7] (row 1 is masked garbage).
+    body.buffer(&validity);
+    let mut ym = Vec::new();
+    for value in [12i32, 999, -7] {
+        write_i32_endian(&mut ym, value, big_endian);
+    }
+    body.buffer(&ym);
+    // DayTime: [(4, 1500), null, (-2, 250)].
+    body.buffer(&validity);
+    let mut dt = Vec::new();
+    for (days, milliseconds) in [(4i32, 1500i32), (99, 99), (-2, 250)] {
+        write_i32_endian(&mut dt, days, big_endian);
+        write_i32_endian(&mut dt, milliseconds, big_endian);
+    }
+    body.buffer(&dt);
+    // MonthDayNano: [(1, 2, 3_000_000_000), null, (-1, -5, -123_456_789)].
+    body.buffer(&validity);
+    let mut mdn = Vec::new();
+    for (months, days, nanoseconds) in [
+        (1i32, 2i32, 3_000_000_000i64),
+        (99, 99, 99),
+        (-1, -5, -123_456_789),
+    ] {
+        write_i32_endian(&mut mdn, months, big_endian);
+        write_i32_endian(&mut mdn, days, big_endian);
+        write_i64_endian(&mut mdn, nanoseconds, big_endian);
+    }
+    body.buffer(&mdn);
+    body.finish()
 }
 
 #[test]
@@ -1067,6 +1439,7 @@ fn summarizes_dictionary_nested_and_malformed_columns() {
                 signed: true,
             },
         ),
+        field("future", false, TypeSpec::Unsupported),
     ];
     let mut body = BodyBuilder::new();
     // dictionary indices: validity + data
@@ -1095,14 +1468,22 @@ fn summarizes_dictionary_nested_and_malformed_columns() {
             .as_str()
             .is_some_and(|reason| reason.contains("dictionary"))
     );
-    assert_eq!(columns[1]["decoded"], false);
-    assert!(
-        columns[1]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("unsupported"))
+    assert_eq!(columns[1]["decoded"], true);
+    assert_eq!(columns[1]["type"], "interval");
+    assert_eq!(
+        columns[1]["values"],
+        serde_json::json!([{"months": 0}, {"months": 0}])
     );
     assert_eq!(columns[2]["decoded"], true);
     assert_eq!(columns[2]["values"], serde_json::json!([11, 22]));
+    assert_eq!(columns[3]["decoded"], false);
+    assert_eq!(columns[3]["type"], "unknown");
+    assert_eq!(columns[3]["type_id"], 250);
+    assert!(
+        columns[3]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("unsupported"))
+    );
     assert_eq!(
         value["record_batches"][0]["body_sha256"],
         hex_lower(&Sha256::digest(&bytes))
@@ -1984,4 +2365,562 @@ fn accepts_forward_shared_vtable_with_negative_soffset() {
         data: &out_of_bounds,
     };
     assert!(bad.root().is_err());
+}
+
+#[test]
+fn decodes_compressed_primitive_columns_in_files_and_streams() {
+    let fields = vec![
+        field(
+            "id",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field("name", true, TypeSpec::Utf8),
+    ];
+    let nodes = [(3i64, 0i64), (3, 1)];
+    let expected_id = serde_json::json!([1, -2, 3]);
+    let expected_name = serde_json::json!(["hi", null, "héllo"]);
+    for (compression, codec_name) in [
+        (TestCompression::Lz4Frame, "lz4_frame"),
+        (TestCompression::Zstd, "zstd"),
+    ] {
+        let mut body_builder = BodyBuilder::new_compressed(compression);
+        // id: all valid [1, -2, 3]
+        body_builder.empty_buffer();
+        let mut ints = Vec::new();
+        for value in [1i32, -2, 3] {
+            ints.extend_from_slice(&value.to_le_bytes());
+        }
+        body_builder.buffer(&ints);
+        // name: rows 0 and 2 valid, ["hi", null, "héllo"]
+        body_builder.buffer(&[0b0000_0101]);
+        let mut offsets = Vec::new();
+        for value in [0i32, 2, 2, 8] {
+            offsets.extend_from_slice(&value.to_le_bytes());
+        }
+        body_builder.buffer(&offsets);
+        if matches!(compression, TestCompression::Lz4Frame) {
+            // Exercise the -1 "stored uncompressed" per-buffer fallback too.
+            body_builder.uncompressed_buffer(b"hih\xc3\xa9llo");
+        } else {
+            body_builder.buffer(b"hih\xc3\xa9llo");
+        }
+        let (buffers, bytes) = body_builder.finish();
+        let file = build_file_with_options(
+            &fields,
+            3,
+            &nodes,
+            &buffers,
+            &bytes,
+            Some((compression.wire_codec(), 0)),
+            0,
+        );
+        let value = parse_arrow_ipc(&file).expect("valid compressed arrow file");
+        let batch = &value["record_batches"][0];
+        assert_eq!(batch["record_batch"]["compression"]["codec"], codec_name);
+        assert_eq!(batch["record_batch"]["compression"]["method"], "buffer");
+        let columns = batch["columns"].as_array().expect("columns array");
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0]["decoded"], true);
+        assert_eq!(columns[0]["values"], expected_id);
+        assert_eq!(columns[1]["decoded"], true);
+        assert_eq!(columns[1]["values"], expected_name);
+        assert_eq!(batch["body_sha256"], hex_lower(&Sha256::digest(&bytes)));
+
+        let stream = build_stream_with_options(
+            &fields,
+            3,
+            &nodes,
+            &buffers,
+            &bytes,
+            Some((compression.wire_codec(), 0)),
+            0,
+        );
+        let value = parse_arrow_ipc(&stream).expect("valid compressed arrow stream");
+        let message = &value["messages"][1];
+        assert_eq!(message["record_batch"]["compression"]["codec"], codec_name);
+        let columns = message["columns"].as_array().expect("columns array");
+        assert_eq!(columns[0]["decoded"], true);
+        assert_eq!(columns[0]["values"], expected_id);
+        assert_eq!(columns[1]["decoded"], true);
+        assert_eq!(columns[1]["values"], expected_name);
+    }
+}
+
+#[test]
+fn decodes_compressed_nested_and_dictionary_batches() {
+    let list_fields = vec![field_with_children(
+        "items",
+        true,
+        TypeSpec::List,
+        vec![field(
+            "item",
+            true,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        )],
+    )];
+    let list_nodes = [(2i64, 1i64), (2, 0)];
+    for (compression, codec_name) in [
+        (TestCompression::Lz4Frame, "lz4_frame"),
+        (TestCompression::Zstd, "zstd"),
+    ] {
+        let mut body_builder = BodyBuilder::new_compressed(compression);
+        // items: [[10, 20], null]
+        body_builder.buffer(&[0b0000_0001]);
+        let mut list_offsets = Vec::new();
+        for value in [0i32, 2, 2] {
+            list_offsets.extend_from_slice(&value.to_le_bytes());
+        }
+        body_builder.buffer(&list_offsets);
+        body_builder.empty_buffer();
+        let mut item_values = Vec::new();
+        for value in [10i32, 20] {
+            item_values.extend_from_slice(&value.to_le_bytes());
+        }
+        body_builder.buffer(&item_values);
+        let (buffers, bytes) = body_builder.finish();
+        let file = build_file_with_options(
+            &list_fields,
+            2,
+            &list_nodes,
+            &buffers,
+            &bytes,
+            Some((compression.wire_codec(), 0)),
+            0,
+        );
+        let value = parse_arrow_ipc(&file).expect("valid compressed nested file");
+        let batch = &value["record_batches"][0];
+        assert_eq!(batch["record_batch"]["compression"]["codec"], codec_name);
+        let column = &batch["columns"][0];
+        assert_eq!(column["decoded"], true);
+        assert_eq!(column["values"], serde_json::json!([[10, 20], null]));
+        assert_eq!(column["children"][0]["values"], serde_json::json!([10, 20]));
+    }
+
+    let dict_fields = vec![FieldSpec {
+        name: "cat".to_string(),
+        nullable: false,
+        type_spec: TypeSpec::Utf8,
+        dictionary: Some(9),
+        children: Vec::new(),
+    }];
+    for (compression, codec_name) in [
+        (TestCompression::Lz4Frame, "lz4_frame"),
+        (TestCompression::Zstd, "zstd"),
+    ] {
+        let mut dict_builder = BodyBuilder::new_compressed(compression);
+        dict_builder.empty_buffer();
+        let mut dict_offsets = Vec::new();
+        for value in [0i32, 3, 7] {
+            dict_offsets.extend_from_slice(&value.to_le_bytes());
+        }
+        dict_builder.buffer(&dict_offsets);
+        dict_builder.buffer(b"redblue");
+        let (dict_buffers, dict_body) = dict_builder.finish();
+
+        let mut index_builder = BodyBuilder::new_compressed(compression);
+        index_builder.empty_buffer();
+        let mut indices = Vec::new();
+        for value in [0i32, 1, 0] {
+            indices.extend_from_slice(&value.to_le_bytes());
+        }
+        index_builder.buffer(&indices);
+        let (index_buffers, index_body) = index_builder.finish();
+        let dictionary_blocks: Vec<DictionaryBlockSpec> =
+            vec![(9, false, 2, vec![(2, 0)], dict_buffers, dict_body)];
+
+        let file = build_file_with_dictionary_blocks_options(
+            &dict_fields,
+            &dictionary_blocks,
+            3,
+            &[(3, 0)],
+            &index_buffers,
+            &index_body,
+            Some((compression.wire_codec(), 0)),
+            Some((compression.wire_codec(), 0)),
+            0,
+        );
+        let value = parse_arrow_ipc(&file).expect("valid compressed dictionary file");
+        assert_eq!(value["dictionaries"][0]["dictionary_decoded"], true);
+        assert_eq!(
+            value["dictionaries"][0]["dictionary_values"],
+            serde_json::json!(["red", "blue"])
+        );
+        assert_eq!(
+            value["record_batches"][0]["record_batch"]["compression"]["codec"],
+            codec_name
+        );
+        assert_eq!(
+            value["record_batches"][0]["columns"][0]["values"],
+            serde_json::json!(["red", "blue", "red"])
+        );
+
+        let stream = build_stream_with_dictionary_options(
+            &dict_fields,
+            &dictionary_blocks,
+            3,
+            &[(3, 0)],
+            &index_buffers,
+            &index_body,
+            Some((compression.wire_codec(), 0)),
+            Some((compression.wire_codec(), 0)),
+            0,
+        );
+        let value = parse_arrow_ipc(&stream).expect("valid compressed dictionary stream");
+        assert_eq!(value["messages"][1]["dictionary_decoded"], true);
+        assert_eq!(
+            value["messages"][1]["dictionary_values"],
+            serde_json::json!(["red", "blue"])
+        );
+        assert_eq!(
+            value["messages"][2]["columns"][0]["values"],
+            serde_json::json!(["red", "blue", "red"])
+        );
+    }
+}
+
+#[test]
+fn decodes_compressed_buffers_shared_between_columns() {
+    let fields = vec![
+        field(
+            "a",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "b",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+    ];
+    let compression = TestCompression::Zstd;
+    let mut stored = Vec::new();
+    stored.extend_from_slice(&4i64.to_le_bytes());
+    stored.extend_from_slice(&compression.compress(&7i32.to_le_bytes()));
+    let shared_len = stored.len() as i64;
+    // Both columns share the same validity and data buffer descriptors.
+    let buffers: Vec<(i64, i64)> = vec![(0, 0), (0, shared_len), (0, 0), (0, shared_len)];
+    let file = build_file_with_options(
+        &fields,
+        1,
+        &[(1, 0), (1, 0)],
+        &buffers,
+        &stored,
+        Some((compression.wire_codec(), 0)),
+        0,
+    );
+    let value = parse_arrow_ipc(&file).expect("valid shared compressed buffer file");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns[0]["decoded"], true);
+    assert_eq!(columns[0]["values"], serde_json::json!([7]));
+    assert_eq!(columns[1]["decoded"], true);
+    assert_eq!(columns[1]["values"], serde_json::json!([7]));
+}
+
+#[test]
+fn summarizes_malformed_and_oversized_compressed_buffers() {
+    let compression = TestCompression::Zstd;
+    let fields = vec![
+        field(
+            "oversized",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "over_limit",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "mismatch",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "short",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "negative",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "garbage",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+        field(
+            "good",
+            false,
+            TypeSpec::Int {
+                bits: 32,
+                signed: true,
+            },
+        ),
+    ];
+    let mut body = BodyBuilder::new_compressed(compression);
+    let mut oversized = Vec::new();
+    oversized.extend_from_slice(&i64::MAX.to_le_bytes());
+    body.empty_buffer();
+    body.stored_buffer(&oversized);
+
+    let mut over_limit = Vec::new();
+    over_limit.extend_from_slice(&((MAX_DECOMPRESSED_BUFFER_BYTES as i64) + 1).to_le_bytes());
+    body.empty_buffer();
+    body.stored_buffer(&over_limit);
+
+    let mut mismatch = Vec::new();
+    mismatch.extend_from_slice(&8i64.to_le_bytes());
+    mismatch.extend_from_slice(&compression.compress(&1i32.to_le_bytes()));
+    body.empty_buffer();
+    body.stored_buffer(&mismatch);
+
+    body.empty_buffer();
+    body.stored_buffer(&[0u8; 4]);
+
+    let mut negative = Vec::new();
+    negative.extend_from_slice(&(-2i64).to_le_bytes());
+    negative.push(0);
+    body.empty_buffer();
+    body.stored_buffer(&negative);
+
+    let mut garbage = Vec::new();
+    garbage.extend_from_slice(&4i64.to_le_bytes());
+    garbage.extend_from_slice(b"not a zstd frame");
+    body.empty_buffer();
+    body.stored_buffer(&garbage);
+
+    body.empty_buffer();
+    body.buffer(&42i32.to_le_bytes());
+    let (buffers, bytes) = body.finish();
+    let file = build_file_with_options(
+        &fields,
+        1,
+        &[(1i64, 0i64); 7],
+        &buffers,
+        &bytes,
+        Some((compression.wire_codec(), 0)),
+        0,
+    );
+    let value = parse_arrow_ipc(&file).expect("malformed compressed columns are summarized");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    for (index, column) in columns.iter().take(6).enumerate() {
+        assert_eq!(column["decoded"], false, "column {index}");
+        assert!(
+            column["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("compressed buffer decompression failed")),
+            "column {index}: {:?}",
+            column["error"]
+        );
+        assert!(
+            column["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("decoding failed")),
+            "column {index}: {:?}",
+            column["reason"]
+        );
+    }
+    assert_eq!(columns[6]["decoded"], true);
+    assert_eq!(columns[6]["values"], serde_json::json!([42]));
+    assert_eq!(
+        value["record_batches"][0]["body_sha256"],
+        hex_lower(&Sha256::digest(&bytes))
+    );
+
+    // A malformed compressed dictionary payload is reported without failing the file.
+    let dict_fields = vec![FieldSpec {
+        name: "cat".to_string(),
+        nullable: false,
+        type_spec: TypeSpec::Int {
+            bits: 32,
+            signed: true,
+        },
+        dictionary: Some(11),
+        children: Vec::new(),
+    }];
+    let mut bad_dict_body = BodyBuilder::new_compressed(compression);
+    bad_dict_body.empty_buffer();
+    let mut bad_dictionary = Vec::new();
+    bad_dictionary.extend_from_slice(&4i64.to_le_bytes());
+    bad_dictionary.extend_from_slice(b"broken dictionary");
+    bad_dict_body.stored_buffer(&bad_dictionary);
+    let (bad_dict_buffers, bad_dict_bytes) = bad_dict_body.finish();
+    let mut index_body = BodyBuilder::new_compressed(compression);
+    index_body.empty_buffer();
+    index_body.buffer(&0i32.to_le_bytes());
+    let (index_buffers, index_bytes) = index_body.finish();
+    let dictionary_blocks: Vec<DictionaryBlockSpec> =
+        vec![(11, false, 1, vec![(1, 0)], bad_dict_buffers, bad_dict_bytes)];
+    let file = build_file_with_dictionary_blocks_options(
+        &dict_fields,
+        &dictionary_blocks,
+        1,
+        &[(1, 0)],
+        &index_buffers,
+        &index_bytes,
+        Some((compression.wire_codec(), 0)),
+        Some((compression.wire_codec(), 0)),
+        0,
+    );
+    let value = parse_arrow_ipc(&file).expect("malformed compressed dictionary is summarized");
+    assert_eq!(value["dictionaries"][0]["dictionary_decoded"], false);
+    assert!(
+        value["dictionaries"][0]["dictionary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("compressed buffer decompression failed")),
+        "dictionary_reason: {:?}",
+        value["dictionaries"][0]["dictionary_reason"]
+    );
+}
+
+#[test]
+fn decodes_interval_columns_with_validity_and_endianness() {
+    let fields = interval_fields();
+    let nodes = [(3i64, 1i64); 3];
+    let (expected_ym, expected_dt, expected_mdn) = interval_expected_values();
+
+    let (buffers, bytes) = build_interval_body(false, None);
+    let file = build_file_with_options(&fields, 3, &nodes, &buffers, &bytes, None, 0);
+    let value = parse_arrow_ipc(&file).expect("valid little-endian interval file");
+    assert_eq!(value["schema"]["endianness"], "little");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns.len(), 3);
+    assert_eq!(columns[0]["decoded"], true);
+    assert_eq!(columns[0]["type"], "interval");
+    assert_eq!(columns[0]["type_id"], 11);
+    assert_eq!(columns[0]["values"], expected_ym);
+    assert_eq!(columns[0]["decoded_null_count"], 1);
+    assert_eq!(columns[0]["null_count"], 1);
+    assert_eq!(columns[0]["validity_present"], true);
+    assert_eq!(columns[0]["decoded_count"], 3);
+    assert_eq!(columns[1]["values"], expected_dt);
+    assert_eq!(columns[1]["decoded_null_count"], 1);
+    assert_eq!(columns[1]["decoded_count"], 3);
+    assert_eq!(columns[2]["values"], expected_mdn);
+    assert_eq!(columns[2]["decoded_null_count"], 1);
+    assert_eq!(columns[2]["decoded_count"], 3);
+
+    let (buffers, bytes) = build_interval_body(true, None);
+    let file = build_file_with_options(&fields, 3, &nodes, &buffers, &bytes, None, 1);
+    let value = parse_arrow_ipc(&file).expect("valid big-endian interval file");
+    assert_eq!(value["schema"]["endianness"], "big");
+    let columns = value["record_batches"][0]["columns"]
+        .as_array()
+        .expect("columns array");
+    assert_eq!(columns[0]["values"], expected_ym);
+    assert_eq!(columns[1]["values"], expected_dt);
+    assert_eq!(columns[2]["values"], expected_mdn);
+
+    for (compression, codec_name) in [
+        (TestCompression::Lz4Frame, "lz4_frame"),
+        (TestCompression::Zstd, "zstd"),
+    ] {
+        let (buffers, bytes) = build_interval_body(true, Some(compression));
+        let file = build_file_with_options(
+            &fields,
+            3,
+            &nodes,
+            &buffers,
+            &bytes,
+            Some((compression.wire_codec(), 0)),
+            1,
+        );
+        let value = parse_arrow_ipc(&file).expect("valid compressed big-endian interval file");
+        assert_eq!(value["schema"]["endianness"], "big");
+        assert_eq!(
+            value["record_batches"][0]["record_batch"]["compression"]["codec"],
+            codec_name
+        );
+        let columns = value["record_batches"][0]["columns"]
+            .as_array()
+            .expect("columns array");
+        assert_eq!(columns[0]["values"], expected_ym);
+        assert_eq!(columns[1]["values"], expected_dt);
+        assert_eq!(columns[2]["values"], expected_mdn);
+    }
+}
+
+#[test]
+fn samples_interval_columns_and_rejects_unknown_interval_units() {
+    let rows = MAX_DECODED_ROWS_PER_BATCH + 76;
+    let fields = vec![field("months", false, TypeSpec::Interval { unit: 0 })];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    let mut data = Vec::with_capacity(rows * 4);
+    for index in 0..rows {
+        data.extend_from_slice(&(index as i32).to_le_bytes());
+    }
+    body.buffer(&data);
+    let (buffers, bytes) = body.finish();
+    let file = build_file(&fields, rows as i64, &[(rows as i64, 0)], &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("valid sampled interval file");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], true);
+    assert_eq!(column["length"], rows as u64);
+    assert_eq!(column["decoded_count"], MAX_DECODED_ROWS_PER_BATCH as u64);
+    assert_eq!(column["sampled"], true);
+    assert_eq!(column["truncated"], true);
+    let values = column["values"].as_array().expect("values array");
+    assert_eq!(values.len(), MAX_DECODED_ROWS_PER_BATCH);
+    assert_eq!(values[0], serde_json::json!({"months": 0}));
+    assert_eq!(
+        values[MAX_DECODED_ROWS_PER_BATCH - 1],
+        serde_json::json!({"months": (MAX_DECODED_ROWS_PER_BATCH - 1) as i32})
+    );
+
+    let fields = vec![field("bad", false, TypeSpec::Interval { unit: 9 })];
+    let mut body = BodyBuilder::new();
+    body.empty_buffer();
+    body.buffer(&[0u8; 4]);
+    let (buffers, bytes) = body.finish();
+    let file = build_file(&fields, 1, &[(1, 0)], &buffers, &bytes);
+    let value = parse_arrow_ipc(&file).expect("unknown interval unit is summarized");
+    let column = &value["record_batches"][0]["columns"][0];
+    assert_eq!(column["decoded"], false);
+    assert!(
+        column["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("unsupported interval unit")),
+        "error: {:?}",
+        column["error"]
+    );
 }

@@ -1,5 +1,5 @@
 use diff_core::diff::notebook::{notebook_cell, notebook_json};
-use diff_core::model::{DiffBody, DiffStatus, RowChangeKind, StructuredChangeKind};
+use diff_core::model::{DiffBody, DiffStatus, FileKind, RowChangeKind, StructuredChangeKind};
 use diff_core::{DiffEngine, DiffOptions};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -1832,6 +1832,109 @@ fn compares_images_and_binaries() {
         }
         other => panic!("expected binary diff, got {other:?}"),
     }
+}
+
+fn glb_pad4(bytes: &mut Vec<u8>, pad: u8) {
+    while !bytes.len().is_multiple_of(4) {
+        bytes.push(pad);
+    }
+}
+
+fn glb_build(material_name: &str, bin: &[u8]) -> Vec<u8> {
+    let document = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "nodes": [{"name": "Root", "mesh": 0}],
+        "meshes": [{
+            "name": "Mesh",
+            "primitives": [{
+                "attributes": {"POSITION": 0},
+                "material": 0,
+                "mode": 4
+            }]
+        }],
+        "materials": [{"name": material_name}],
+        "accessors": [{
+            "bufferView": 0,
+            "componentType": 5126,
+            "count": 3,
+            "type": "VEC3"
+        }],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+        "buffers": [{"byteLength": 36}]
+    });
+    let mut json = serde_json::to_vec(&document).unwrap();
+    glb_pad4(&mut json, b' ');
+    let mut body = Vec::new();
+    body.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    body.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    body.extend_from_slice(&json);
+    let mut bin = bin.to_vec();
+    glb_pad4(&mut bin, 0);
+    body.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    body.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    body.extend_from_slice(&bin);
+    let mut out = Vec::with_capacity(12 + body.len());
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&((12 + body.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn compares_glb_models_semantically_and_falls_back_to_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_bin = [0u8; 36];
+    let mut new_bin = old_bin;
+    new_bin[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+    let old_path = dir.path().join("old.glb");
+    let new_path = dir.path().join("new.glb");
+    std::fs::write(&old_path, glb_build("Paint", &old_bin)).unwrap();
+    std::fs::write(&new_path, glb_build("Paint2", &new_bin)).unwrap();
+
+    let report = engine().compare(&old_path, &new_path).unwrap();
+    assert_eq!(report.status, DiffStatus::Different);
+    assert_eq!(report.left.kind, FileKind::Glb);
+    assert_eq!(report.right.kind, FileKind::Glb);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    match &report.root.body {
+        DiffBody::Structured(diff) => {
+            assert_eq!(diff.format, "glb");
+            assert!(diff.changes.iter().any(|change| {
+                change.path == "$.document.materials[0].name"
+                    && change.left == Some(Value::from("Paint"))
+                    && change.right == Some(Value::from("Paint2"))
+            }));
+            assert!(
+                diff.changes
+                    .iter()
+                    .any(|change| { change.path == "$.summary.buffer_views[0].sha256" })
+            );
+        }
+        other => panic!("expected structured glb diff, got {other:?}"),
+    }
+
+    let equal = engine().compare(&old_path, &old_path).unwrap();
+    assert_eq!(equal.status, DiffStatus::Equal);
+
+    let bad_old = b"glTF\x02\x00\x00\x00\xff\x00\x00\x00broken".to_vec();
+    let bad_new = b"glTF\x02\x00\x00\x00\xff\x00\x00\x00other".to_vec();
+    let bad_old_path = dir.path().join("bad-old.glb");
+    let bad_new_path = dir.path().join("bad-new.glb");
+    std::fs::write(&bad_old_path, &bad_old).unwrap();
+    std::fs::write(&bad_new_path, &bad_new).unwrap();
+    let fallback = engine().compare(&bad_old_path, &bad_new_path).unwrap();
+    assert_eq!(fallback.status, DiffStatus::Different);
+    assert_eq!(fallback.left.kind, FileKind::Glb);
+    assert!(matches!(fallback.root.body, DiffBody::Binary(_)));
+    assert!(
+        fallback
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("falling back to binary diff")),
+        "{:?}",
+        fallback.warnings
+    );
 }
 
 #[test]

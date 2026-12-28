@@ -7538,6 +7538,7 @@ impl FormatParser for StructuredParser {
             FileKind::PyTorch,
             FileKind::Tflite,
             FileKind::FlatBuffers,
+            FileKind::Glb,
             FileKind::Dicom,
             FileKind::Fits,
             FileKind::Matlab,
@@ -9259,6 +9260,7 @@ fn structured_fallback_is_binary(kind: FileKind, bytes: &[u8]) -> bool {
         | FileKind::PyTorch
         | FileKind::Tflite
         | FileKind::FlatBuffers
+        | FileKind::Glb
         | FileKind::Dicom
         | FileKind::Fits
         | FileKind::Matlab

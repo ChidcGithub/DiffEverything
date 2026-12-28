@@ -57,6 +57,20 @@ fn k(value: u8) -> Vec<u8> {
     vec![b'K', value]
 }
 
+fn integer(value: i64) -> Vec<u8> {
+    if let Ok(small) = u8::try_from(value) {
+        return k(small);
+    }
+    match i32::try_from(value) {
+        Ok(bin) => {
+            let mut out = vec![b'J'];
+            out.extend_from_slice(&bin.to_le_bytes());
+            out
+        }
+        Err(_) => vec![b'K', 0],
+    }
+}
+
 fn mark() -> Vec<u8> {
     vec![b'(']
 }
@@ -105,12 +119,12 @@ fn tensor_v2(
     storage: Vec<u8>,
     offset: u8,
     shape: &[u8],
-    stride: &[u8],
+    stride: &[i64],
     requires_grad: bool,
     stack_global_call: bool,
 ) -> Vec<u8> {
     let size = tuple_items(&shape.iter().map(|dim| k(*dim)).collect::<Vec<_>>());
-    let strides = tuple_items(&stride.iter().map(|dim| k(*dim)).collect::<Vec<_>>());
+    let strides = tuple_items(&stride.iter().map(|dim| integer(*dim)).collect::<Vec<_>>());
     let hooks = ordered_dict(&[]);
     let args = tuple_items(&[
         storage,
@@ -160,6 +174,13 @@ fn checkpoint_zip(pickle: &[u8], storage_zero: &[u8], storage_one: &[u8]) -> Vec
         ("archive/data/0", storage_zero),
         ("archive/data/1", storage_one),
     ])
+}
+
+fn f32_le(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn sample_checkpoint() -> Vec<u8> {
@@ -225,6 +246,13 @@ fn parses_zip_checkpoint_tensors_and_storage_entries() {
     assert_eq!(bias["shape"], json!([2]));
     assert_eq!(bias["stride"], json!([1]));
     assert_eq!(bias["storage_key"], json!("1"));
+
+    let weight_stats = &weight["stats"];
+    assert_eq!(weight_stats["elements"], json!(4));
+    assert_eq!(weight_stats["finite_count"], json!(4));
+    assert_eq!(weight_stats["nan_count"], json!(0));
+    assert!(weight_stats.get("sampled").is_none());
+    assert_eq!(bias["stats"]["elements"], json!(2));
 
     let storage = &value["pickle"]["storages"]["0"];
     assert_eq!(storage["zip_entry"], json!("archive/data/0"));
@@ -322,6 +350,10 @@ fn reports_missing_storage_and_bytes_mismatch() {
     assert_eq!(storage["expected_bytes"], json!(20));
     assert_eq!(storage["bytes"], json!(8));
     assert_eq!(storage["bytes_match"], json!(false));
+    assert_eq!(
+        value["pickle"]["tensors"]["t"]["stats_status"],
+        json!("storage_size_mismatch")
+    );
 
     let missing_pickle = root_dict(&[(
         x("t"),
@@ -341,6 +373,177 @@ fn reports_missing_storage_and_bytes_mismatch() {
         value["pickle"]["storages"]["9"]["zip_entry"],
         json!("archive/data/9")
     );
+    assert_eq!(
+        value["pickle"]["tensors"]["t"]["stats_status"],
+        json!("storage_missing")
+    );
+}
+
+#[test]
+fn computes_contiguous_and_strided_tensor_stats() {
+    let contiguous_storage = f32_le(&[1.0, -2.0, 0.0, 4.0]);
+    let contiguous = tensor_v2(
+        persistent_storage_new("FloatStorage", "0", 4),
+        0,
+        &[2, 2],
+        &[2, 1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("w"), contiguous)]);
+    let zip = checkpoint_zip(&pickle, &contiguous_storage, &[]);
+    let value = parse_pytorch(&zip).expect("contiguous checkpoint");
+    let stats = &value["pickle"]["tensors"]["w"]["stats"];
+    assert_eq!(stats["elements"], json!(4));
+    assert_eq!(stats["finite_count"], json!(4));
+    assert_eq!(stats["zero_count"], json!(1));
+    assert_eq!(stats["min"], json!(-2.0));
+    assert_eq!(stats["max"], json!(4.0));
+    assert_eq!(stats["abs_max"], json!(4.0));
+    assert!((stats["mean"].as_f64().unwrap() - 0.75).abs() < 1e-12);
+    assert!((stats["mean_abs"].as_f64().unwrap() - 1.75).abs() < 1e-12);
+
+    let strided_storage = f32_le(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    let strided = tensor_v2(
+        persistent_storage_new("FloatStorage", "0", 6),
+        1,
+        &[2, 2],
+        &[3, 1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("w"), strided)]);
+    let zip = checkpoint_zip(&pickle, &strided_storage, &[]);
+    let value = parse_pytorch(&zip).expect("strided checkpoint");
+    let stats = &value["pickle"]["tensors"]["w"]["stats"];
+    assert_eq!(stats["elements"], json!(4));
+    assert_eq!(stats["min"], json!(20.0));
+    assert_eq!(stats["max"], json!(60.0));
+    assert_eq!(stats["mean"], json!(40.0));
+}
+
+#[test]
+fn computes_negative_and_zero_stride_stats() {
+    let storage = f32_le(&[1.0, 2.0, 3.0]);
+    let reversed = tensor_v2(
+        persistent_storage_new("FloatStorage", "0", 3),
+        2,
+        &[3],
+        &[-1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("r"), reversed)]);
+    let zip = checkpoint_zip(&pickle, &storage, &[]);
+    let value = parse_pytorch(&zip).expect("negative stride checkpoint");
+    let stats = &value["pickle"]["tensors"]["r"]["stats"];
+    assert_eq!(stats["elements"], json!(3));
+    assert_eq!(stats["min"], json!(1.0));
+    assert_eq!(stats["max"], json!(3.0));
+    assert_eq!(stats["mean"], json!(2.0));
+
+    let broadcast = tensor_v2(
+        persistent_storage_new("FloatStorage", "0", 3),
+        1,
+        &[3],
+        &[0],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("b"), broadcast)]);
+    let zip = checkpoint_zip(&pickle, &storage, &[]);
+    let value = parse_pytorch(&zip).expect("zero stride checkpoint");
+    let stats = &value["pickle"]["tensors"]["b"]["stats"];
+    assert_eq!(stats["elements"], json!(3));
+    assert_eq!(stats["min"], json!(2.0));
+    assert_eq!(stats["max"], json!(2.0));
+    assert_eq!(stats["mean"], json!(2.0));
+}
+
+#[test]
+fn respects_big_endian_byteorder_for_tensor_stats() {
+    let storage: Vec<u8> = [1i16, -3, 7]
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect();
+    let tensor = tensor_v2(
+        persistent_storage_new("ShortStorage", "0", 3),
+        0,
+        &[3],
+        &[1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("t"), tensor)]);
+    let zip = zip_bytes(&[
+        ("archive/data.pkl", &pickle),
+        ("archive/version", b"3\n"),
+        ("archive/byteorder", b"big\n"),
+        ("archive/data/0", &storage),
+    ]);
+    let value = parse_pytorch(&zip).expect("big endian checkpoint");
+    assert_eq!(value["byteorder"], json!("big"));
+    let stats = &value["pickle"]["tensors"]["t"]["stats"];
+    assert_eq!(stats["elements"], json!(3));
+    assert_eq!(stats["min"], json!(-3.0));
+    assert_eq!(stats["max"], json!(7.0));
+}
+
+#[test]
+fn handles_non_finite_values_unsupported_dtype_and_bad_layout() {
+    let storage = f32_le(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 2.0]);
+    let tensor = tensor_v2(
+        persistent_storage_new("FloatStorage", "0", 5),
+        0,
+        &[5],
+        &[1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("t"), tensor)]);
+    let zip = checkpoint_zip(&pickle, &storage, &[]);
+    let value = parse_pytorch(&zip).expect("non-finite checkpoint");
+    let stats = &value["pickle"]["tensors"]["t"]["stats"];
+    assert_eq!(stats["elements"], json!(5));
+    assert_eq!(stats["finite_count"], json!(2));
+    assert_eq!(stats["nan_count"], json!(1));
+    assert_eq!(stats["pos_inf_count"], json!(1));
+    assert_eq!(stats["neg_inf_count"], json!(1));
+    assert_eq!(stats["zero_count"], json!(1));
+    assert_eq!(stats["min"], json!(0.0));
+    assert_eq!(stats["max"], json!(2.0));
+    assert_eq!(stats["mean"], json!(1.0));
+
+    let complex = tensor_v2(
+        persistent_storage_new("ComplexFloatStorage", "0", 1),
+        0,
+        &[1],
+        &[1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("c"), complex)]);
+    let zip = checkpoint_zip(&pickle, &[0u8; 8], &[]);
+    let value = parse_pytorch(&zip).expect("complex checkpoint");
+    let tensor = &value["pickle"]["tensors"]["c"];
+    assert_eq!(tensor["dtype"], json!("C64"));
+    assert!(tensor.get("stats").is_none());
+    assert_eq!(tensor["stats_status"], json!("unsupported_dtype"));
+
+    let overlapping = tensor_v2(
+        persistent_storage_new("FloatStorage", "0", 2),
+        1,
+        &[2],
+        &[1],
+        false,
+        false,
+    );
+    let pickle = root_dict(&[(x("o"), overlapping)]);
+    let zip = checkpoint_zip(&pickle, &f32_le(&[1.0, 2.0]), &[]);
+    let value = parse_pytorch(&zip).expect("out of bounds checkpoint");
+    let tensor = &value["pickle"]["tensors"]["o"];
+    assert!(tensor.get("stats").is_none());
+    assert_eq!(tensor["stats_status"], json!("storage_out_of_bounds"));
 }
 
 #[test]

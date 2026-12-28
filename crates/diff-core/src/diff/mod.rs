@@ -28,6 +28,7 @@ pub mod font;
 pub mod gettext;
 pub mod gguf;
 pub mod git_index;
+pub mod glb;
 pub mod hdf5;
 pub mod ico;
 pub mod image;

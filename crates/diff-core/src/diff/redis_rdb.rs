@@ -3,10 +3,10 @@
 //! Supports header validation, auxiliary fields, module auxiliary records,
 //! SELECTDB/RESIZEDB, expiry/idle/frequency/key attributes, common value types
 //! (string with integer/LZF encodings, list, set, zset/zset2, hash, hash with
-//! field expiration, quicklist/quicklist2, streams) and summarises compact
-//! encodings (listpack, ziplist, intset, zipmap) by digest without decoding
-//! every encoded element. Unknown value types fail safely so the engine can
-//! fall back to a binary comparison.
+//! field expiration, quicklist/quicklist2, streams), bounded semantic decoding
+//! of compact encodings (listpack, ziplist, intset, zipmap) and CRC64 footer
+//! verification for RDB version >= 5. Unknown value types fail safely so the
+//! engine can fall back to a binary comparison.
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,10 @@ const MAX_STREAM_PEL: usize = 1_000_000;
 const MAX_DATABASES: usize = 1024;
 const MAX_PREVIEW_ITEMS: usize = 32;
 const MAX_PREVIEW_CHARS: usize = 96;
+const MAX_COMPACT_ELEMENTS: usize = MAX_COLLECTION_ELEMENTS;
+const MAX_COMPACT_DECODED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DECODED_OUTPUT_ITEMS: usize = 1024;
+const MAX_DECODED_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// Detection helper: `REDIS` followed by four ASCII version digits.
 pub(crate) fn is_redis_rdb_header(bytes: &[u8]) -> bool {
@@ -42,6 +46,44 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex_lower(&Sha256::digest(bytes))
+}
+
+/// Reflected form of the Redis CRC64 Jones polynomial `0xad93d23594c935a9`
+/// (Redis `src/crc64.c` defines `POLY` in normal form and generates a
+/// reflected, LSB-first table with zero init/xorout). The standard test vector
+/// `"123456789"` produces `0xe9c6d914c4b8d9ca`, matching Redis `crc64Test`.
+const REDIS_CRC64_REFLECTED_POLY: u64 = 0x95ac_9329_ac4b_c9b5;
+
+const fn redis_crc64_table() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut index = 0usize;
+    while index < 256 {
+        let mut crc = index as u64;
+        let mut bit = 0;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ REDIS_CRC64_REFLECTED_POLY;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+}
+
+const REDIS_CRC64_TABLE: [u64; 256] = redis_crc64_table();
+
+/// Compute the Redis RDB CRC64 (Jones polynomial, reflected, init 0, xorout 0).
+fn redis_crc64(bytes: &[u8]) -> u64 {
+    let mut crc = 0u64;
+    for &byte in bytes {
+        let index = ((crc ^ u64::from(byte)) & 0xff) as usize;
+        crc = REDIS_CRC64_TABLE[index] ^ (crc >> 8);
+    }
+    crc
 }
 
 struct StrBytes {
@@ -543,6 +585,11 @@ fn parse_list_rdb(rdb: &mut Rdb<'_>, rdb_type: u8) -> Result<Value, String> {
             let mut node_digests = Vec::new();
             let mut preview = Vec::new();
             let mut total_bytes = 0u64;
+            let mut decoded_items: Vec<Vec<u8>> = Vec::new();
+            let mut decoded_bytes = 0usize;
+            let mut elements_complete = true;
+            let mut decode_error: Option<String> = None;
+            let mut decode_enabled = true;
             for index in 0..nodes {
                 let container = if rdb_type == 18 {
                     let value = rdb.read_len()?;
@@ -555,26 +602,1269 @@ fn parse_list_rdb(rdb: &mut Rdb<'_>, rdb_type: u8) -> Result<Value, String> {
                 };
                 let blob = rdb.read_string()?;
                 total_bytes = total_bytes.saturating_add(blob.bytes.len() as u64);
-                node_digests.push(sha256_hex(&blob.bytes));
-                if index < MAX_PREVIEW_ITEMS {
-                    preview.push(json!({
-                        "container": if container == 2 { "plain" } else { "packed" },
+                let node_sha = sha256_hex(&blob.bytes);
+                node_digests.push(node_sha.clone());
+                let container_label = if rdb_type == 14 {
+                    "ziplist"
+                } else if container == 1 {
+                    "plain"
+                } else {
+                    "packed"
+                };
+                let mut node_preview = if index < MAX_PREVIEW_ITEMS {
+                    Some(json!({
+                        "container": container_label,
+                        "container_id": container,
                         "bytes": blob.bytes.len() as u64,
-                        "sha256": sha256_hex(&blob.bytes),
-                    }));
+                        "sha256": node_sha,
+                    }))
+                } else {
+                    None
+                };
+                if decode_enabled {
+                    let decoded_node: Result<Vec<Vec<u8>>, DecodeFailure> = if rdb_type == 14 {
+                        decode_ziplist(&blob.bytes)
+                    } else if container == 1 {
+                        if decoded_items.len() >= MAX_COMPACT_ELEMENTS {
+                            Err(DecodeFailure::limit(format!(
+                                "quicklist: element count exceeds limit {MAX_COMPACT_ELEMENTS}"
+                            )))
+                        } else if decoded_bytes
+                            .checked_add(blob.bytes.len())
+                            .is_none_or(|total| total > MAX_COMPACT_DECODED_BYTES)
+                        {
+                            Err(DecodeFailure::limit(format!(
+                                "quicklist: decoded size exceeds limit {MAX_COMPACT_DECODED_BYTES}"
+                            )))
+                        } else {
+                            Ok(vec![blob.bytes.clone()])
+                        }
+                    } else {
+                        decode_listpack(&blob.bytes)
+                    };
+                    let mut node_error = None;
+                    match decoded_node {
+                        Ok(items) => {
+                            if decoded_items.len().saturating_add(items.len())
+                                > MAX_COMPACT_ELEMENTS
+                            {
+                                node_error = Some(DecodeFailure::limit(format!(
+                                    "quicklist: element count exceeds limit {MAX_COMPACT_ELEMENTS}"
+                                )));
+                            } else {
+                                let mut next_bytes = decoded_bytes;
+                                for item in &items {
+                                    if let Err(error) =
+                                        decoded_bytes_add(&mut next_bytes, item.len(), "quicklist")
+                                    {
+                                        node_error = Some(error);
+                                        break;
+                                    }
+                                }
+                                if node_error.is_none() {
+                                    decoded_bytes = next_bytes;
+                                    decoded_items.extend(items);
+                                }
+                            }
+                        }
+                        Err(error) => node_error = Some(error),
+                    }
+                    if let Some(error) = node_error {
+                        elements_complete = false;
+                        decode_enabled = false;
+                        if let Some(object) = node_preview.as_mut().and_then(Value::as_object_mut) {
+                            object.insert(
+                                "decode_error".to_string(),
+                                Value::String(error.message.clone()),
+                            );
+                        }
+                        decode_error
+                            .get_or_insert_with(|| format!("node {index}: {}", error.message));
+                    }
+                }
+                if let Some(node_preview) = node_preview {
+                    preview.push(node_preview);
                 }
             }
             let digest_material = node_digests.join("");
-            Ok(json!({
-                "count": nodes,
-                "nodes_preview": preview,
-                "nodes_truncated": nodes > MAX_PREVIEW_ITEMS,
-                "bytes": total_bytes,
-                "digest": sha256_hex(digest_material.as_bytes()),
-            }))
+            let refs: Vec<&[u8]> = decoded_items.iter().map(Vec::as_slice).collect();
+            let items_preview: Vec<Value> = decoded_items
+                .iter()
+                .take(MAX_PREVIEW_ITEMS)
+                .map(|item| bytes_summary(item))
+                .collect();
+            let mut budget = DisplayBudget::new();
+            for item in &decoded_items {
+                if !budget.push_display_bytes(item) {
+                    break;
+                }
+            }
+            let (items, output_truncated) = budget.finish(decoded_items.len());
+            let mut object = Map::new();
+            object.insert("count".to_string(), Value::from(nodes as u64));
+            object.insert("nodes_preview".to_string(), Value::Array(preview));
+            object.insert(
+                "nodes_truncated".to_string(),
+                Value::Bool(nodes > MAX_PREVIEW_ITEMS),
+            );
+            object.insert("bytes".to_string(), Value::from(total_bytes));
+            object.insert(
+                "digest".to_string(),
+                Value::String(sha256_hex(digest_material.as_bytes())),
+            );
+            object.insert("decoded".to_string(), Value::Bool(elements_complete));
+            object.insert(
+                "element_count".to_string(),
+                Value::from(decoded_items.len() as u64),
+            );
+            object.insert("items_preview".to_string(), Value::Array(items_preview));
+            object.insert(
+                "items_truncated".to_string(),
+                Value::Bool(decoded_items.len() > MAX_PREVIEW_ITEMS || !elements_complete),
+            );
+            object.insert("items".to_string(), Value::Array(items));
+            object.insert(
+                "truncated".to_string(),
+                Value::Bool(output_truncated || !elements_complete),
+            );
+            if elements_complete {
+                object.insert(
+                    "items_digest".to_string(),
+                    Value::String(digest_parts(&refs)),
+                );
+            }
+            if let Some(error) = decode_error {
+                object.insert("decode_error".to_string(), Value::String(error));
+            }
+            Ok(Value::Object(object))
         }
         _ => Err("Redis RDB: internal list type mismatch".to_string()),
     }
+}
+
+#[derive(Debug)]
+struct DecodeFailure {
+    message: String,
+    truncated: bool,
+}
+
+impl DecodeFailure {
+    fn malformed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            truncated: false,
+        }
+    }
+
+    fn limit(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            truncated: true,
+        }
+    }
+}
+
+fn compact_slice<'a>(
+    blob: &'a [u8],
+    start: usize,
+    len: usize,
+    limit: usize,
+    what: &str,
+) -> Result<&'a [u8], DecodeFailure> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+    if end > limit {
+        return Err(DecodeFailure::malformed(format!("{what}: truncated entry")));
+    }
+    blob.get(start..end)
+        .ok_or_else(|| DecodeFailure::malformed(format!("{what}: truncated entry")))
+}
+
+fn compact_byte(blob: &[u8], pos: usize, limit: usize, what: &str) -> Result<u8, DecodeFailure> {
+    if pos >= limit {
+        return Err(DecodeFailure::malformed(format!("{what}: truncated entry")));
+    }
+    blob.get(pos)
+        .copied()
+        .ok_or_else(|| DecodeFailure::malformed(format!("{what}: truncated entry")))
+}
+
+fn decoded_bytes_add(total: &mut usize, len: usize, what: &str) -> Result<(), DecodeFailure> {
+    let next = total
+        .checked_add(len)
+        .ok_or_else(|| DecodeFailure::limit(format!("{what}: decoded size overflow")))?;
+    if next > MAX_COMPACT_DECODED_BYTES {
+        return Err(DecodeFailure::limit(format!(
+            "{what}: decoded size exceeds limit {MAX_COMPACT_DECODED_BYTES}"
+        )));
+    }
+    *total = next;
+    Ok(())
+}
+
+fn listpack_backlen_size(entry_len: usize) -> usize {
+    if entry_len <= 127 {
+        1
+    } else if entry_len < 16_383 {
+        2
+    } else if entry_len < 2_097_151 {
+        3
+    } else if entry_len < 268_435_455 {
+        4
+    } else {
+        5
+    }
+}
+
+fn verify_listpack_backlen(
+    blob: &[u8],
+    start: usize,
+    entry_len: usize,
+    eof_pos: usize,
+    what: &str,
+) -> Result<usize, DecodeFailure> {
+    let size = listpack_backlen_size(entry_len);
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| DecodeFailure::malformed(format!("{what}: backlen overflow")))?;
+    if end > eof_pos {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: truncated backlen"
+        )));
+    }
+    let bytes = blob
+        .get(start..end)
+        .ok_or_else(|| DecodeFailure::malformed(format!("{what}: truncated backlen")))?;
+    let mut value = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let high_bit = byte & 0x80 != 0;
+        let expected_high_bit = size > 1 && index > 0;
+        if high_bit != expected_high_bit {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: invalid backlen encoding"
+            )));
+        }
+        value = value
+            .checked_mul(128)
+            .and_then(|current| current.checked_add(usize::from(byte & 0x7f)))
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: backlen overflow")))?;
+    }
+    if value != entry_len {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: backlen {value} != entry length {entry_len}"
+        )));
+    }
+    Ok(size)
+}
+
+fn decode_listpack_entry(
+    blob: &[u8],
+    pos: usize,
+    first: u8,
+    eof_pos: usize,
+    what: &str,
+) -> Result<(Vec<u8>, usize), DecodeFailure> {
+    if first & 0x80 == 0 {
+        // 7-bit unsigned integer.
+        return Ok((i64::from(first & 0x7f).to_string().into_bytes(), 1));
+    }
+    if first & 0xc0 == 0x80 {
+        // 6-bit string length.
+        let len = usize::from(first & 0x3f);
+        let data = compact_slice(blob, pos.saturating_add(1), len, eof_pos, what)?;
+        let entry_len = 1usize
+            .checked_add(len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry length overflow")))?;
+        return Ok((data.to_vec(), entry_len));
+    }
+    if first & 0xe0 == 0xc0 {
+        // 13-bit signed integer.
+        let second = compact_byte(blob, pos.saturating_add(1), eof_pos, what)?;
+        let raw = (usize::from(first & 0x1f) << 8) | usize::from(second);
+        let value = if raw >= 4096 {
+            raw as i64 - 8192
+        } else {
+            raw as i64
+        };
+        return Ok((value.to_string().into_bytes(), 2));
+    }
+    if first & 0xf0 == 0xe0 {
+        // 12-bit string length.
+        let second = compact_byte(blob, pos.saturating_add(1), eof_pos, what)?;
+        let len = (usize::from(first & 0x0f) << 8) | usize::from(second);
+        if len > MAX_STRING_BYTES {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: string length {len} exceeds limit {MAX_STRING_BYTES}"
+            )));
+        }
+        let header = 2usize;
+        let data = compact_slice(
+            blob,
+            pos.checked_add(header)
+                .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?,
+            len,
+            eof_pos,
+            what,
+        )?;
+        let entry_len = header
+            .checked_add(len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry length overflow")))?;
+        return Ok((data.to_vec(), entry_len));
+    }
+    match first {
+        0xf0 => {
+            // 32-bit string length (little endian).
+            let len_bytes = compact_slice(blob, pos.saturating_add(1), 4, eof_pos, what)?;
+            let len_u32 =
+                u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+            let len = usize::try_from(len_u32).map_err(|_| {
+                DecodeFailure::limit(format!("{what}: string length exceeds address space"))
+            })?;
+            if len > MAX_STRING_BYTES {
+                return Err(DecodeFailure::limit(format!(
+                    "{what}: string length {len} exceeds limit {MAX_STRING_BYTES}"
+                )));
+            }
+            let header = 5usize;
+            let data = compact_slice(
+                blob,
+                pos.checked_add(header)
+                    .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?,
+                len,
+                eof_pos,
+                what,
+            )?;
+            let entry_len = header.checked_add(len).ok_or_else(|| {
+                DecodeFailure::malformed(format!("{what}: entry length overflow"))
+            })?;
+            Ok((data.to_vec(), entry_len))
+        }
+        0xf1 => {
+            let bytes = compact_slice(blob, pos.saturating_add(1), 2, eof_pos, what)?;
+            let value = i16::from_le_bytes([bytes[0], bytes[1]]);
+            Ok((value.to_string().into_bytes(), 3))
+        }
+        0xf2 => {
+            let bytes = compact_slice(blob, pos.saturating_add(1), 3, eof_pos, what)?;
+            let raw =
+                u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16);
+            let value = if raw & 0x0080_0000 != 0 {
+                (raw | 0xff00_0000) as i32
+            } else {
+                raw as i32
+            };
+            Ok((i64::from(value).to_string().into_bytes(), 4))
+        }
+        0xf3 => {
+            let bytes = compact_slice(blob, pos.saturating_add(1), 4, eof_pos, what)?;
+            let value = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            Ok((i64::from(value).to_string().into_bytes(), 5))
+        }
+        0xf4 => {
+            let bytes = compact_slice(blob, pos.saturating_add(1), 8, eof_pos, what)?;
+            let value = i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            Ok((value.to_string().into_bytes(), 9))
+        }
+        other => Err(DecodeFailure::malformed(format!(
+            "{what}: invalid entry encoding 0x{other:02x}"
+        ))),
+    }
+}
+
+fn decode_listpack(blob: &[u8]) -> Result<Vec<Vec<u8>>, DecodeFailure> {
+    let what = "listpack";
+    if blob.len() < 7 {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: truncated header"
+        )));
+    }
+    let total_bytes = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    let total_bytes = usize::try_from(total_bytes)
+        .map_err(|_| DecodeFailure::limit(format!("{what}: total bytes exceeds address space")))?;
+    if total_bytes != blob.len() {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: declared bytes {total_bytes} != blob length {}",
+            blob.len()
+        )));
+    }
+    let header_count = usize::from(u16::from_le_bytes([blob[4], blob[5]]));
+    let eof_pos = total_bytes.saturating_sub(1);
+    if blob.get(eof_pos).copied() != Some(0xff) {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: missing EOF terminator"
+        )));
+    }
+    let mut pos = 6usize;
+    let mut elements: Vec<Vec<u8>> = Vec::new();
+    let mut decoded_bytes = 0usize;
+    while pos < eof_pos {
+        if elements.len() >= MAX_COMPACT_ELEMENTS {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: element count exceeds limit {MAX_COMPACT_ELEMENTS}"
+            )));
+        }
+        let first = compact_byte(blob, pos, eof_pos, what)?;
+        let (bytes, entry_len) = decode_listpack_entry(blob, pos, first, eof_pos, what)?;
+        decoded_bytes_add(&mut decoded_bytes, bytes.len(), what)?;
+        let entry_end = pos
+            .checked_add(entry_len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry offset overflow")))?;
+        if entry_end > eof_pos {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: entry extends past EOF"
+            )));
+        }
+        let backlen_size = verify_listpack_backlen(blob, entry_end, entry_len, eof_pos, what)?;
+        pos = entry_end
+            .checked_add(backlen_size)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry offset overflow")))?;
+        if pos > eof_pos {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: entries extend past EOF"
+            )));
+        }
+        elements.push(bytes);
+    }
+    if pos != eof_pos {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: entries do not end at EOF terminator"
+        )));
+    }
+    if header_count != usize::from(u16::MAX) && header_count != elements.len() {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: header element count {header_count} != decoded {}",
+            elements.len()
+        )));
+    }
+    Ok(elements)
+}
+
+fn decode_ziplist_entry(
+    blob: &[u8],
+    enc_pos: usize,
+    enc: u8,
+    eof_pos: usize,
+    what: &str,
+) -> Result<(Vec<u8>, usize), DecodeFailure> {
+    if enc < 0xc0 {
+        let (header, len) = match enc >> 6 {
+            0 => (1usize, usize::from(enc & 0x3f)),
+            1 => {
+                let second = compact_byte(blob, enc_pos.saturating_add(1), eof_pos, what)?;
+                (2usize, (usize::from(enc & 0x3f) << 8) | usize::from(second))
+            }
+            _ => {
+                let len_bytes = compact_slice(blob, enc_pos.saturating_add(1), 4, eof_pos, what)?;
+                let len_u32 =
+                    u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
+                let len = usize::try_from(len_u32).map_err(|_| {
+                    DecodeFailure::limit(format!("{what}: string length exceeds address space"))
+                })?;
+                (5usize, len)
+            }
+        };
+        if len > MAX_STRING_BYTES {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: string length {len} exceeds limit {MAX_STRING_BYTES}"
+            )));
+        }
+        let data = compact_slice(
+            blob,
+            enc_pos
+                .checked_add(header)
+                .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?,
+            len,
+            eof_pos,
+            what,
+        )?;
+        let entry_len = header
+            .checked_add(len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry length overflow")))?;
+        return Ok((data.to_vec(), entry_len));
+    }
+    let integer = match enc {
+        0xc0 => {
+            let bytes = compact_slice(blob, enc_pos.saturating_add(1), 2, eof_pos, what)?;
+            i64::from(i16::from_le_bytes([bytes[0], bytes[1]]))
+        }
+        0xd0 => {
+            let bytes = compact_slice(blob, enc_pos.saturating_add(1), 4, eof_pos, what)?;
+            i64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        0xe0 => {
+            let bytes = compact_slice(blob, enc_pos.saturating_add(1), 8, eof_pos, what)?;
+            i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        }
+        0xf0 => {
+            let bytes = compact_slice(blob, enc_pos.saturating_add(1), 3, eof_pos, what)?;
+            let raw =
+                u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16);
+            let value = if raw & 0x0080_0000 != 0 {
+                (raw | 0xff00_0000) as i32
+            } else {
+                raw as i32
+            };
+            i64::from(value)
+        }
+        0xfe => {
+            let byte = compact_byte(blob, enc_pos.saturating_add(1), eof_pos, what)?;
+            i64::from(byte as i8)
+        }
+        0xf1..=0xfd => i64::from(enc & 0x0f) - 1,
+        other => {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: invalid entry encoding 0x{other:02x}"
+            )));
+        }
+    };
+    let header = 1usize;
+    let payload_len = match enc {
+        0xc0 => 2usize,
+        0xd0 => 4,
+        0xe0 => 8,
+        0xf0 => 3,
+        0xfe => 1,
+        _ => 0,
+    };
+    let entry_len = header
+        .checked_add(payload_len)
+        .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry length overflow")))?;
+    Ok((integer.to_string().into_bytes(), entry_len))
+}
+
+fn decode_ziplist(blob: &[u8]) -> Result<Vec<Vec<u8>>, DecodeFailure> {
+    let what = "ziplist";
+    if blob.len() < 11 {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: truncated header"
+        )));
+    }
+    let zlbytes = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    let zlbytes = usize::try_from(zlbytes)
+        .map_err(|_| DecodeFailure::limit(format!("{what}: total bytes exceeds address space")))?;
+    if zlbytes != blob.len() {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: declared bytes {zlbytes} != blob length {}",
+            blob.len()
+        )));
+    }
+    let zltail = usize::try_from(u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]))
+        .map_err(|_| DecodeFailure::limit(format!("{what}: tail offset exceeds address space")))?;
+    if zltail > blob.len().saturating_sub(1) {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: tail offset {zltail} is outside the blob"
+        )));
+    }
+    let header_count = usize::from(u16::from_le_bytes([blob[8], blob[9]]));
+    let eof_pos = blob.len().saturating_sub(1);
+    if blob.get(eof_pos).copied() != Some(0xff) {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: missing terminator"
+        )));
+    }
+    let mut pos = 10usize;
+    let mut prev_raw_size = 0usize;
+    let mut last_entry_offset: Option<usize> = None;
+    let mut elements: Vec<Vec<u8>> = Vec::new();
+    let mut decoded_bytes = 0usize;
+    loop {
+        let first = compact_byte(blob, pos, eof_pos.saturating_add(1), what)?;
+        if first == 0xff {
+            break;
+        }
+        if pos >= eof_pos {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: missing terminator"
+            )));
+        }
+        if elements.len() >= MAX_COMPACT_ELEMENTS {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: element count exceeds limit {MAX_COMPACT_ELEMENTS}"
+            )));
+        }
+        let (prev_len, prevlen_size) = if first < 254 {
+            (usize::from(first), 1usize)
+        } else if first == 254 {
+            let bytes = compact_slice(blob, pos.saturating_add(1), 4, eof_pos, what)?;
+            (
+                usize::try_from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                    .map_err(|_| {
+                        DecodeFailure::malformed(format!("{what}: prevlen exceeds address space"))
+                    })?,
+                5usize,
+            )
+        } else {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: invalid prevlen byte"
+            )));
+        };
+        if prev_len != prev_raw_size {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: prevlen {prev_len} != previous entry length {prev_raw_size}"
+            )));
+        }
+        let enc_pos = pos
+            .checked_add(prevlen_size)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        let enc = compact_byte(blob, enc_pos, eof_pos, what)?;
+        let (bytes, entry_body_len) = decode_ziplist_entry(blob, enc_pos, enc, eof_pos, what)?;
+        decoded_bytes_add(&mut decoded_bytes, bytes.len(), what)?;
+        let total_entry_len = prevlen_size
+            .checked_add(entry_body_len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: entry length overflow")))?;
+        let entry_end = pos
+            .checked_add(total_entry_len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        if entry_end > eof_pos {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: entry extends past terminator"
+            )));
+        }
+        prev_raw_size = total_entry_len;
+        last_entry_offset = Some(pos);
+        elements.push(bytes);
+        pos = entry_end;
+    }
+    if pos != eof_pos {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: entries do not end at terminator"
+        )));
+    }
+    if let Some(last) = last_entry_offset
+        && last != zltail
+    {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: tail offset {zltail} != last entry offset {last}"
+        )));
+    }
+    if header_count != usize::from(u16::MAX) && header_count != elements.len() {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: header element count {header_count} != decoded {}",
+            elements.len()
+        )));
+    }
+    Ok(elements)
+}
+
+fn decode_intset(blob: &[u8]) -> Result<Vec<i64>, DecodeFailure> {
+    let what = "intset";
+    if blob.len() < 8 {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: truncated header"
+        )));
+    }
+    let encoding = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+    let width = match encoding {
+        2 => 2usize,
+        4 => 4usize,
+        8 => 8usize,
+        _ => {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: invalid encoding bits {encoding}"
+            )));
+        }
+    };
+    let count_u32 = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]);
+    let count = usize::try_from(count_u32)
+        .map_err(|_| DecodeFailure::limit(format!("{what}: count exceeds address space")))?;
+    if count > MAX_COMPACT_ELEMENTS {
+        return Err(DecodeFailure::limit(format!(
+            "{what}: element count {count} exceeds limit {MAX_COMPACT_ELEMENTS}"
+        )));
+    }
+    let expected = count
+        .checked_mul(width)
+        .and_then(|bytes| bytes.checked_add(8))
+        .ok_or_else(|| DecodeFailure::limit(format!("{what}: size overflow")))?;
+    if expected != blob.len() {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: size {} != expected {expected}",
+            blob.len()
+        )));
+    }
+    let mut values = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = index
+            .checked_mul(width)
+            .and_then(|offset| offset.checked_add(8))
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        let bytes = compact_slice(blob, start, width, blob.len(), what)?;
+        let value = match width {
+            2 => i64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+            4 => i64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+            _ => i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+        };
+        values.push(value);
+    }
+    values.sort_unstable();
+    Ok(values)
+}
+
+fn zipmap_length(blob: &[u8], pos: usize, limit: usize) -> Result<(usize, usize), DecodeFailure> {
+    let what = "zipmap";
+    let first = compact_byte(blob, pos, limit, what)?;
+    if first < 254 {
+        Ok((usize::from(first), 1))
+    } else if first == 254 {
+        let bytes = compact_slice(blob, pos.saturating_add(1), 4, limit, what)?;
+        let len = usize::try_from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .map_err(|_| DecodeFailure::limit(format!("{what}: length exceeds address space")))?;
+        Ok((len, 5))
+    } else {
+        Err(DecodeFailure::malformed(format!(
+            "{what}: unexpected end marker in length"
+        )))
+    }
+}
+
+type ZipmapPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn decode_zipmap(blob: &[u8]) -> Result<ZipmapPairs, DecodeFailure> {
+    let what = "zipmap";
+    if blob.len() < 2 {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: truncated header"
+        )));
+    }
+    let eof_pos = blob.len().saturating_sub(1);
+    if blob.get(eof_pos).copied() != Some(0xff) {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: missing end marker"
+        )));
+    }
+    let header_len = blob[0];
+    let mut pos = 1usize;
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut decoded_bytes = 0usize;
+    loop {
+        if pos > eof_pos {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: entry extends past end marker"
+            )));
+        }
+        let marker = compact_byte(blob, pos, blob.len(), what)?;
+        if marker == 0xff {
+            if pos != eof_pos {
+                return Err(DecodeFailure::malformed(format!(
+                    "{what}: trailing bytes after end marker"
+                )));
+            }
+            break;
+        }
+        if entries.len() >= MAX_COMPACT_ELEMENTS {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: element count exceeds limit {MAX_COMPACT_ELEMENTS}"
+            )));
+        }
+        let (key_len, key_header) = zipmap_length(blob, pos, eof_pos)?;
+        if key_len > MAX_STRING_BYTES {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: key length {key_len} exceeds limit {MAX_STRING_BYTES}"
+            )));
+        }
+        let key_start = pos
+            .checked_add(key_header)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        let key = compact_slice(blob, key_start, key_len, eof_pos, what)?.to_vec();
+        pos = key_start
+            .checked_add(key_len)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        let (value_len, value_header) = zipmap_length(blob, pos, eof_pos)?;
+        if value_len > MAX_STRING_BYTES {
+            return Err(DecodeFailure::limit(format!(
+                "{what}: value length {value_len} exceeds limit {MAX_STRING_BYTES}"
+            )));
+        }
+        let value_len_start = pos
+            .checked_add(value_header)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        let free = compact_byte(blob, value_len_start, eof_pos, what)?;
+        let value_start = value_len_start
+            .checked_add(1)
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        let value = compact_slice(blob, value_start, value_len, eof_pos, what)?.to_vec();
+        let next = value_start
+            .checked_add(value_len)
+            .and_then(|offset| offset.checked_add(usize::from(free)))
+            .ok_or_else(|| DecodeFailure::malformed(format!("{what}: offset overflow")))?;
+        if next > eof_pos {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: entry extends past end marker"
+            )));
+        }
+        decoded_bytes_add(&mut decoded_bytes, key.len(), what)?;
+        decoded_bytes_add(&mut decoded_bytes, value.len(), what)?;
+        pos = next;
+        entries.push((key, value));
+    }
+    if header_len != 254 && usize::from(header_len) != entries.len() {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: header count {header_len} != decoded {}",
+            entries.len()
+        )));
+    }
+    Ok(entries)
+}
+
+fn parse_compact_ttl(bytes: &[u8], what: &str) -> Result<u64, DecodeFailure> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| DecodeFailure::malformed(format!("{what}: ttl is not valid UTF-8")))?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: invalid ttl '{text}'"
+        )));
+    }
+    text.parse::<u64>()
+        .map_err(|_| DecodeFailure::malformed(format!("{what}: invalid ttl '{text}'")))
+}
+
+fn parse_compact_score(bytes: &[u8]) -> Result<String, DecodeFailure> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| DecodeFailure::malformed("zset: score is not valid UTF-8"))?;
+    let score = text
+        .parse::<f64>()
+        .map_err(|_| DecodeFailure::malformed(format!("zset: invalid score '{text}'")))?;
+    if score.is_nan() {
+        return Err(DecodeFailure::malformed("zset: NaN score"));
+    }
+    Ok(format_score(score))
+}
+
+struct HashEntry {
+    field: Vec<u8>,
+    value: Vec<u8>,
+    ttl: Option<u64>,
+}
+
+struct SetEntry {
+    member: Vec<u8>,
+    ttl: Option<u64>,
+}
+
+struct ZsetEntry {
+    member: Vec<u8>,
+    score: String,
+}
+
+fn take_hash_entries(
+    elements: Vec<Vec<u8>>,
+    tuple_len: usize,
+    with_ttl: bool,
+    what: &str,
+) -> Result<Vec<HashEntry>, DecodeFailure> {
+    if tuple_len == 0 || !elements.len().is_multiple_of(tuple_len) {
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: element count {} is not a multiple of {tuple_len}",
+            elements.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(elements.len() / tuple_len);
+    let mut iter = elements.into_iter();
+    while let Some(field) = iter.next() {
+        let Some(value) = iter.next() else {
+            return Err(DecodeFailure::malformed(format!(
+                "{what}: truncated field/value tuple"
+            )));
+        };
+        let ttl = if with_ttl {
+            let Some(ttl_bytes) = iter.next() else {
+                return Err(DecodeFailure::malformed(format!(
+                    "{what}: truncated field/value/ttl tuple"
+                )));
+            };
+            Some(parse_compact_ttl(&ttl_bytes, what)?)
+        } else {
+            None
+        };
+        entries.push(HashEntry { field, value, ttl });
+    }
+    Ok(entries)
+}
+
+fn hash_entries_from_compact(
+    elements: Vec<Vec<u8>>,
+    with_ttl: bool,
+    what: &str,
+) -> Result<Vec<HashEntry>, DecodeFailure> {
+    // Redis 7.4+ hash listpack_ex blobs store (field, value, ttl) triples with
+    // numeric ttl elements; also accept legacy/synthetic (field, value) pairs.
+    if with_ttl {
+        let triple_ttls_ok = {
+            let (chunks, remainder) = elements.as_chunks::<3>();
+            remainder.is_empty()
+                && chunks
+                    .iter()
+                    .all(|chunk| parse_compact_ttl(&chunk[2], what).is_ok())
+        };
+        if triple_ttls_ok {
+            return take_hash_entries(elements, 3, true, what);
+        }
+        if elements.len().is_multiple_of(2) {
+            return take_hash_entries(elements, 2, false, what);
+        }
+        return Err(DecodeFailure::malformed(format!(
+            "{what}: element count {} is not a valid hash tuple count",
+            elements.len()
+        )));
+    }
+    take_hash_entries(elements, 2, false, what)
+}
+
+fn set_entries_from_compact(
+    elements: Vec<Vec<u8>>,
+    with_ttl: bool,
+    what: &str,
+) -> Result<Vec<SetEntry>, DecodeFailure> {
+    // Redis 8+ set listpack_ex blobs store (member, ttl) pairs with numeric
+    // ttl elements; accept plain member-only listpacks as a compatibility
+    // fallback while still exposing members deterministically.
+    let has_ttl_pairs = {
+        let (chunks, remainder) = elements.as_chunks::<2>();
+        remainder.is_empty()
+            && chunks
+                .iter()
+                .all(|chunk| parse_compact_ttl(&chunk[1], what).is_ok())
+    };
+    if with_ttl && has_ttl_pairs {
+        let mut entries = Vec::with_capacity(elements.len() / 2);
+        let mut iter = elements.into_iter();
+        while let Some(member) = iter.next() {
+            let Some(ttl_bytes) = iter.next() else {
+                return Err(DecodeFailure::malformed(format!(
+                    "{what}: truncated member/ttl tuple"
+                )));
+            };
+            let ttl = parse_compact_ttl(&ttl_bytes, what)?;
+            entries.push(SetEntry {
+                member,
+                ttl: Some(ttl),
+            });
+        }
+        return Ok(entries);
+    }
+    Ok(elements
+        .into_iter()
+        .map(|member| SetEntry { member, ttl: None })
+        .collect())
+}
+
+fn zset_entries_from_compact(elements: Vec<Vec<u8>>) -> Result<Vec<ZsetEntry>, DecodeFailure> {
+    let mut entries = Vec::with_capacity(elements.len() / 2);
+    let mut iter = elements.into_iter();
+    while let Some(member) = iter.next() {
+        let Some(score_bytes) = iter.next() else {
+            return Err(DecodeFailure::malformed(
+                "zset: odd element count in compact encoding",
+            ));
+        };
+        let score = parse_compact_score(&score_bytes)?;
+        entries.push(ZsetEntry { member, score });
+    }
+    Ok(entries)
+}
+
+fn display_cost(bytes: &[u8]) -> usize {
+    match is_readable_text(bytes) {
+        Some(text) if text.len() <= 4096 => text.len().saturating_add(16),
+        _ => 384,
+    }
+}
+
+struct DisplayBudget {
+    items: Vec<Value>,
+    bytes_used: usize,
+    truncated: bool,
+}
+
+impl DisplayBudget {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            bytes_used: 0,
+            truncated: false,
+        }
+    }
+
+    fn can_push(&self, cost: usize) -> bool {
+        self.items.len() < MAX_DECODED_OUTPUT_ITEMS
+            && self.bytes_used.saturating_add(cost) <= MAX_DECODED_OUTPUT_BYTES
+    }
+
+    fn push_value(&mut self, cost: usize, value: Value) {
+        self.bytes_used = self.bytes_used.saturating_add(cost);
+        self.items.push(value);
+    }
+
+    fn push_display_bytes(&mut self, bytes: &[u8]) -> bool {
+        let cost = display_cost(bytes);
+        if !self.can_push(cost) {
+            self.truncated = true;
+            return false;
+        }
+        let value = display_or_summary(bytes);
+        self.push_value(cost, value);
+        true
+    }
+
+    fn finish(mut self, total: usize) -> (Vec<Value>, bool) {
+        if self.items.len() < total {
+            self.truncated = true;
+        }
+        (self.items, self.truncated)
+    }
+}
+
+fn apply_list_semantics(object: &mut Map<String, Value>, items: &[Vec<u8>]) {
+    let refs: Vec<&[u8]> = items.iter().map(Vec::as_slice).collect();
+    object.insert("decoded".to_string(), Value::Bool(true));
+    object.insert("count".to_string(), Value::from(items.len() as u64));
+    object.insert("digest".to_string(), Value::String(digest_parts(&refs)));
+    let preview: Vec<Value> = items
+        .iter()
+        .take(MAX_PREVIEW_ITEMS)
+        .map(|item| bytes_summary(item))
+        .collect();
+    object.insert("items_preview".to_string(), Value::Array(preview));
+    object.insert(
+        "items_truncated".to_string(),
+        Value::Bool(items.len() > MAX_PREVIEW_ITEMS),
+    );
+    let mut budget = DisplayBudget::new();
+    for item in items {
+        if !budget.push_display_bytes(item) {
+            break;
+        }
+    }
+    let (decoded_items, truncated) = budget.finish(items.len());
+    object.insert("items".to_string(), Value::Array(decoded_items));
+    object.insert("truncated".to_string(), Value::Bool(truncated));
+}
+
+fn apply_hash_semantics(object: &mut Map<String, Value>, mut entries: Vec<HashEntry>) {
+    entries.sort_by(|left, right| {
+        left.field
+            .cmp(&right.field)
+            .then_with(|| left.value.cmp(&right.value))
+            .then_with(|| left.ttl.cmp(&right.ttl))
+    });
+    let count = entries.len();
+    let mut part_refs = Vec::with_capacity(count);
+    for entry in &entries {
+        let mut part = Vec::new();
+        if let Some(ttl) = entry.ttl {
+            part.extend_from_slice(&ttl.to_le_bytes());
+        }
+        part.extend_from_slice(&entry.field);
+        part.push(0);
+        part.extend_from_slice(&entry.value);
+        part_refs.push(part);
+    }
+    let refs: Vec<&[u8]> = part_refs.iter().map(Vec::as_slice).collect();
+    object.insert("decoded".to_string(), Value::Bool(true));
+    object.insert("count".to_string(), Value::from(count as u64));
+    object.insert("digest".to_string(), Value::String(digest_parts(&refs)));
+    let preview: Vec<Value> = entries
+        .iter()
+        .take(MAX_PREVIEW_ITEMS)
+        .map(|entry| {
+            if let Some(ttl) = entry.ttl {
+                json!({
+                    "field": bytes_summary(&entry.field),
+                    "value": bytes_summary(&entry.value),
+                    "ttl": ttl,
+                })
+            } else {
+                json!({
+                    "field": bytes_summary(&entry.field),
+                    "value": bytes_summary(&entry.value),
+                })
+            }
+        })
+        .collect();
+    object.insert("entries_preview".to_string(), Value::Array(preview));
+    object.insert(
+        "entries_truncated".to_string(),
+        Value::Bool(count > MAX_PREVIEW_ITEMS),
+    );
+    let mut budget = DisplayBudget::new();
+    for entry in &entries {
+        let cost = display_cost(&entry.field)
+            .saturating_add(display_cost(&entry.value))
+            .saturating_add(16);
+        if !budget.can_push(cost) {
+            budget.truncated = true;
+            break;
+        }
+        let value = if let Some(ttl) = entry.ttl {
+            json!({
+                "field": display_or_summary(&entry.field),
+                "value": display_or_summary(&entry.value),
+                "ttl": ttl,
+            })
+        } else {
+            json!({
+                "field": display_or_summary(&entry.field),
+                "value": display_or_summary(&entry.value),
+            })
+        };
+        budget.push_value(cost, value);
+    }
+    let (decoded_entries, truncated) = budget.finish(count);
+    object.insert("entries".to_string(), Value::Array(decoded_entries));
+    object.insert("truncated".to_string(), Value::Bool(truncated));
+}
+
+fn apply_set_semantics(object: &mut Map<String, Value>, mut entries: Vec<SetEntry>) {
+    entries.sort_by(|left, right| {
+        left.member
+            .cmp(&right.member)
+            .then_with(|| left.ttl.cmp(&right.ttl))
+    });
+    let count = entries.len();
+    let has_ttls = entries.iter().any(|entry| entry.ttl.is_some());
+    let mut part_refs = Vec::with_capacity(count);
+    for entry in &entries {
+        let mut part = Vec::new();
+        if let Some(ttl) = entry.ttl {
+            part.extend_from_slice(&ttl.to_le_bytes());
+        }
+        part.extend_from_slice(&entry.member);
+        part_refs.push(part);
+    }
+    let refs: Vec<&[u8]> = part_refs.iter().map(Vec::as_slice).collect();
+    object.insert("decoded".to_string(), Value::Bool(true));
+    object.insert("count".to_string(), Value::from(count as u64));
+    object.insert("digest".to_string(), Value::String(digest_parts(&refs)));
+    let preview: Vec<Value> = entries
+        .iter()
+        .take(MAX_PREVIEW_ITEMS)
+        .map(|entry| bytes_summary(&entry.member))
+        .collect();
+    object.insert("members_preview".to_string(), Value::Array(preview));
+    object.insert(
+        "members_truncated".to_string(),
+        Value::Bool(count > MAX_PREVIEW_ITEMS),
+    );
+    let mut budget = DisplayBudget::new();
+    for entry in &entries {
+        if !budget.push_display_bytes(&entry.member) {
+            break;
+        }
+    }
+    let (members, mut truncated) = budget.finish(count);
+    object.insert("members".to_string(), Value::Array(members));
+    if has_ttls {
+        let mut ttl_budget = DisplayBudget::new();
+        for entry in &entries {
+            let cost = display_cost(&entry.member).saturating_add(24);
+            if !ttl_budget.can_push(cost) {
+                ttl_budget.truncated = true;
+                break;
+            }
+            let ttl = entry.ttl.unwrap_or_default();
+            let value = json!({
+                "member": display_or_summary(&entry.member),
+                "ttl": ttl,
+            });
+            ttl_budget.push_value(cost, value);
+        }
+        let (ttl_entries, ttl_truncated) = ttl_budget.finish(count);
+        truncated = truncated || ttl_truncated;
+        object.insert("entries".to_string(), Value::Array(ttl_entries));
+    }
+    object.insert("truncated".to_string(), Value::Bool(truncated));
+}
+
+fn apply_intset_semantics(object: &mut Map<String, Value>, mut ints: Vec<i64>) {
+    ints.sort_unstable();
+    let entries: Vec<SetEntry> = ints
+        .iter()
+        .map(|value| SetEntry {
+            member: value.to_string().into_bytes(),
+            ttl: None,
+        })
+        .collect();
+    apply_set_semantics(object, entries);
+    let mut budget = DisplayBudget::new();
+    for value in &ints {
+        let cost = 24usize;
+        if !budget.can_push(cost) {
+            budget.truncated = true;
+            break;
+        }
+        budget.push_value(cost, Value::from(*value));
+    }
+    let (integers, ints_truncated) = budget.finish(ints.len());
+    let already_truncated = object
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    object.insert("integers".to_string(), Value::Array(integers));
+    object.insert(
+        "truncated".to_string(),
+        Value::Bool(already_truncated || ints_truncated),
+    );
+}
+
+fn apply_zset_semantics(object: &mut Map<String, Value>, mut entries: Vec<ZsetEntry>) {
+    entries.sort_by(|left, right| {
+        left.member
+            .cmp(&right.member)
+            .then_with(|| left.score.cmp(&right.score))
+    });
+    let count = entries.len();
+    let mut part_refs = Vec::with_capacity(count);
+    for entry in &entries {
+        let mut part = Vec::new();
+        part.extend_from_slice(&entry.member);
+        part.push(0);
+        part.extend_from_slice(entry.score.as_bytes());
+        part_refs.push(part);
+    }
+    let refs: Vec<&[u8]> = part_refs.iter().map(Vec::as_slice).collect();
+    object.insert("decoded".to_string(), Value::Bool(true));
+    object.insert("count".to_string(), Value::from(count as u64));
+    object.insert("digest".to_string(), Value::String(digest_parts(&refs)));
+    let preview: Vec<Value> = entries
+        .iter()
+        .take(MAX_PREVIEW_ITEMS)
+        .map(|entry| {
+            json!({
+                "member": bytes_summary(&entry.member),
+                "score": entry.score,
+            })
+        })
+        .collect();
+    object.insert("members_preview".to_string(), Value::Array(preview));
+    object.insert(
+        "members_truncated".to_string(),
+        Value::Bool(count > MAX_PREVIEW_ITEMS),
+    );
+    let mut budget = DisplayBudget::new();
+    for entry in &entries {
+        let cost = display_cost(&entry.member)
+            .saturating_add(entry.score.len())
+            .saturating_add(24);
+        if !budget.can_push(cost) {
+            budget.truncated = true;
+            break;
+        }
+        let value = json!({
+            "member": display_or_summary(&entry.member),
+            "score": entry.score,
+        });
+        budget.push_value(cost, value);
+    }
+    let (members, truncated) = budget.finish(count);
+    object.insert("members".to_string(), Value::Array(members));
+    object.insert("truncated".to_string(), Value::Bool(truncated));
 }
 
 fn compact_blob_summary(rdb_type: u8, blob: &[u8]) -> Value {
@@ -610,6 +1900,66 @@ fn compact_blob_summary(rdb_type: u8, blob: &[u8]) -> Value {
         object.insert("intset_encoding_bits".to_string(), Value::from(encoding));
         object.insert("intset_count".to_string(), Value::from(count));
         object.insert("intset_valid".to_string(), Value::Bool(valid));
+    }
+    let decoded: Result<(), DecodeFailure> = (|| {
+        match rdb_type {
+            9 => {
+                let pairs = decode_zipmap(blob)?;
+                let entries = pairs
+                    .into_iter()
+                    .map(|(field, value)| HashEntry {
+                        field,
+                        value,
+                        ttl: None,
+                    })
+                    .collect();
+                apply_hash_semantics(&mut object, entries);
+            }
+            10 => {
+                let items = decode_ziplist(blob)?;
+                apply_list_semantics(&mut object, &items);
+            }
+            11 => {
+                let ints = decode_intset(blob)?;
+                apply_intset_semantics(&mut object, ints);
+            }
+            12 | 17 => {
+                let elements = if rdb_type == 12 {
+                    decode_ziplist(blob)?
+                } else {
+                    decode_listpack(blob)?
+                };
+                let entries = zset_entries_from_compact(elements)?;
+                apply_zset_semantics(&mut object, entries);
+            }
+            13 | 16 => {
+                let elements = if rdb_type == 13 {
+                    decode_ziplist(blob)?
+                } else {
+                    decode_listpack(blob)?
+                };
+                let entries = hash_entries_from_compact(elements, false, "hash")?;
+                apply_hash_semantics(&mut object, entries);
+            }
+            23 | 25 => {
+                let elements = decode_listpack(blob)?;
+                let entries = hash_entries_from_compact(elements, true, "hash listpack_ex")?;
+                apply_hash_semantics(&mut object, entries);
+            }
+            20 | 34 => {
+                let elements = decode_listpack(blob)?;
+                let entries =
+                    set_entries_from_compact(elements, rdb_type == 34, "set listpack_ex")?;
+                apply_set_semantics(&mut object, entries);
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    if let Err(failure) = decoded {
+        object.insert("decoded".to_string(), Value::Bool(false));
+        object.insert("decode_error".to_string(), Value::String(failure.message));
+        object.insert("truncated".to_string(), Value::Bool(failure.truncated));
     }
     Value::Object(object)
 }
@@ -1087,7 +2437,9 @@ fn parse_key_value(
     let mut value_hash = Sha256::new();
     match value {
         Value::Object(ref map) => {
-            if let Some(Value::String(digest)) = map.get("digest") {
+            if let Some(Value::String(digest)) = map.get("items_digest") {
+                value_hash.update(digest.as_bytes());
+            } else if let Some(Value::String(digest)) = map.get("digest") {
                 value_hash.update(digest.as_bytes());
             } else if let Some(Value::String(digest)) = map.get("sha256") {
                 value_hash.update(digest.as_bytes());
@@ -1310,17 +2662,41 @@ pub fn parse_redis_rdb(bytes: &[u8]) -> Result<Value, String> {
         if rdb.remaining() < 8 {
             return Err("Redis RDB: truncated checksum footer".to_string());
         }
+        let footer_offset = rdb.pos;
         let stored = rdb.read_bytes(8)?;
         let value = u64::from_le_bytes([
             stored[0], stored[1], stored[2], stored[3], stored[4], stored[5], stored[6], stored[7],
         ]);
-        checksum = json!({
-            "present": true,
-            "stored": format!("{value:016x}"),
-            "disabled": value == 0,
-            "validated": false,
-            "note": "CRC64 is recorded but not verified",
-        });
+        let stored_hex = format!("{value:016x}");
+        if value == 0 {
+            checksum = json!({
+                "present": true,
+                "stored": stored_hex,
+                "disabled": true,
+                "validated": false,
+                "computed": Value::Null,
+                "matches": Value::Null,
+            });
+        } else {
+            let checksum_input = bytes
+                .get(..footer_offset)
+                .ok_or_else(|| "Redis RDB: invalid checksum footer offset".to_string())?;
+            let computed = redis_crc64(checksum_input);
+            let computed_hex = format!("{computed:016x}");
+            if computed != value {
+                return Err(format!(
+                    "Redis RDB: checksum mismatch (stored {stored_hex}, computed {computed_hex})"
+                ));
+            }
+            checksum = json!({
+                "present": true,
+                "stored": stored_hex,
+                "disabled": false,
+                "validated": true,
+                "computed": computed_hex,
+                "matches": true,
+            });
+        }
         trailing_bytes = rdb.remaining() as u64;
     }
     let mut databases = Map::new();
