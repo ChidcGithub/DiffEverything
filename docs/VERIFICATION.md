@@ -5,7 +5,7 @@
 - Windows / PowerShell
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
-- Current package/display version: `2.0.0` (Cyprus)
+- Current package/display version: `2.0.1` (Cyprus)
 
 ## Post-2.0.0 Security and Stability Audit (working tree)
 
@@ -114,6 +114,24 @@ cargo test --workspace --all-features --locked                              pass
 cargo test --workspace --locked                                             passed
 cargo test --workspace --locked --no-default-features                       passed
 target/release/diff-everything.exe --bench                                  passed
+```
+
+## 2.0.1 Stable Release Verification
+
+Version metadata is synchronized to `2.0.1` (Cyprus) with release notes in
+`docs/releases/v2.0.1.md`. This stable patch keeps report formats, exit codes
+and CLI semantics compatible while adding packed tree-sitter grammar blobs
+(Windows release binary about 50.36 MiB), the built-in `--bench` runner,
+carried-over parsing fixes and the filesystem/remote/download/FFI security
+hardening documented above.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo test --workspace --all-features --locked                              passed: 1403 tests
+python tools/bump-version.py --check                                         passed: 2.0.1 (Cyprus)
 ```
 
 ## 2.0.0 Stable Release Verification
