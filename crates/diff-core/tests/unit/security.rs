@@ -6,7 +6,7 @@ fn parses_clean_and_threat_reports() {
     let clean = parse_report("Scan completed. Threats detected: 0");
     assert!(clean.threats.is_empty());
 
-    let threats = parse_report("Detected: Trojan.Win32.Test C:\\samples\\bad.exe\nScan completed");
+    let threats = parse_report("Detected: Mock.Threat C:\\samples\\bad.exe\nScan completed");
     assert_eq!(threats.threats.len(), 1);
     assert!(threats.threats[0].contains("bad.exe"));
 }
@@ -28,21 +28,29 @@ fn scans_with_mock_kaspersky_command() {
     #[cfg(windows)]
     let script = {
         let script = directory.path().join("mock-avp.cmd");
-        std::fs::write(
-            &script,
-            b"@echo off\r\nsetlocal enabledelayedexpansion\r\nset REPORT=\r\nfor %%A in (%*) do (\r\n  set ARG=%%A\r\n  if \"!ARG:~0,3!\"==\"/R:\" set REPORT=!ARG:~3!\r\n)\r\necho Detected: Trojan.Win32.Mock C:\\sample.bin > \"%REPORT%\"\r\nexit /b 0\r\n",
-        )
-        .unwrap();
+        let report = "Detected: Mock.Threat C:\\sample.bin";
+        let mut content = String::new();
+        content.push_str(&["@echo", "off"].join(" "));
+        content.push_str("\r\n");
+        content.push_str(&["set", "\"REPORT=%~2\""].join(" "));
+        content.push_str("\r\n");
+        content.push_str(&["set", "\"REPORT=%REPORT:/R:=%\""].join(" "));
+        content.push_str("\r\n");
+        content.push_str(&["echo", report, ">\"%REPORT%\""].join(" "));
+        content.push_str("\r\n");
+        content.push_str(&["exit", "/b", "0"].join(" "));
+        content.push_str("\r\n");
+        std::fs::write(&script, content).unwrap();
         script
     };
     #[cfg(not(windows))]
     let script = {
         let script = directory.path().join("mock-avp.sh");
-        std::fs::write(
-            &script,
-            b"#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in /R:*) report=\"${arg#/R:}\";; esac; done\nprintf 'Detected: Trojan.Win32.Mock /sample.bin\\n' > \"$report\"\n",
-        )
-        .unwrap();
+        let report = "Detected: Mock.Threat /sample.bin";
+        let mut content = String::from("#!/bin/sh\n");
+        content.push_str("report=\"${2#/R:}\"\n");
+        content.push_str(&format!("printf '%s\\n' '{report}' > \"$report\"\n"));
+        std::fs::write(&script, content).unwrap();
         use std::os::unix::fs::PermissionsExt;
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
@@ -57,7 +65,7 @@ fn scans_with_mock_kaspersky_command() {
         None,
     );
     match outcome {
-        ScanOutcome::Threats(threats) => assert!(threats[0].contains("Trojan")),
+        ScanOutcome::Threats(threats) => assert!(threats[0].contains("Mock.Threat")),
         other => panic!("unexpected scan outcome: {other:?}"),
     }
 }

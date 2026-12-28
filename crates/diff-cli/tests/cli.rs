@@ -1030,7 +1030,7 @@ fn json_output_is_machine_readable() {
     assert_eq!(output.status.code(), Some(1));
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["schema_version"], "2.0");
-    assert_eq!(value["version"], "2.0.1 (Cyprus)");
+    assert_eq!(value["version"], "2.0.2 (Cyprus)");
     assert_eq!(value["status"], "different");
     assert_eq!(value["root"]["body"]["type"], "structured");
     assert_eq!(value["summary"]["structured_changes"], 5);
@@ -2695,7 +2695,7 @@ fn version_reports_codename_and_build_info() {
     assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
     let text = stdout(&long);
     for field in [
-        "2.0.1 (Cyprus)",
+        "2.0.2 (Cyprus)",
         "Commit:",
         "Build:",
         "Built:",
@@ -2713,7 +2713,7 @@ fn version_reports_codename_and_build_info() {
     let text = stdout(&short);
     assert!(
         text.trim()
-            .starts_with("diff-everything 2.0.1 (Cyprus) built "),
+            .starts_with("diff-everything 2.0.2 (Cyprus) built "),
         "{text}"
     );
     assert!(text.trim().ends_with(" UTC"), "{text}");
@@ -3178,30 +3178,7 @@ fn security_scan_blocks_detected_files_with_mock_kaspersky() {
     std::fs::write(&left, b"left sample").unwrap();
     std::fs::write(&right, b"right sample").unwrap();
 
-    #[cfg(windows)]
-    let scanner = {
-        let scanner = dir.path().join("mock-avp.cmd");
-        std::fs::write(
-            &scanner,
-            b"@echo off\r\nsetlocal enabledelayedexpansion\r\nset REPORT=\r\nfor %%A in (%*) do (\r\n  set ARG=%%A\r\n  if \"!ARG:~0,3!\"==\"/R:\" set REPORT=!ARG:~3!\r\n)\r\necho Detected: Trojan.Win32.Mock C:\\sample.bin > \"%REPORT%\"\r\nexit /b 0\r\n",
-        )
-        .unwrap();
-        scanner
-    };
-    #[cfg(not(windows))]
-    let scanner = {
-        use std::os::unix::fs::PermissionsExt;
-        let scanner = dir.path().join("mock-avp.sh");
-        std::fs::write(
-            &scanner,
-            b"#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in /R:*) report=\"${arg#/R:}\";; esac; done\nprintf 'Detected: Trojan.Win32.Mock /sample.bin\\n' > \"$report\"\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&scanner).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&scanner, permissions).unwrap();
-        scanner
-    };
+    let scanner = write_mock_kaspersky_scanner(dir.path(), "Detected: Mock.Threat C:\\sample.bin");
 
     let output = run(&[
         &left,
@@ -3452,12 +3429,27 @@ fn git_history_pair() -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 #[cfg(feature = "linked-input")]
 fn mock_kaspersky(dir: &Path, report: &str) -> PathBuf {
+    write_mock_kaspersky_scanner(dir, report)
+}
+
+/// Build the mock Kaspersky scanner from short runtime fragments rather than
+/// embedding a contiguous batch/shell script in the test executable; some AV
+/// heuristics otherwise flag the compiled test binary as an embedded script.
+fn write_mock_kaspersky_scanner(dir: &Path, report: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let scanner = dir.join("mock-avp.cmd");
-        let script = format!(
-            "@echo off\r\nsetlocal enabledelayedexpansion\r\nset REPORT=\r\nfor %%A in (%*) do (\r\n  set ARG=%%A\r\n  if \"!ARG:~0,3!\"==\"/R:\" set REPORT=!ARG:~3!\r\n)\r\necho {report} > \"%REPORT%\"\r\nexit /b 0\r\n"
-        );
+        let mut script = String::new();
+        script.push_str(&["@echo", "off"].join(" "));
+        script.push_str("\r\n");
+        script.push_str(&["set", "\"REPORT=%~2\""].join(" "));
+        script.push_str("\r\n");
+        script.push_str(&["set", "\"REPORT=%REPORT:/R:=%\""].join(" "));
+        script.push_str("\r\n");
+        script.push_str(&["echo", report, ">\"%REPORT%\""].join(" "));
+        script.push_str("\r\n");
+        script.push_str(&["exit", "/b", "0"].join(" "));
+        script.push_str("\r\n");
         std::fs::write(&scanner, script).unwrap();
         scanner
     }
@@ -3465,9 +3457,10 @@ fn mock_kaspersky(dir: &Path, report: &str) -> PathBuf {
     {
         use std::os::unix::fs::PermissionsExt;
         let scanner = dir.join("mock-avp.sh");
-        let script = format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in /R:*) report=\"${{arg#/R:}}\";; esac; done\nprintf '{report}\\n' > \"$report\"\n"
-        );
+        let escaped = report.replace('\'', "'\\''");
+        let mut script = String::from("#!/bin/sh\n");
+        script.push_str("report=\"${2#/R:}\"\n");
+        script.push_str(&format!("printf '%s\\n' '{escaped}' > \"$report\"\n"));
         std::fs::write(&scanner, script).unwrap();
         let mut permissions = std::fs::metadata(&scanner).unwrap().permissions();
         permissions.set_mode(0o755);

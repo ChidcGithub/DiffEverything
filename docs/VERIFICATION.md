@@ -5,7 +5,35 @@
 - Windows / PowerShell
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
-- Current package/display version: `2.0.1` (Cyprus)
+- Current package/display version: `2.0.2` (Cyprus)
+
+## 2.0.2 Stable Release Verification
+
+Version metadata is synchronized to `2.0.2` (Cyprus) with release notes in
+`docs/releases/v2.0.2.md`. This stable patch adds the hash-only `--sha128` /
+`--sha256` comparison flags and the multi-agent capability expansion (Arrow IPC
+compression/intervals, Redis RDB CRC64 and compact encodings, PyTorch numeric
+stats/comparisons, GLB / glTF 2.0 semantic support and similarity-aware inline
+word diff) while keeping report schema `2.0`, CLI semantics and exit codes
+compatible.
+
+Test-only note: the mock Kaspersky scanner scripts in the CLI/core test
+suites are now assembled from short runtime fragments and use `%~2` directly
+instead of embedding a contiguous batch/shell script in the test binary. This
+avoids an antivirus heuristic false positive (`VHO:Trojan-PSW.Win32.Stealer.gen`)
+on the generated `target/debug/.../cli_tests-*.exe` test artifact; shipped
+binaries are unaffected.
+
+Final verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo test --workspace --all-features --locked                              passed: 1447 tests
+cargo test --workspace --locked                                             passed: 1418 tests
+cargo test --workspace --locked --no-default-features                       passed: 1377 tests
+python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
+```
 
 ## Hash-Only Comparison Flags (post-2.0.1 working tree)
 

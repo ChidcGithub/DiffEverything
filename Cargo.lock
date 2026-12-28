@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "diff-cli"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "diff-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -1411,11 +1411,11 @@ dependencies = [
 
 [[package]]
 name = "diff-engine"
-version = "2.0.1"
+version = "2.0.2"
 
 [[package]]
 name = "diff-packed-syntax"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "cc",
  "flate2",
