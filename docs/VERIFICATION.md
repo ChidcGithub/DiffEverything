@@ -55,6 +55,7 @@ cargo clippy --workspace --all-targets --no-default-features --locked -- -D warn
 cargo test --workspace --all-features --locked                              passed: 1403 tests
 cargo test --workspace --locked                                             passed: 1374 tests
 cargo test --workspace --locked --no-default-features                       passed: 1333 tests
+cargo build --release --locked -p diff-cli --all-features                   passed
 python tools/bump-version.py --check                                         passed: 2.0.0 (Cyprus)
 ```
 
