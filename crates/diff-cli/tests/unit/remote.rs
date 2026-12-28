@@ -19,12 +19,23 @@ fn rejects_unsafe_remote_file_names() {
     assert!(!safe_remote_name("../../escape"));
     assert!(!safe_remote_name("..\\escape"));
     assert!(!safe_remote_name("dir/file"));
+    assert!(!safe_remote_name("CON"));
+    assert!(!safe_remote_name("nul.txt"));
+    assert!(!safe_remote_name("COM1.log"));
+    assert!(!safe_remote_name("trailing."));
+    assert!(!safe_remote_name("trailing "));
+    assert!(!safe_remote_name("bad:name"));
+    assert!(!safe_remote_name("line\nbreak"));
+    assert!(safe_remote_name("console.txt"));
+    assert!(safe_remote_name("COM10.log"));
 }
 
 #[test]
 fn file_name_uses_url_path() {
     let spec = RemoteSpec::parse("https://example.com/files/old%20file.txt").unwrap();
     assert_eq!(spec.file_name(), "old_20file.txt");
+    let reserved = RemoteSpec::parse("https://example.com/files/NUL").unwrap();
+    assert_eq!(reserved.file_name(), "remote.bin");
 }
 
 #[test]

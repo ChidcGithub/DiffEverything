@@ -6,6 +6,8 @@ use diff_core::model::{
 };
 use diff_core::progress::ProgressHandle;
 use serde_json::{Map, Value, json};
+#[cfg(all(windows, feature = "linked-input"))]
+use sha2::{Digest, Sha256};
 use std::fs;
 #[cfg(feature = "linked-input")]
 use std::io::{IsTerminal, Read as _, Write as _};
@@ -18,6 +20,8 @@ use url::Url;
 const ARIA2_ZST: &[u8] = include_bytes!("../assets/aria2c.exe.zst");
 #[cfg(all(windows, feature = "linked-input"))]
 const ARIA2_SIZE: u64 = 5_649_408;
+#[cfg(all(windows, feature = "linked-input"))]
+const ARIA2_SHA256: &str = "be2099c214f63a3cb4954b09a0becd6e2e34660b886d4c898d260febfe9d70c2";
 #[cfg(all(windows, feature = "linked-input"))]
 const ARIA2_VERSION: &str = "1.37.0";
 #[cfg(feature = "linked-input")]
@@ -118,10 +122,14 @@ pub fn resolve_http_input(
     temp_dir: &Path,
     config: DownloadConfig<'_>,
 ) -> Result<PathBuf> {
-    // Give each link its own directory so two URLs with the same final path
-    // segment cannot overwrite each other in the shared temp directory.
-    let root = temp_dir.join(format!("link-{:016x}", unique_suffix(spec)));
-    fs::create_dir_all(&root)?;
+    // Give every resolution its own random directory so links with the same
+    // final path segment (or the same URL used for both sides) cannot share or
+    // overwrite a file in the shared temporary directory.
+    let root = tempfile::Builder::new()
+        .prefix("link-")
+        .tempdir_in(temp_dir)
+        .context("could not create temporary directory for HTTP input")?
+        .keep();
     let destination = root.join(file_name(spec));
     download_http(spec, &destination, config)?;
     Ok(destination)
@@ -136,15 +144,12 @@ pub fn resolve_repository(
     if Path::new(spec).is_dir() {
         return prepare_repository(spec, temp_dir, progress, timeout);
     }
-    let destination = temp_dir.join(format!("repo-{:016x}", unique_suffix(spec)));
+    let destination = tempfile::Builder::new()
+        .prefix("repo-")
+        .tempdir_in(temp_dir)
+        .context("could not create temporary directory for Git repository")?
+        .keep();
     prepare_repository(spec, &destination, progress, timeout)
-}
-
-fn unique_suffix(spec: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    spec.hash(&mut hasher);
-    hasher.finish()
 }
 
 #[cfg(feature = "linked-input")]
@@ -162,7 +167,7 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
             display_size(total)
         );
     }
-    check_size_limit(total, config.yes)?;
+    let allow_large = check_size_limit(total, config.yes)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -181,7 +186,7 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
             .unwrap_or_else(|| "download.bin".to_string());
         config.progress.add_total(1);
         config.progress.set_message(&format!("Downloading {name}"));
-        let mut command = Command::new(&aria2);
+        let mut command = Command::new(&aria2.path);
         command
             .arg("--allow-overwrite=true")
             .arg("--auto-file-renaming=false")
@@ -218,9 +223,13 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
             destination,
             &name,
             "Downloading",
-            (!config.yes).then_some(LARGE_FILE_BYTES),
+            (!allow_large).then_some(LARGE_FILE_BYTES),
         ) {
             Ok(status) if status.success() && destination.is_file() => {
+                // `run_with_progress` polls while aria2 is running; a fast
+                // transfer can finish between polls, so enforce the limit
+                // again on the completed file before accepting it.
+                enforce_downloaded_size(destination, allow_large)?;
                 warn_if_actual_large(destination, &clean_url, total);
                 config.progress.inc(&format!("Downloaded {name}"));
                 return Ok(());
@@ -240,15 +249,29 @@ pub fn download_http(spec: &str, destination: &Path, config: DownloadConfig<'_>)
         authorization.as_deref(),
         config.timeout,
         config.progress,
-        config.yes,
+        allow_large,
     ) {
         let _ = fs::remove_file(destination);
         return Err(error);
     }
+    enforce_downloaded_size(destination, allow_large)?;
     warn_if_actual_large(destination, &clean_url, total);
     config
         .progress
         .inc(&format!("Downloaded {}", destination.display()));
+    Ok(())
+}
+
+#[cfg(feature = "linked-input")]
+fn enforce_downloaded_size(destination: &Path, allow_large: bool) -> Result<()> {
+    if allow_large {
+        return Ok(());
+    }
+    let metadata = fs::metadata(destination)?;
+    if metadata.len() > LARGE_FILE_BYTES {
+        let _ = fs::remove_file(destination);
+        anyhow::bail!("download exceeds 100 MiB; rerun with -y to allow it");
+    }
     Ok(())
 }
 
@@ -273,12 +296,13 @@ fn display_size(bytes: u64) -> String {
 }
 
 #[cfg(feature = "linked-input")]
-fn check_size_limit(total: Option<u64>, yes: bool) -> Result<()> {
+/// Returns whether downloads larger than the 100 MiB guard are allowed.
+fn check_size_limit(total: Option<u64>, yes: bool) -> Result<bool> {
     let Some(total) = total else {
-        return Ok(());
+        return Ok(yes);
     };
     if total <= LARGE_FILE_BYTES || yes {
-        return Ok(());
+        return Ok(yes);
     }
     if !std::io::stdin().is_terminal() {
         anyhow::bail!("download exceeds 100 MiB; rerun with -y to allow it");
@@ -288,7 +312,7 @@ fn check_size_limit(total: Option<u64>, yes: bool) -> Result<()> {
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        Ok(())
+        Ok(true)
     } else {
         anyhow::bail!("download skipped by user")
     }
@@ -427,41 +451,57 @@ fn credentials(
 }
 
 #[cfg(feature = "linked-input")]
-fn aria2_executable(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+struct Aria2Executable {
+    path: PathBuf,
+    /// Keeps the private extraction directory alive while the child runs.
+    _directory: Option<tempfile::TempDir>,
+}
+
+#[cfg(feature = "linked-input")]
+fn aria2_executable(explicit: Option<&Path>) -> Result<Option<Aria2Executable>> {
     if let Some(path) = explicit {
         if !path.is_file() {
             anyhow::bail!("aria2 executable not found at {}", path.display());
         }
-        return Ok(Some(path.to_path_buf()));
+        return Ok(Some(Aria2Executable {
+            path: path.to_path_buf(),
+            _directory: None,
+        }));
     }
     #[cfg(windows)]
     {
-        let directory = std::env::temp_dir().join("diff-everything-tools");
-        fs::create_dir_all(&directory)?;
-        // A per-process name avoids a sharing race when several comparisons
-        // start at the same time and extract the embedded binary.
-        let path = directory.join(format!("aria2c-{ARIA2_VERSION}-{}.exe", std::process::id()));
-        if !path.is_file()
-            || fs::metadata(&path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0)
-                != ARIA2_SIZE
-        {
-            let bytes = zstd::stream::decode_all(ARIA2_ZST)
-                .context("failed to decompress the embedded aria2 binary")?;
-            if bytes.len() as u64 != ARIA2_SIZE {
-                anyhow::bail!(
-                    "embedded aria2 size mismatch: expected {ARIA2_SIZE} bytes, got {}",
-                    bytes.len()
-                );
-            }
-            fs::write(&path, bytes)?;
+        // Extract into a fresh private directory on every invocation instead
+        // of reusing a predictable per-PID file in the shared temp directory,
+        // and verify the decompressed payload before executing it.
+        let directory = tempfile::Builder::new()
+            .prefix(&format!("diff-everything-aria2-{ARIA2_VERSION}-"))
+            .tempdir()
+            .context("failed to create aria2 temporary directory")?;
+        let path = directory.path().join("aria2c.exe");
+        let bytes = zstd::stream::decode_all(ARIA2_ZST)
+            .context("failed to decompress the embedded aria2 binary")?;
+        if bytes.len() as u64 != ARIA2_SIZE {
+            anyhow::bail!(
+                "embedded aria2 size mismatch: expected {ARIA2_SIZE} bytes, got {}",
+                bytes.len()
+            );
         }
-        Ok(Some(path))
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if digest != ARIA2_SHA256 {
+            anyhow::bail!("embedded aria2 SHA-256 mismatch: got {digest}");
+        }
+        fs::write(&path, bytes)?;
+        Ok(Some(Aria2Executable {
+            path,
+            _directory: Some(directory),
+        }))
     }
     #[cfg(not(windows))]
     {
-        Ok(find_on_path("aria2c"))
+        Ok(find_on_path("aria2c").map(|path| Aria2Executable {
+            path,
+            _directory: None,
+        }))
     }
 }
 

@@ -7,6 +7,57 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.0` (Cyprus)
 
+## Post-2.0.0 Security and Stability Audit (working tree)
+
+A focused audit covered filesystem mutation, extraction paths, remote inputs,
+external download tools, FFI grammar loading and patch decoding:
+
+- **Path and link safety**: directory sync, folder merge and folder patch keys
+  are now derived from path components instead of lossy string replacement,
+  rejecting non-UTF-8 names and literal backslash characters. This closes a
+  Unix traversal where a file named `..\escape` became a `../escape` merge
+  target. Sync and backup copies replace an existing destination file instead
+  of writing through a pre-existing hard link. Folder merge rejects a
+  symbolic-link output directory.
+- **Pure Rust HDIFF19 directory patches**: applying a patch now rejects an
+  output path overlapping the old directory, caps declared old/new/same-file
+  streams at 1 GiB, rejects symbolic links and canonical escapes in every old
+  source path, reads source files through bounded readers, and re-verifies the
+  same-file stream while writing.
+- **Remote and downloaded inputs**: each HTTP/remote/repository resolution now
+  uses its own random temporary directory (fixing shared-destination and
+  same-URL collisions). Remote file/directory names reject control characters,
+  separators, Windows device names and trailing dot/space aliases. WebDAV
+  PROPFIND bodies are capped at 8 MiB, and WebDAV, SMB and SFTP directory
+  traversals share a 100,000-entry cap.
+- **Embedded aria2 downloader**: the embedded executable is decompressed into
+  a fresh private temporary directory on every invocation and its size and
+  SHA-256 are verified before execution instead of trusting a predictable
+  per-PID cache file. The 100 MiB guard is enforced again after aria2 exits
+  (covering fast transfers between progress polls), and an interactive
+  confirmation now actually allows the large download for the rest of that
+  transfer.
+- **Packed grammar FFI boundary**: the C runtime now checks every section
+  copy and string-table count, frees all partial allocations on malformed
+  input, and the Rust loader caps zlib decompression at 64 MiB.
+
+Regression coverage includes Unix backslash traversal names, destination and
+backup hard-link preservation, nested/equal HDIFF19 output rejection, symlink
+source rejection, hostile remote names, embedded aria2 hash extraction and
+effective large-download confirmation.
+
+Verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings passed
+cargo test --workspace --all-features --locked                              passed: 1403 tests
+cargo test --workspace --locked                                             passed: 1374 tests
+cargo test --workspace --locked --no-default-features                       passed: 1333 tests
+python tools/bump-version.py --check                                         passed: 2.0.0 (Cyprus)
+```
+
 ## Packed Tree-sitter Grammar Data (post-2.0.0 working tree)
 
 Replaced raw tree-sitter grammar static tables with feature-gated zlib blobs
@@ -70,7 +121,9 @@ Version metadata is synchronized to `2.0.0` (Cyprus) with release notes in
 `docs/releases/v2.0.0.md`. The stable release includes the experimental
 `diff-engine` crate and adaptive dispatch, ordinary-file diff performance
 improvements, existing-format parser depth extensions, and the carried-over
-2.0 feature batches.
+2.0 feature batches. The re-triggered `v2.0.0` workflow run `52085315376`
+completed successfully and published the full, standard and minimal archives
+for Windows, Linux and macOS together with SBOMs and `SHA256SUMS`.
 
 Final verification (Windows x86_64, Rust 1.100.1):
 

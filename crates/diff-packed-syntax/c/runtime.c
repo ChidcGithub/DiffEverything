@@ -32,27 +32,44 @@ static int take_section(Reader *reader, const unsigned char **out, size_t *out_l
   return 1;
 }
 
-static void *copy_section(Reader *reader, size_t *out_len) {
+static int copy_section(Reader *reader, void **out, size_t *out_len) {
   const unsigned char *src = NULL;
   size_t len = 0;
   if (!take_section(reader, &src, &len)) {
-    return NULL;
+    return 0;
   }
   *out_len = len;
   if (len == 0) {
-    return NULL;
+    *out = NULL;
+    return 1;
   }
   void *dst = malloc(len);
   if (!dst) {
-    return NULL;
+    return 0;
   }
   memcpy(dst, src, len);
-  return dst;
+  *out = dst;
+  return 1;
+}
+
+static void free_string_table(char **items, uint32_t count) {
+  if (!items) {
+    return;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    free(items[i]);
+  }
+  free(items);
 }
 
 static int read_string_table(Reader *reader, char ***out_items, uint32_t *out_count) {
   uint32_t count = 0;
-  if (!read_u32(reader, &count) || (size_t)count > reader->len) {
+  if (!read_u32(reader, &count)) {
+    return 0;
+  }
+  // Every entry needs at least its 4-byte length code. Reject impossible
+  // counts before allocating the pointer table.
+  if ((size_t)count > (reader->len - reader->pos) / 4) {
     return 0;
   }
   char **items = count ? (char **)calloc((size_t)count, sizeof(char *)) : NULL;
@@ -62,7 +79,7 @@ static int read_string_table(Reader *reader, char ***out_items, uint32_t *out_co
   for (uint32_t i = 0; i < count; i++) {
     uint32_t code = 0;
     if (!read_u32(reader, &code)) {
-      return 0;
+      goto fail;
     }
     if (code == 0) {
       items[i] = NULL;
@@ -70,11 +87,11 @@ static int read_string_table(Reader *reader, char ***out_items, uint32_t *out_co
     }
     size_t len = (size_t)code - 1;
     if (len > reader->len - reader->pos) {
-      return 0;
+      goto fail;
     }
     char *text = (char *)malloc(len + 1);
     if (!text) {
-      return 0;
+      goto fail;
     }
     memcpy(text, reader->data + reader->pos, len);
     text[len] = '\0';
@@ -84,6 +101,10 @@ static int read_string_table(Reader *reader, char ***out_items, uint32_t *out_co
   *out_items = items;
   *out_count = count;
   return 1;
+
+fail:
+  free_string_table(items, count);
+  return 0;
 }
 
 const TSLanguage *de_language_build(
@@ -104,58 +125,83 @@ const TSLanguage *de_language_build(
     return NULL;
   }
 
-  size_t lens[21];
-  memset(lens, 0, sizeof(lens));
-
-  void *parse_table = copy_section(&reader, &lens[0]);
-  void *small_parse_table = copy_section(&reader, &lens[1]);
-  void *small_parse_table_map = copy_section(&reader, &lens[2]);
-  void *parse_actions = copy_section(&reader, &lens[3]);
+  void *parse_table = NULL;
+  void *small_parse_table = NULL;
+  void *small_parse_table_map = NULL;
+  void *parse_actions = NULL;
   char **symbol_names = NULL;
   uint32_t symbol_name_count = 0;
-  if (!read_string_table(&reader, &symbol_names, &symbol_name_count)) {
-    return NULL;
-  }
   char **field_names = NULL;
   uint32_t field_name_count = 0;
-  if (!read_string_table(&reader, &field_names, &field_name_count)) {
-    return NULL;
+  void *field_map_slices = NULL;
+  void *field_map_entries = NULL;
+  void *symbol_metadata = NULL;
+  void *public_symbol_map = NULL;
+  void *alias_map = NULL;
+  void *alias_sequences = NULL;
+  void *lex_modes = NULL;
+  void *primary_state_ids = NULL;
+  char *name = NULL;
+  void *reserved_words = NULL;
+  void *supertype_symbols = NULL;
+  void *supertype_map_slices = NULL;
+  void *supertype_map_entries = NULL;
+  void *external_scanner_states = NULL;
+  void *external_scanner_symbol_map = NULL;
+  TSLanguage *language = NULL;
+  size_t section_len = 0;
+
+  if (!copy_section(&reader, &parse_table, &section_len) ||
+      !copy_section(&reader, &small_parse_table, &section_len) ||
+      !copy_section(&reader, &small_parse_table_map, &section_len) ||
+      !copy_section(&reader, &parse_actions, &section_len)) {
+    goto fail;
   }
-  void *field_map_slices = copy_section(&reader, &lens[6]);
-  void *field_map_entries = copy_section(&reader, &lens[7]);
-  void *symbol_metadata = copy_section(&reader, &lens[8]);
-  void *public_symbol_map = copy_section(&reader, &lens[9]);
-  void *alias_map = copy_section(&reader, &lens[10]);
-  void *alias_sequences = copy_section(&reader, &lens[11]);
-  void *lex_modes = copy_section(&reader, &lens[12]);
-  void *primary_state_ids = copy_section(&reader, &lens[13]);
+  if (!read_string_table(&reader, &symbol_names, &symbol_name_count)) {
+    goto fail;
+  }
+  if (!read_string_table(&reader, &field_names, &field_name_count)) {
+    goto fail;
+  }
+  if (!copy_section(&reader, &field_map_slices, &section_len) ||
+      !copy_section(&reader, &field_map_entries, &section_len) ||
+      !copy_section(&reader, &symbol_metadata, &section_len) ||
+      !copy_section(&reader, &public_symbol_map, &section_len) ||
+      !copy_section(&reader, &alias_map, &section_len) ||
+      !copy_section(&reader, &alias_sequences, &section_len) ||
+      !copy_section(&reader, &lex_modes, &section_len) ||
+      !copy_section(&reader, &primary_state_ids, &section_len)) {
+    goto fail;
+  }
 
   const unsigned char *name_src = NULL;
   size_t name_len = 0;
-  if (!take_section(&reader, &name_src, &name_len)) {
-    return NULL;
+  if (!take_section(&reader, &name_src, &name_len) || name_len == SIZE_MAX) {
+    goto fail;
   }
-  char *name = (char *)malloc(name_len + 1);
+  name = (char *)malloc(name_len + 1);
   if (!name) {
-    return NULL;
+    goto fail;
   }
   memcpy(name, name_src, name_len);
   name[name_len] = '\0';
 
-  void *reserved_words = copy_section(&reader, &lens[15]);
-  void *supertype_symbols = copy_section(&reader, &lens[16]);
-  void *supertype_map_slices = copy_section(&reader, &lens[17]);
-  void *supertype_map_entries = copy_section(&reader, &lens[18]);
-  void *external_scanner_states = copy_section(&reader, &lens[19]);
-  void *external_scanner_symbol_map = copy_section(&reader, &lens[20]);
-
-  if (reader.pos != reader.len) {
-    return NULL;
+  if (!copy_section(&reader, &reserved_words, &section_len) ||
+      !copy_section(&reader, &supertype_symbols, &section_len) ||
+      !copy_section(&reader, &supertype_map_slices, &section_len) ||
+      !copy_section(&reader, &supertype_map_entries, &section_len) ||
+      !copy_section(&reader, &external_scanner_states, &section_len) ||
+      !copy_section(&reader, &external_scanner_symbol_map, &section_len)) {
+    goto fail;
   }
 
-  TSLanguage *language = (TSLanguage *)calloc(1, sizeof(TSLanguage));
+  if (reader.pos != reader.len) {
+    goto fail;
+  }
+
+  language = (TSLanguage *)calloc(1, sizeof(TSLanguage));
   if (!language) {
-    return NULL;
+    goto fail;
   }
   language->abi_version = header[1];
   language->symbol_count = header[2];
@@ -205,6 +251,31 @@ const TSLanguage *de_language_build(
   /* Silence unused-variable diagnostics for counts kept for debugging. */
   (void)symbol_name_count;
   (void)field_name_count;
-  (void)lens;
+  (void)section_len;
   return language;
+
+fail:
+  free(language);
+  free(name);
+  free(parse_table);
+  free(small_parse_table);
+  free(small_parse_table_map);
+  free(parse_actions);
+  free_string_table(symbol_names, symbol_name_count);
+  free_string_table(field_names, field_name_count);
+  free(field_map_slices);
+  free(field_map_entries);
+  free(symbol_metadata);
+  free(public_symbol_map);
+  free(alias_map);
+  free(alias_sequences);
+  free(lex_modes);
+  free(primary_state_ids);
+  free(reserved_words);
+  free(supertype_symbols);
+  free(supertype_map_slices);
+  free(supertype_map_entries);
+  free(external_scanner_states);
+  free(external_scanner_symbol_map);
+  return NULL;
 }

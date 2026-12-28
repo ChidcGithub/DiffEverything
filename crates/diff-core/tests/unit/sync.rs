@@ -234,6 +234,43 @@ fn sync_refuses_to_write_through_destination_symlinks() {
 }
 
 #[test]
+fn apply_sync_breaks_destination_hard_links_instead_of_overwriting_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    let backup = dir.path().join("backup");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    write_tree(&left, "a.txt", b"new");
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"victim").unwrap();
+    if fs::hard_link(&outside, right.join("a.txt")).is_err() {
+        return;
+    }
+
+    let plan = plan_sync(&left, &right, SyncMode::LeftToRight, &[], 1000).unwrap();
+    apply_sync(&plan, Some(&backup)).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"victim");
+    assert_eq!(fs::read(right.join("a.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(backup.join("a.txt")).unwrap(), b"victim");
+    assert_eq!(fs::read(&outside).unwrap(), b"victim");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_rejects_backslash_traversal_file_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    write_tree(&left, "..\\escape.txt", b"payload");
+    let error = plan_sync(&left, &right, SyncMode::LeftToRight, &[], 1000).unwrap_err();
+    assert!(error.to_string().contains("separator"), "{error}");
+    assert!(!dir.path().join("escape.txt").exists());
+}
+
+#[test]
 fn merge_text_keeps_conflict_markers_on_their_own_lines() {
     let result = crate::merge::merge_text(
         b"This is line 1.\nThis is line 2.",
@@ -334,6 +371,26 @@ fn folder_merge_rejects_output_inside_source_without_creating_it() {
     assert!(error.to_string().contains("must not be inside"), "{error}");
     assert!(!ours.join("nested").exists());
     assert!(!output.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_merge_rejects_backslash_traversal_file_names() {
+    use crate::folder_merge::merge_folders;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let ours = dir.path().join("ours");
+    let theirs = dir.path().join("theirs");
+    let output = dir.path().join("merged");
+    for root in [&base, &ours, &theirs] {
+        fs::create_dir_all(root).unwrap();
+    }
+    write_tree(&ours, "..\\escape.txt", b"payload");
+    let outside = dir.path().join("escape.txt");
+    let error = merge_folders(&ours, &theirs, &base, &output, &[], 1000).unwrap_err();
+    assert!(error.to_string().contains("separator"), "{error}");
+    assert!(!outside.exists());
 }
 
 #[test]

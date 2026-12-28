@@ -248,7 +248,7 @@ pub fn apply_sync(plan: &SyncPlan, backup_dir: Option<&Path>) -> Result<SyncStat
                     backup_file(to, backup_root, relative)?;
                     stats.backed_up += 1;
                 }
-                fs::copy(from, to)?;
+                replace_with_copy(from, to)?;
                 stats.copied += 1;
             }
         }
@@ -289,7 +289,7 @@ pub(crate) fn collect_files(
             .path()
             .strip_prefix(root)
             .map_err(|error| DiffError::Invalid(format!("strip prefix: {error}")))?;
-        let key = relative.to_string_lossy().replace('\\', "/");
+        let key = relative_key(relative)?;
         if is_excluded(excludes, &key) {
             continue;
         }
@@ -301,6 +301,43 @@ pub(crate) fn collect_files(
         files.insert(key, entry.path().to_path_buf());
     }
     Ok(files)
+}
+
+/// Convert a walked relative path into a portable `/`-separated key.
+///
+/// Deriving the key from path components (instead of replacing backslashes
+/// in a lossy string) prevents a literal backslash in a Unix file name from
+/// turning into a path separator or a `..` traversal component.
+pub(crate) fn relative_key(relative: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(DiffError::Invalid(format!(
+                "unsafe path component in relative path: {}",
+                relative.display()
+            )));
+        };
+        let text = name.to_str().ok_or_else(|| {
+            DiffError::Invalid(format!(
+                "file name is not valid UTF-8: {}",
+                relative.display()
+            ))
+        })?;
+        if text.contains(['/', '\\']) {
+            return Err(DiffError::Invalid(format!(
+                "unsupported separator character in file name: {}",
+                relative.display()
+            )));
+        }
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        return Err(DiffError::Invalid(format!(
+            "empty relative path: {}",
+            relative.display()
+        )));
+    }
+    Ok(parts.join("/"))
 }
 
 fn is_excluded(excludes: &GlobSet, key: &str) -> bool {
@@ -463,7 +500,30 @@ fn backup_file(path: &Path, backup_dir: &Path, relative: &str) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(path, target)?;
+    replace_with_copy(path, &target)?;
+    Ok(())
+}
+
+/// Copy over a destination without writing through a pre-existing file.
+///
+/// Removing the destination first breaks hard links to unrelated files and
+/// avoids truncating a file reached through a directory-entry race; the
+/// preflight checks still reject symbolic links.
+pub(crate) fn replace_with_copy(from: &Path, to: &Path) -> Result<()> {
+    match fs::symlink_metadata(to) {
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(DiffError::Invalid(format!(
+                "destination is a directory: {}",
+                to.display()
+            )));
+        }
+        Ok(_) => {
+            fs::remove_file(to)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::copy(from, to)?;
     Ok(())
 }
 

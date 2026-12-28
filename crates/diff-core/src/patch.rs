@@ -1,5 +1,5 @@
 use crate::error::{DiffError, Result};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const MAX_HDIFF_SIZE: usize = 1024 * 1024 * 1024;
@@ -469,7 +469,8 @@ fn collect_tree_entries(root: &Path) -> Result<Vec<(String, Option<PathBuf>)>> {
             .path()
             .strip_prefix(root)
             .map_err(|error| DiffError::Invalid(error.to_string()))?;
-        let mut name = relative.to_string_lossy().replace('\\', "/");
+        let mut name = crate::sync::relative_key(relative)
+            .map_err(|error| DiffError::Invalid(format!("{}: {error}", entry.path().display())))?;
         if entry.file_type().is_dir() {
             name.push('/');
             entries.push((name, None));
@@ -520,6 +521,32 @@ struct DirChecksums {
 /// Apply an HDIFF19 directory patch. Uncompressed and compressed heads are
 /// supported, and fadler64 checksums are verified when present.
 pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Result<()> {
+    let old_dir = old_dir.canonicalize().map_err(|error| {
+        DiffError::Invalid(format!(
+            "directory patch source {}: {error}",
+            old_dir.display()
+        ))
+    })?;
+    if !old_dir.is_dir() {
+        return Err(DiffError::Invalid(format!(
+            "directory patch source is not a directory: {}",
+            old_dir.display()
+        )));
+    }
+    let output_candidate = crate::sync::resolve_path(out_dir).map_err(|error| {
+        DiffError::Invalid(format!(
+            "directory patch output {}: {error}",
+            out_dir.display()
+        ))
+    })?;
+    if output_candidate == old_dir
+        || output_candidate.starts_with(&old_dir)
+        || old_dir.starts_with(&output_candidate)
+    {
+        return Err(DiffError::Invalid(
+            "directory patch output must not overlap the old directory".to_string(),
+        ));
+    }
     if !patch.starts_with(b"HDIFF19&") {
         return Err(DiffError::Invalid(
             "not an HDIFF19 directory patch".to_string(),
@@ -588,6 +615,17 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
         return Err(DiffError::Invalid(format!(
             "directory patch compressed head size {head_compressed_size} exceeds the {MAX_HDIFF_SIZE} byte limit"
         )));
+    }
+    for (label, size) in [
+        ("old reference stream", old_ref_size),
+        ("new reference stream", new_ref_size),
+        ("same-file stream", same_file_size),
+    ] {
+        if size > MAX_HDIFF_SIZE {
+            return Err(DiffError::Invalid(format!(
+                "directory patch {label} size {size} exceeds the {MAX_HDIFF_SIZE} byte limit"
+            )));
+        }
     }
 
     let checksum_bytes = checksum_size
@@ -752,7 +790,7 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
                 "old reference path is not a file".to_string(),
             ));
         }
-        old_ref_paths.push(join_normalized(old_dir, key));
+        old_ref_paths.push(key.clone());
     }
 
     let mut ref_offsets = std::collections::BTreeMap::new();
@@ -789,18 +827,9 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     }
 
     let mut old_ref_stream = Vec::new();
-    for path in old_ref_paths {
-        let data = std::fs::read(&path)
-            .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
-        let new_len = old_ref_stream
-            .len()
-            .checked_add(data.len())
-            .ok_or_else(|| DiffError::Invalid("old reference stream size overflow".to_string()))?;
-        if new_len > old_ref_size {
-            return Err(DiffError::Invalid(format!(
-                "old reference stream size mismatch: {new_len} > {old_ref_size}"
-            )));
-        }
+    for key in old_ref_paths {
+        let remaining = old_ref_size - old_ref_stream.len();
+        let data = read_dir_patch_source(&old_dir, &key, remaining)?;
         old_ref_stream.extend_from_slice(&data);
     }
     if old_ref_stream.len() != old_ref_size {
@@ -835,9 +864,8 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
         let key = old_normalized[*old_index]
             .as_ref()
             .ok_or_else(|| DiffError::Invalid("same-file old path is missing".to_string()))?;
-        let path = join_normalized(old_dir, key);
-        let data = std::fs::read(&path)
-            .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
+        let remaining = same_file_size.saturating_sub(same_total);
+        let data = read_dir_patch_source(&old_dir, key, remaining)?;
         same_total = same_total
             .checked_add(data.len())
             .ok_or_else(|| DiffError::Invalid("same-file stream size overflow".to_string()))?;
@@ -859,6 +887,8 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
     validate_empty_output_dir(out_dir)?;
     let output_existed = out_dir.exists();
     let result = (|| -> Result<()> {
+        let mut written_same_hasher = Fadler64::new();
+        let mut written_same_total = 0usize;
         std::fs::create_dir_all(out_dir)
             .map_err(|error| DiffError::Invalid(format!("{}: {error}", out_dir.display())))?;
         for (index, relative) in new_paths.iter().enumerate() {
@@ -880,10 +910,13 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
                 let old_key = old_normalized[*old_index].as_ref().ok_or_else(|| {
                     DiffError::Invalid("same-file old path is missing".to_string())
                 })?;
-                let old_path = join_normalized(old_dir, old_key);
-                let data = std::fs::read(&old_path).map_err(|error| {
-                    DiffError::Invalid(format!("{}: {error}", old_path.display()))
-                })?;
+                let remaining = same_file_size.saturating_sub(written_same_total);
+                let data = read_dir_patch_source(&old_dir, old_key, remaining)?;
+                written_same_total =
+                    written_same_total.checked_add(data.len()).ok_or_else(|| {
+                        DiffError::Invalid("same-file stream size overflow".to_string())
+                    })?;
+                written_same_hasher.update(&data);
                 std::fs::write(&path, data)
                     .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
             } else if let Some((offset, size)) = ref_offsets.get(&index) {
@@ -899,6 +932,18 @@ pub fn apply_pure_dir_hdiff(old_dir: &Path, patch: &[u8], out_dir: &Path) -> Res
                 std::fs::write(&path, [])
                     .map_err(|error| DiffError::Invalid(format!("{}: {error}", path.display())))?;
             }
+        }
+        if written_same_total != same_file_size {
+            return Err(DiffError::Invalid(
+                "same-file stream changed while applying directory patch".to_string(),
+            ));
+        }
+        if let Some(checksums) = checksums
+            && written_same_hasher.finish() != checksums.same_file
+        {
+            return Err(DiffError::Invalid(
+                "same-file stream changed while applying directory patch".to_string(),
+            ));
         }
         Ok(())
     })();
@@ -1203,6 +1248,84 @@ fn join_normalized(root: &Path, normalized: &str) -> PathBuf {
         path.push(component);
     }
     path
+}
+
+/// Read a file referenced by a directory patch from the old tree without
+/// following symbolic links and without reading more than `limit` bytes.
+fn read_dir_patch_source(old_dir: &Path, normalized: &str, limit: usize) -> Result<Vec<u8>> {
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(DiffError::Invalid(format!(
+            "unsafe directory patch source path: {normalized:?}"
+        )));
+    }
+    let mut current = old_dir.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
+            DiffError::Invalid(format!(
+                "directory patch source {}: {error}",
+                current.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(DiffError::Invalid(format!(
+                "directory patch source contains a symbolic link: {}",
+                current.display()
+            )));
+        }
+        if index + 1 == parts.len() {
+            if !metadata.is_file() {
+                return Err(DiffError::Invalid(format!(
+                    "directory patch source is not a regular file: {}",
+                    current.display()
+                )));
+            }
+        } else if !metadata.is_dir() {
+            return Err(DiffError::Invalid(format!(
+                "directory patch source parent is not a directory: {}",
+                current.display()
+            )));
+        }
+    }
+    let resolved = current.canonicalize().map_err(|error| {
+        DiffError::Invalid(format!(
+            "directory patch source {}: {error}",
+            current.display()
+        ))
+    })?;
+    if !resolved.starts_with(old_dir) {
+        return Err(DiffError::Invalid(format!(
+            "directory patch source escapes the old directory: {}",
+            current.display()
+        )));
+    }
+    let file = std::fs::File::open(&resolved).map_err(|error| {
+        DiffError::Invalid(format!(
+            "directory patch source {}: {error}",
+            current.display()
+        ))
+    })?;
+    if file.metadata()?.len() > limit as u64 {
+        return Err(DiffError::Invalid(format!(
+            "directory patch source {} exceeds the {limit} byte limit",
+            current.display()
+        )));
+    }
+    let mut reader = file.take(limit as u64 + 1);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).map_err(DiffError::Io)?;
+    if data.len() > limit {
+        return Err(DiffError::Invalid(format!(
+            "directory patch source {} exceeds the {limit} byte limit",
+            current.display()
+        )));
+    }
+    Ok(data)
 }
 
 fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {

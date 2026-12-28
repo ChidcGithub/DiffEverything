@@ -158,6 +158,12 @@ fn canonical_dir(path: &Path, label: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn prepare_output(path: &Path) -> Result<PathBuf> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(DiffError::Invalid(format!(
+            "merge output must not be a symbolic link: {}",
+            path.display()
+        )));
+    }
     if path.exists() {
         if !path.is_dir() {
             return Err(DiffError::Invalid(format!(

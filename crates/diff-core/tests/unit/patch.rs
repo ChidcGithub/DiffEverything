@@ -360,6 +360,88 @@ fn directory_patch_rejects_unsafe_or_conflicting_paths_without_output() {
     assert!(!out.exists());
 }
 
+fn build_same_file_patch(new_path: &str, old_path: &str, size: usize) -> Vec<u8> {
+    let old_path_sum_size = 1 + old_path.len() + 1;
+    let new_path_sum_size = 1 + new_path.len() + 1;
+    let mut head = vec![0u8];
+    head.extend_from_slice(old_path.as_bytes());
+    head.push(0);
+    head.push(0);
+    head.extend_from_slice(new_path.as_bytes());
+    head.push(0);
+    pack_hdiff_same_pairs(&mut head, &[(1, 1)]);
+    let hdiff = create_pure_hdiff(&[], b"");
+    let mut patch = b"HDIFF19&&\0".to_vec();
+    write_hdiff_varint(&mut patch, 1);
+    write_hdiff_varint(&mut patch, 1);
+    write_hdiff_varint(&mut patch, 2);
+    write_hdiff_varint(&mut patch, old_path_sum_size);
+    write_hdiff_varint(&mut patch, 2);
+    write_hdiff_varint(&mut patch, new_path_sum_size);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 1);
+    write_hdiff_varint(&mut patch, size);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, head.len());
+    write_hdiff_varint(&mut patch, 0);
+    write_hdiff_varint(&mut patch, 0);
+    patch.extend_from_slice(&head);
+    patch.extend_from_slice(&hdiff);
+    patch
+}
+
+#[test]
+fn directory_patch_rejects_output_overlap_and_symlink_sources() {
+    let workspace = tempfile::tempdir().unwrap();
+    let old = workspace.path().join("old");
+    let new = workspace.path().join("new");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(old.join("keep.txt"), b"old").unwrap();
+    std::fs::write(new.join("keep.txt"), b"new").unwrap();
+    let patch = create_pure_dir_hdiff(&old, &new).unwrap();
+
+    let nested = old.join("nested-out");
+    let error = apply_pure_dir_hdiff(&old, &patch, &nested).unwrap_err();
+    assert!(error.to_string().contains("overlap"), "{error}");
+    assert!(!nested.exists());
+    let error = apply_pure_dir_hdiff(&old, &patch, &old).unwrap_err();
+    assert!(error.to_string().contains("overlap"), "{error}");
+    assert_eq!(std::fs::read(old.join("keep.txt")).unwrap(), b"old");
+
+    let outside = workspace.path().join("outside-secret.txt");
+    std::fs::write(&outside, b"outside secret").unwrap();
+    let link = old.join("link.txt");
+    let linked = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&outside, &link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+    if !linked {
+        return;
+    }
+    let symlink_patch = build_same_file_patch("stolen.txt", "link.txt", 14);
+    let out = workspace.path().join("out-symlink");
+    let error = apply_pure_dir_hdiff(&old, &symlink_patch, &out).unwrap_err();
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert!(!out.exists());
+}
+
 #[test]
 fn directory_patch_rejects_huge_path_counts_and_index_overflow() {
     let mut position = 0;

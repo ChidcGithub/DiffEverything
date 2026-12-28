@@ -47,12 +47,17 @@ impl RemoteSpec {
 
     #[cfg(feature = "remote")]
     fn file_name(&self) -> String {
-        self.url
+        let name = self
+            .url
             .path_segments()
             .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
             .map(|segment| segment.replace('%', "_").replace(['/', '\\', ':'], "_"))
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "remote.bin".to_string())
+            .unwrap_or_default();
+        if safe_remote_name(&name) {
+            name
+        } else {
+            "remote.bin".to_string()
+        }
     }
 
     #[cfg(feature = "remote")]
@@ -81,7 +86,8 @@ impl RemoteSpec {
     #[cfg(feature = "remote")]
     fn fetch_http(&self, destination: &Path, auth: &RemoteAuth) -> Result<()> {
         if self.webdav {
-            return download_webdav(&self.url, destination, auth, 0);
+            let mut entries_seen = 0usize;
+            return download_webdav(&self.url, destination, auth, 0, &mut entries_seen);
         }
         let mut url = self.url.clone();
         let (user, password) = self.credentials(auth);
@@ -150,7 +156,16 @@ impl RemoteSpec {
                 .map_err(|error| anyhow::anyhow!("SMB stat failed: {error}"))?;
             if info.is_directory {
                 fs::create_dir_all(destination)?;
-                download_smb_dir(&mut client, &mut tree, &remote_path, destination, 0).await?;
+                let mut entries_seen = 0usize;
+                download_smb_dir(
+                    &mut client,
+                    &mut tree,
+                    &remote_path,
+                    destination,
+                    0,
+                    &mut entries_seen,
+                )
+                .await?;
             } else {
                 if info.size > MAX_REMOTE_FILE_BYTES {
                     anyhow::bail!(
@@ -235,7 +250,8 @@ impl RemoteSpec {
             .with_context(|| format!("cannot stat SFTP path {}", self.url.path()))?;
         if stat.is_dir() {
             fs::create_dir_all(destination)?;
-            download_sftp_dir(&sftp, &remote_path, destination, 0)?;
+            let mut entries_seen = 0usize;
+            download_sftp_dir(&sftp, &remote_path, destination, 0, &mut entries_seen)?;
         } else {
             let remote = sftp
                 .open(&remote_path)
@@ -253,6 +269,7 @@ async fn download_smb_dir(
     remote: &str,
     destination: &Path,
     depth: usize,
+    entries_seen: &mut usize,
 ) -> Result<()> {
     if depth > 32 {
         anyhow::bail!("SMB directory recursion limit reached");
@@ -262,6 +279,10 @@ async fn download_smb_dir(
         .await
         .map_err(|error| anyhow::anyhow!("SMB directory listing failed for {remote}: {error}"))?;
     for entry in entries {
+        *entries_seen += 1;
+        if *entries_seen > MAX_REMOTE_DIR_ENTRIES {
+            anyhow::bail!("SMB directory exceeds the {MAX_REMOTE_DIR_ENTRIES} entry limit");
+        }
         if !safe_remote_name(&entry.name) || entry.is_link() {
             continue;
         }
@@ -275,6 +296,7 @@ async fn download_smb_dir(
                 &child_remote,
                 &child_local,
                 depth + 1,
+                entries_seen,
             ))
             .await?;
         } else {
@@ -314,17 +336,14 @@ pub fn resolve_input(spec: &Path, temp_dir: &Path, auth: &RemoteAuth) -> Result<
         }
         #[cfg(feature = "remote")]
         {
-            // Give each input its own directory so two URLs with the same final
-            // path segment (for example /left/README.md and /right/README.md)
-            // cannot overwrite each other in the shared temp directory.
-            let unique = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                text.hash(&mut hasher);
-                hasher.finish()
-            };
-            let root = temp_dir.join(format!("input-{unique:016x}"));
-            fs::create_dir_all(&root)?;
+            // Give every input its own random directory so two URLs with the
+            // same final path segment (or the same URL on both sides) cannot
+            // overwrite each other in the shared temp directory.
+            let root = tempfile::Builder::new()
+                .prefix("input-")
+                .tempdir_in(temp_dir)
+                .context("could not create temporary directory for remote input")?
+                .keep();
             let destination = root.join(remote.file_name());
             remote.fetch(&destination, auth).with_context(|| {
                 format!("failed to fetch remote input {}", redact_credentials(&text))
@@ -384,7 +403,13 @@ struct WebDavEntry {
 }
 
 #[cfg(feature = "remote")]
-fn download_webdav(url: &Url, destination: &Path, auth: &RemoteAuth, depth: usize) -> Result<()> {
+fn download_webdav(
+    url: &Url,
+    destination: &Path,
+    auth: &RemoteAuth,
+    depth: usize,
+    entries_seen: &mut usize,
+) -> Result<()> {
     if depth > 32 {
         anyhow::bail!("WebDAV directory recursion limit reached");
     }
@@ -409,6 +434,10 @@ fn download_webdav(url: &Url, destination: &Path, auth: &RemoteAuth, depth: usiz
 
     fs::create_dir_all(destination)?;
     for entry in entries {
+        *entries_seen += 1;
+        if *entries_seen > MAX_REMOTE_DIR_ENTRIES {
+            anyhow::bail!("WebDAV directory exceeds the {MAX_REMOTE_DIR_ENTRIES} entry limit");
+        }
         if entry.url.path().trim_end_matches('/') == base_path {
             continue;
         }
@@ -417,7 +446,7 @@ fn download_webdav(url: &Url, destination: &Path, auth: &RemoteAuth, depth: usiz
         }
         let target = destination.join(&entry.name);
         if entry.is_dir {
-            download_webdav(&entry.url, &target, auth, depth + 1)?;
+            download_webdav(&entry.url, &target, auth, depth + 1, entries_seen)?;
         } else {
             get_http_file(&entry.url, &target, auth)?;
         }
@@ -445,9 +474,16 @@ fn propfind(url: &Url, auth: &RemoteAuth) -> Result<Option<Vec<WebDavEntry>>> {
     if response.status() != 207 {
         return Ok(None);
     }
-    let body = response
-        .into_string()
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_WEBDAV_XML_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| anyhow::anyhow!("WebDAV response read failed: {error}"))?;
+    if bytes.len() as u64 > MAX_WEBDAV_XML_BYTES {
+        anyhow::bail!("WebDAV PROPFIND response exceeds the {MAX_WEBDAV_XML_BYTES} byte limit");
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     parse_webdav_entries(&body, &url).map(Some)
 }
 
@@ -507,6 +543,11 @@ fn parse_webdav_entries(body: &str, base: &Url) -> Result<Vec<WebDavEntry>> {
                     {
                         continue;
                     }
+                    if entries.len() >= MAX_REMOTE_DIR_ENTRIES {
+                        anyhow::bail!(
+                            "WebDAV listing exceeds the {MAX_REMOTE_DIR_ENTRIES} entry limit"
+                        );
+                    }
                     let name = entry_url
                         .path_segments()
                         .and_then(|mut segments| {
@@ -533,6 +574,10 @@ fn parse_webdav_entries(body: &str, base: &Url) -> Result<Vec<WebDavEntry>> {
 
 #[cfg(feature = "remote")]
 const MAX_REMOTE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(feature = "remote")]
+const MAX_WEBDAV_XML_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(feature = "remote")]
+const MAX_REMOTE_DIR_ENTRIES: usize = 100_000;
 
 #[cfg(feature = "remote")]
 fn copy_remote_to_file(mut remote: impl Read, destination: &Path, display: &str) -> Result<()> {
@@ -556,6 +601,7 @@ fn download_sftp_dir(
     remote: &Path,
     destination: &Path,
     depth: usize,
+    entries_seen: &mut usize,
 ) -> Result<()> {
     if depth > 32 {
         anyhow::bail!("SFTP directory recursion limit reached");
@@ -564,6 +610,10 @@ fn download_sftp_dir(
         .readdir(remote)
         .with_context(|| format!("cannot list SFTP directory {}", remote.display()))?
     {
+        *entries_seen += 1;
+        if *entries_seen > MAX_REMOTE_DIR_ENTRIES {
+            anyhow::bail!("SFTP directory exceeds the {MAX_REMOTE_DIR_ENTRIES} entry limit");
+        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -574,7 +624,7 @@ fn download_sftp_dir(
         let target = destination.join(name);
         if stat.is_dir() {
             fs::create_dir_all(&target)?;
-            download_sftp_dir(sftp, &path, &target, depth + 1)?;
+            download_sftp_dir(sftp, &path, &target, depth + 1, entries_seen)?;
         } else {
             let remote_file = sftp
                 .open(&path)
@@ -608,7 +658,37 @@ fn percent_decode(text: &str) -> String {
 
 #[cfg(feature = "remote")]
 fn safe_remote_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.ends_with(' ')
+        || name.ends_with('.')
+        || name.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+                )
+        })
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let bytes = stem.as_bytes();
+    !(bytes.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && (b'1'..=b'9').contains(&bytes[3]))
 }
 
 fn redact_credentials(text: &str) -> String {

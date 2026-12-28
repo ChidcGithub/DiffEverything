@@ -154,13 +154,48 @@ use tree_sitter_language::LanguageFn;
     feature = "lang-typescript",
     feature = "lang-zig"
 ))]
+/// Upper bound for a single decompressed grammar blob. The largest bundled
+/// grammar is roughly 13 MiB; this guards against accidental or corrupted
+/// compression bombs reaching the C language builder.
+const MAX_DECOMPRESSED_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(any(
+    feature = "lang-bash",
+    feature = "lang-c",
+    feature = "lang-c-sharp",
+    feature = "lang-cpp",
+    feature = "lang-dart",
+    feature = "lang-elixir",
+    feature = "lang-go",
+    feature = "lang-haskell",
+    feature = "lang-java",
+    feature = "lang-javascript",
+    feature = "lang-kotlin",
+    feature = "lang-lua",
+    feature = "lang-php",
+    feature = "lang-powershell",
+    feature = "lang-python",
+    feature = "lang-ruby",
+    feature = "lang-rust",
+    feature = "lang-scala",
+    feature = "lang-sql",
+    feature = "lang-swift",
+    feature = "lang-typescript",
+    feature = "lang-zig"
+))]
 fn load_language(
     blob: &'static [u8],
     init: unsafe extern "C" fn(*const u8, usize) -> i32,
     get_fn: unsafe extern "C" fn() -> *const (),
 ) -> Option<Language> {
     let mut raw = Vec::new();
-    ZlibDecoder::new(blob).read_to_end(&mut raw).ok()?;
+    ZlibDecoder::new(blob)
+        .take(MAX_DECOMPRESSED_BLOB_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_DECOMPRESSED_BLOB_BYTES {
+        return None;
+    }
     let ready = unsafe { init(raw.as_ptr(), raw.len()) };
     if ready == 0 {
         return None;

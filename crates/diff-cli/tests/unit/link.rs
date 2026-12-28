@@ -33,9 +33,11 @@ fn link_file_name_rejects_traversal_and_reserved_names() {
 
 #[cfg(windows)]
 #[test]
-fn extracts_the_embedded_aria2_binary() {
-    let path = aria2_executable(None).unwrap().unwrap();
-    assert_eq!(fs::metadata(path).unwrap().len(), ARIA2_SIZE);
+fn extracts_and_verifies_the_embedded_aria2_binary() {
+    let aria2 = aria2_executable(None).unwrap().unwrap();
+    let bytes = fs::read(&aria2.path).unwrap();
+    assert_eq!(bytes.len() as u64, ARIA2_SIZE);
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), ARIA2_SHA256);
 }
 
 #[test]
@@ -47,8 +49,10 @@ fn parses_content_range_totals() {
 
 #[test]
 fn yes_overrides_the_large_download_prompt() {
-    assert!(check_size_limit(Some(LARGE_FILE_BYTES), true).is_ok());
+    assert!(check_size_limit(Some(LARGE_FILE_BYTES), true).unwrap());
+    assert!(!check_size_limit(Some(LARGE_FILE_BYTES), false).unwrap());
+    assert!(!check_size_limit(None, false).unwrap());
+    assert!(check_size_limit(None, true).unwrap());
     let error = check_size_limit(Some(LARGE_FILE_BYTES + 1), false).unwrap_err();
     assert!(error.to_string().contains("100 MiB"), "{error}");
-    assert!(check_size_limit(None, false).is_ok());
 }
