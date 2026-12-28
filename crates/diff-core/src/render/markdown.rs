@@ -1007,6 +1007,27 @@ fn render_node(node: &DiffNode, level: usize, out: &mut String) {
                 human_size(info.size)
             );
         }
+        DiffBody::Hash(diff) => {
+            let _ = writeln!(
+                out,
+                "{heading} {}\n",
+                escape_inline(&display_title(&node.label))
+            );
+            let _ = writeln!(
+                out,
+                "SHA comparison (`{}`, {} bits): **{}**\n",
+                diff.algorithm,
+                diff.bits,
+                if diff.equal { "equal" } else { "different" }
+            );
+            let _ = writeln!(
+                out,
+                "| Side | {} |\n|---|---|\n| Left | `{}` |\n| Right | `{}` |\n",
+                diff.algorithm.to_uppercase(),
+                diff.left,
+                diff.right
+            );
+        }
         DiffBody::Equal(info) => {
             let marker = if node.renamed_from.is_some() {
                 "~"

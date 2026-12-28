@@ -7,6 +7,34 @@
 - Architecture: `diff-core` library + `diff-everything` CLI
 - Current package/display version: `2.0.1` (Cyprus)
 
+## Hash-Only Comparison Flags (post-2.0.1 working tree)
+
+Added independent `--sha256` and `--sha128` hash-only comparison flags:
+
+- `--sha256` streams regular files into SHA-256 and compares only the 64-hex
+  digest; `--sha128` compares the first 128 bits (16 bytes, 32 lowercase hex
+  characters) of the SHA-256 digest. The two flags are mutually exclusive.
+- Directory inputs use a deterministic sorted tree hash over relative paths and
+  per-file SHA-256 digests; `--exclude` applies and symlinks are not followed.
+- The engine short-circuits before detection/parsing/worker-pool setup and emits
+  a new additive `DiffBody::Hash(HashDiff)` root with algorithm, bits, left/right
+  digests and equality. ANSI, JSON (`body.type: "hash"`), Markdown, HTML and
+  unified renderers show the digest values; exit codes remain 0/1/2.
+- Incompatible patch/sync/merge/external-tool/image/PDF/OCR/Git-history/filter
+  and benchmark combinations are rejected with exit 2.
+
+Verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings passed
+cargo test --workspace --all-features --locked                              passed: 1447 tests
+cargo test --workspace --locked                                             passed: 1418 tests
+cargo test --workspace --locked --no-default-features                       passed: 1377 tests
+python tools/bump-version.py --check                                         passed: 2.0.1 (Cyprus)
+```
+
 ## Multi-Agent Diff Capability Expansion (post-2.0.1 working tree)
 
 Five parallel workstreams extended semantic diff coverage without changing the

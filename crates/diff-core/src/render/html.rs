@@ -1263,6 +1263,29 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 info.kind.label()
             );
         }
+        DiffBody::Hash(diff) => {
+            let _ = writeln!(
+                out,
+                "<p class=\"meta\">{} SHA comparison ({} bits): {}</p>",
+                esc(&diff.algorithm.to_uppercase()),
+                diff.bits,
+                if diff.equal { "equal" } else { "different" }
+            );
+            out.push_str(
+                "<table class=\"sxs\"><thead><tr><th>Side</th><th>SHA</th></tr></thead><tbody>",
+            );
+            let _ = writeln!(
+                out,
+                "<tr><td>Left</td><td><code>{}</code></td></tr>",
+                esc(&diff.left)
+            );
+            let _ = writeln!(
+                out,
+                "<tr><td>Right</td><td><code>{}</code></td></tr>",
+                esc(&diff.right)
+            );
+            out.push_str("</tbody></table>\n");
+        }
         DiffBody::Unsupported(info) => {
             let _ = writeln!(
                 out,
@@ -1384,6 +1407,7 @@ fn body_kind_label(body: &DiffBody) -> &'static str {
         DiffBody::Archive(_) => "archive",
         DiffBody::OneSided(info) => info.kind.label(),
         DiffBody::Equal(info) => info.kind.label(),
+        DiffBody::Hash(_) => "hash",
         DiffBody::Unsupported(_) => "unsupported",
     }
 }

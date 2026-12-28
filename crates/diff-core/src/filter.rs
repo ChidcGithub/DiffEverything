@@ -130,9 +130,10 @@ fn filter_node(node: &mut DiffNode, filter: &ContentFilter, parent_keep_all: boo
         DiffBody::Archive(diff) => {
             filter_entries(&mut diff.entries, &mut diff.truncated, filter, keep_all)
         }
-        DiffBody::OneSided(_) | DiffBody::Equal(_) | DiffBody::Unsupported(_) => {
-            keep_all || !filter.has_patterns()
-        }
+        DiffBody::OneSided(_)
+        | DiffBody::Equal(_)
+        | DiffBody::Hash(_)
+        | DiffBody::Unsupported(_) => keep_all || !filter.has_patterns(),
     }
 }
 

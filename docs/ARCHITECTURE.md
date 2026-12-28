@@ -204,6 +204,7 @@ pub struct DiffNode {
 | `Archive(ArchiveDiff)` | ZIP/TAR container |
 | `OneSided` | Exists on one side only |
 | `Equal` | Identical |
+| `Hash(HashDiff)` | Hash-only comparison result (`algorithm`, `bits`, `left`, `right`, `equal`) |
 | `Unsupported` | Not supported |
 
 Design constraints:
@@ -226,6 +227,25 @@ Using 7z as an example:
 6. Tests: entry differences, corrupted archive fallback, entry limits.
 
 For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff` instead of rewriting rendering logic for every format.
+
+## Hash-Only Comparison
+
+- `--sha256` selects `HashAlgorithm::Sha256`; `--sha128` selects the first 128
+  bits (first 16 bytes) of the SHA-256 digest rendered as 32 lowercase hex
+  characters. The flags are mutually exclusive and set `DiffOptions.hash_algorithm`.
+- `DiffEngine::compare` short-circuits before detection, parsing or worker-pool
+  setup and streams regular files directly into SHA-256, regardless of file size.
+- Directory inputs use a deterministic tree hash: a versioned header, then files
+  in sorted relative-path order framed as `F\0` + path length + UTF-8 path +
+  per-file SHA-256 digest, then an `E\0` terminator and file count. Exclude globs
+  apply, symlinks are not followed, and non-UTF-8/backslash path names use the
+  shared strict relative-key validation.
+- The report contains a single `DiffBody::Hash(HashDiff)` root with the
+  algorithm, bit size, both lowercase hex digests and equality. ANSI, Markdown,
+  HTML and unified renderers print both values; JSON exposes the fields under
+  `root.body`. Exit codes stay `0` equal, `1` different and `2` runtime/usage
+  error. Patch/sync/merge/external/image/PDF/OCR/Git-history/benchmark/filter
+  combinations are rejected at the CLI boundary.
 
 ## Text Diff
 

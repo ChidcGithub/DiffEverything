@@ -32,6 +32,42 @@ pub enum DiffMode {
     Graph,
 }
 
+/// Hash-only comparison algorithm.
+///
+/// `Sha128` is the first 128 bits (first 16 bytes) of the SHA-256 digest,
+/// rendered as 32 lowercase hex characters. It is not a distinct standardized
+/// hash function, but a deterministic truncated SHA-256 output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HashAlgorithm {
+    Sha128,
+    Sha256,
+}
+
+impl HashAlgorithm {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sha128 => "sha128",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Sha128 => 128,
+            Self::Sha256 => 256,
+        }
+    }
+
+    fn digest_bytes(self) -> usize {
+        match self {
+            Self::Sha128 => 16,
+            Self::Sha256 => 32,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DecompileOptions {
     #[serde(default)]
@@ -1210,6 +1246,10 @@ pub struct DiffOptions {
     /// same time; `0` disables the bound.
     #[serde(default = "default_max_inflight_bytes")]
     pub max_inflight_bytes: u64,
+    /// Compare only the selected SHA digest of each input instead of
+    /// performing a semantic or byte-level diff.
+    #[serde(default)]
+    pub hash_algorithm: Option<HashAlgorithm>,
 }
 
 fn default_jobs() -> usize {
@@ -1267,6 +1307,7 @@ impl Default for DiffOptions {
             lazy: false,
             max_expanded_bytes: DEFAULT_MAX_EXPANDED_BYTES,
             max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES,
+            hash_algorithm: None,
         }
     }
 }
@@ -1344,6 +1385,9 @@ impl DiffEngine {
     pub fn compare(&self, left: &Path, right: &Path) -> Result<DiffReport> {
         let started = Instant::now();
         let _parallel_scope = crate::parallel::scope(self.options.jobs != 1);
+        if let Some(algorithm) = self.options.hash_algorithm {
+            return self.compare_hashes(left, right, algorithm, started);
+        }
         if !self.options.lazy {
             // Eager validation is part of the historical default contract; lazy
             // mode loads the mapping only if a DEX/APK entry actually uses it.
@@ -1426,6 +1470,66 @@ impl DiffEngine {
                     .push(format!("decompilation failed: {error}")),
             }
         }
+        if let Some(progress) = &self.progress {
+            progress.finish();
+        }
+        Ok(report)
+    }
+
+    fn compare_hashes(
+        &self,
+        left: &Path,
+        right: &Path,
+        algorithm: HashAlgorithm,
+        started: Instant,
+    ) -> Result<DiffReport> {
+        if let Some(progress) = &self.progress {
+            progress.start("Hashing");
+        }
+        let excludes = self.build_excludes()?;
+        let (left_hash, left_size, left_kind) =
+            hash_artifact_path(left, algorithm, excludes.as_ref())?;
+        let (right_hash, right_size, right_kind) =
+            hash_artifact_path(right, algorithm, excludes.as_ref())?;
+        let equal = left_hash == right_hash;
+        let status = if equal {
+            DiffStatus::Equal
+        } else {
+            DiffStatus::Different
+        };
+        let root = DiffNode::new(
+            "",
+            status,
+            DiffBody::Hash(HashDiff {
+                algorithm: algorithm.label().to_string(),
+                bits: algorithm.bits(),
+                left: left_hash,
+                right: right_hash,
+                equal,
+            }),
+        );
+        let summary = Summary {
+            files_compared: 1,
+            files_equal: usize::from(equal),
+            files_changed: usize::from(!equal),
+            ..Summary::default()
+        };
+        let mut report = DiffReport::new(
+            ArtifactInfo {
+                path: left.display().to_string(),
+                kind: left_kind,
+                size: left_size,
+            },
+            ArtifactInfo {
+                path: right.display().to_string(),
+                kind: right_kind,
+                size: right_size,
+            },
+            status,
+            summary,
+            root,
+        );
+        report.elapsed_ms = started.elapsed().as_millis();
         if let Some(progress) = &self.progress {
             progress.finish();
         }
@@ -8853,6 +8957,89 @@ fn file_sha256(path: &Path) -> Option<String> {
         hasher.update(&buffer[..read]);
     }
     Some(hex_bytes(&hasher.finalize()))
+}
+
+fn finish_hash_hex(hasher: Sha256, algorithm: HashAlgorithm) -> String {
+    let digest = hasher.finalize();
+    hex_bytes(&digest[..algorithm.digest_bytes()])
+}
+
+fn update_sha256_from_file(path: &Path, hasher: &mut Sha256) -> Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total = total
+            .checked_add(read as u64)
+            .ok_or_else(|| DiffError::Invalid("hash input size overflow".to_string()))?;
+    }
+    Ok(total)
+}
+
+fn hash_artifact_path(
+    path: &Path,
+    algorithm: HashAlgorithm,
+    excludes: Option<&GlobSet>,
+) -> Result<(String, u64, FileKind)> {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_file() {
+        let mut hasher = Sha256::new();
+        let size = update_sha256_from_file(path, &mut hasher)?;
+        return Ok((finish_hash_hex(hasher, algorithm), size, FileKind::Binary));
+    }
+    if metadata.is_dir() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"diff-everything-directory-sha256-v1\0");
+        let mut total = 0u64;
+        let mut count = 0u64;
+        for entry in walkdir::WalkDir::new(path)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let entry = entry.map_err(|error| {
+                DiffError::Invalid(format!("cannot hash directory {}: {error}", path.display()))
+            })?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let relative = entry.path().strip_prefix(path).map_err(|error| {
+                DiffError::Invalid(format!("cannot hash directory {}: {error}", path.display()))
+            })?;
+            let key = crate::sync::relative_key(relative)?;
+            if excludes.is_some_and(|excludes| is_excluded(excludes, &key)) {
+                continue;
+            }
+            let mut file_hasher = Sha256::new();
+            let file_size = update_sha256_from_file(entry.path(), &mut file_hasher)?;
+            let digest = file_hasher.finalize();
+            hasher.update(b"F\0");
+            hasher.update((key.len() as u64).to_le_bytes());
+            hasher.update(key.as_bytes());
+            hasher.update(digest);
+            total = total
+                .checked_add(file_size)
+                .ok_or_else(|| DiffError::Invalid("hash input size overflow".to_string()))?;
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| DiffError::Invalid("hash file count overflow".to_string()))?;
+        }
+        hasher.update(b"E\0");
+        hasher.update(count.to_le_bytes());
+        return Ok((
+            finish_hash_hex(hasher, algorithm),
+            total,
+            FileKind::Directory,
+        ));
+    }
+    Err(DiffError::Invalid(format!(
+        "SHA comparison supports regular files and directories only: {}",
+        path.display()
+    )))
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {

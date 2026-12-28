@@ -840,7 +840,19 @@ pub enum DiffBody {
     Archive(ArchiveDiff),
     OneSided(OneSidedInfo),
     Equal(EqualInfo),
+    Hash(HashDiff),
     Unsupported(UnsupportedInfo),
+}
+
+/// Hash-only comparison result. The only compared value is the selected hash
+/// of each input; no semantic or byte-level diff is produced.
+#[derive(Debug, Clone, Serialize)]
+pub struct HashDiff {
+    pub algorithm: String,
+    pub bits: u32,
+    pub left: String,
+    pub right: String,
+    pub equal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

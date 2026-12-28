@@ -227,6 +227,17 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
                 body_name(&node.body)
             );
         }
+        DiffBody::Hash(diff) => {
+            let _ = writeln!(
+                out,
+                "# {} ({} bits, {}):",
+                diff.algorithm,
+                diff.bits,
+                if diff.equal { "equal" } else { "different" }
+            );
+            let _ = writeln!(out, "# left  {}: {}", diff.algorithm, diff.left);
+            let _ = writeln!(out, "# right {}: {}", diff.algorithm, diff.right);
+        }
         DiffBody::Unsupported(info) => {
             let _ = writeln!(out, "# {}: {}", display_path(&node.label), info.note);
         }
@@ -297,6 +308,7 @@ fn body_name(body: &DiffBody) -> &'static str {
         DiffBody::Archive(_) => "archive",
         DiffBody::OneSided(_) => "one-sided",
         DiffBody::Equal(_) => "equal",
+        DiffBody::Hash(_) => "hash",
         DiffBody::Unsupported(_) => "unsupported",
     }
 }

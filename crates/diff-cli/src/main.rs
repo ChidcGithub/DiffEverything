@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Styles};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
-use diff_core::engine::{DiffMode, UNLIMITED_FILE_BYTES};
+use diff_core::engine::{DiffMode, HashAlgorithm, UNLIMITED_FILE_BYTES};
 use diff_core::packers::detect_packers;
 use diff_core::progress::ProgressHandle;
 use diff_core::render::{self, RenderOptions};
@@ -143,6 +143,14 @@ struct Cli {
     /// Ignore case-only changes
     #[arg(help_heading = "Comparison", long)]
     ignore_case: bool,
+
+    /// Compare only SHA-128 values (first 128 bits of SHA-256)
+    #[arg(help_heading = "Comparison", long, conflicts_with = "sha256")]
+    sha128: bool,
+
+    /// Compare only SHA-256 values
+    #[arg(help_heading = "Comparison", long, conflicts_with = "sha128")]
+    sha256: bool,
 
     /// CSV/TSV row alignment column
     #[arg(help_heading = "Comparison", long, value_name = "COLUMN")]
@@ -851,6 +859,39 @@ fn run() -> Result<i32> {
     let jobs_explicit = matches.value_source("jobs") == Some(ValueSource::CommandLine);
     let cli = Cli::from_arg_matches(&matches)?;
     error_report::set_no_color(cli.no_color);
+    let hash_algorithm = if cli.sha128 {
+        Some(HashAlgorithm::Sha128)
+    } else if cli.sha256 {
+        Some(HashAlgorithm::Sha256)
+    } else {
+        None
+    };
+    if hash_algorithm.is_some()
+        && (cli.bench
+            || cli.git_history
+            || cli.sync.is_some()
+            || cli.sync_apply
+            || cli.patch_output.is_some()
+            || cli.apply_patch.is_some()
+            || cli.base.is_some()
+            || cli.merge_output.is_some()
+            || cli.external_tool.is_some()
+            || cli.pdf_visual
+            || cli.ocr
+            || cli.tesseract.is_some()
+            || cli.tessdata.is_some()
+            || cli.image_heatmap.is_some()
+            || cli.image_side_by_side.is_some())
+    {
+        anyhow::bail!(
+            "--sha128/--sha256 hash-only mode cannot be combined with patch, sync, merge, external-tool, image/PDF/OCR, Git-history or benchmark modes"
+        );
+    }
+    if hash_algorithm.is_some()
+        && (cli.head.is_some() || cli.last.is_some() || !cli.filter.is_empty())
+    {
+        anyhow::bail!("--sha128/--sha256 cannot be combined with --head, --last or --filter");
+    }
     if let Some(format) = &cli.support {
         if cli.left.is_some() || cli.right.is_some() {
             anyhow::bail!("do not pass LEFT/RIGHT together with --support");
@@ -937,6 +978,7 @@ fn run() -> Result<i32> {
     options.image_threshold = cli.image_threshold;
     options.lazy = cli.lazy;
     options.jobs = cli.jobs;
+    options.hash_algorithm = hash_algorithm;
     if let DetailMode::Concise(limit) = cli.detail {
         options.concise_limit = Some(limit);
         options.max_hunks = options.max_hunks.min(limit);
@@ -1044,6 +1086,9 @@ fn run() -> Result<i32> {
                 }
             }
         }
+        if hash_algorithm.is_some() {
+            options.hash_algorithm = hash_algorithm;
+        }
         (session.left, session.right)
     } else {
         let left = cli
@@ -1080,6 +1125,9 @@ fn run() -> Result<i32> {
     let right_text = right_spec.to_string_lossy().into_owned();
     let auto_git_history = link::is_git_url(&left_text) && link::is_git_url(&right_text);
     let git_history = cli.git_history || auto_git_history;
+    if git_history && options.hash_algorithm.is_some() {
+        anyhow::bail!("--sha128/--sha256 cannot be combined with --git-history");
+    }
     if !git_history && (link::is_git_url(&left_text) || link::is_git_url(&right_text)) {
         anyhow::bail!(
             "Git repository URLs require --git-history, or pass two .git URLs to enable it automatically"
@@ -1251,51 +1299,53 @@ fn run() -> Result<i32> {
     let _remote_temp = remote_temp;
 
     let mut packed_warnings = Vec::new();
-    let mut packed = Vec::new();
-    for (side, path) in [("left", &left), ("right", &right)] {
-        let detected = if cli.lazy {
-            // Bound the sampling read so lazy mode does not pull an entire
-            // executable into memory just for section-name evidence.
-            diff_core::packers::detect_packers_bounded(path, 8 * 1024 * 1024)
-        } else {
-            detect_packers(path)
-        };
-        for packer in detected {
-            packed.push((side, packer));
-        }
-    }
-    if !packed.is_empty() {
-        if !cli.quiet {
-            eprintln!("warning: packed/protected application detected:");
-            for (side, packer) in &packed {
-                eprintln!("  {side}: {} ({})", packer.name, packer.evidence);
+    if options.hash_algorithm.is_none() {
+        let mut packed = Vec::new();
+        for (side, path) in [("left", &left), ("right", &right)] {
+            let detected = if cli.lazy {
+                // Bound the sampling read so lazy mode does not pull an entire
+                // executable into memory just for section-name evidence.
+                diff_core::packers::detect_packers_bounded(path, 8 * 1024 * 1024)
+            } else {
+                detect_packers(path)
+            };
+            for packer in detected {
+                packed.push((side, packer));
             }
-            eprintln!(
-                "Analyzing or unpacking packed software may violate its license or applicable law."
+        }
+        if !packed.is_empty() {
+            if !cli.quiet {
+                eprintln!("warning: packed/protected application detected:");
+                for (side, packer) in &packed {
+                    eprintln!("  {side}: {} ({})", packer.name, packer.evidence);
+                }
+                eprintln!(
+                    "Analyzing or unpacking packed software may violate its license or applicable law."
+                );
+            }
+            if !cli.yes {
+                if !io::stdin().is_terminal() {
+                    anyhow::bail!("packed application detected; rerun with -y to continue");
+                }
+                eprint!("Continue analysis? [y/N]: ");
+                io::stderr().flush().ok();
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    eprintln!("analysis cancelled");
+                    return Ok(2);
+                }
+            }
+            for (side, packer) in packed {
+                packed_warnings.push(format!(
+                    "packed/protected application detected on {side}: {} ({})",
+                    packer.name, packer.evidence
+                ));
+            }
+            packed_warnings.push(
+                "analysis of packed software may have legal or licensing implications".to_string(),
             );
         }
-        if !cli.yes {
-            if !io::stdin().is_terminal() {
-                anyhow::bail!("packed application detected; rerun with -y to continue");
-            }
-            eprint!("Continue analysis? [y/N]: ");
-            io::stderr().flush().ok();
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                eprintln!("analysis cancelled");
-                return Ok(2);
-            }
-        }
-        for (side, packer) in packed {
-            packed_warnings.push(format!(
-                "packed/protected application detected on {side}: {} ({})",
-                packer.name, packer.evidence
-            ));
-        }
-        packed_warnings.push(
-            "analysis of packed software may have legal or licensing implications".to_string(),
-        );
     }
 
     let auto_scan = linked_mode && !cli.security_scan && !cli.no_security_scan;
@@ -1373,7 +1423,11 @@ fn run() -> Result<i32> {
     // instead of silently falling back to the session value.
     let detail_full = cli.detail == DetailMode::Full
         || (cli.load_session.is_some() && options.concise_limit.is_none());
-    options.decompile = resolve_decompile_options(&cli, &left, &right, detail_full)?;
+    options.decompile = if options.hash_algorithm.is_some() {
+        None
+    } else {
+        resolve_decompile_options(&cli, &left, &right, detail_full)?
+    };
 
     if cli.ocr || cli.tesseract.is_some() || cli.tessdata.is_some() {
         let (tesseract, tessdata) =

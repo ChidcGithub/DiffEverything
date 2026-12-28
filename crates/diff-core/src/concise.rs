@@ -100,7 +100,10 @@ fn apply_node(node: &mut DiffNode, limit: usize) {
         DiffBody::Binary(diff) => cap(&mut diff.rows, limit, &mut diff.truncated),
         DiffBody::Directory(diff) => concise_entries(&mut diff.entries, &mut diff.truncated, limit),
         DiffBody::Archive(diff) => concise_entries(&mut diff.entries, &mut diff.truncated, limit),
-        DiffBody::OneSided(_) | DiffBody::Equal(_) | DiffBody::Unsupported(_) => {}
+        DiffBody::OneSided(_)
+        | DiffBody::Equal(_)
+        | DiffBody::Hash(_)
+        | DiffBody::Unsupported(_) => {}
     }
 }
 

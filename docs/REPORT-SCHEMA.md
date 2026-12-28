@@ -52,6 +52,16 @@ Markdown, HTML and unified reports place an input-truncation notice and the
 first limit warning next to the summary so a partial count cannot be mistaken
 for a complete comparison.
 
+## Additive hash body
+
+`--sha128` and `--sha256` emit a root `hash` body
+(`body.type: "hash"`) with fields `algorithm` (`"sha128"` or `"sha256"`),
+`bits` (`128` or `256`), `left`, `right` (lowercase hex digests) and `equal`.
+The summary reports one compared file/entry with `files_equal` or
+`files_changed` set accordingly. `--sha128` is the first 16 bytes (32 hex
+characters) of the SHA-256 digest; `--sha256` is the complete 32-byte digest.
+No other diff body is produced in this mode.
+
 ## Additive media fields
 
 `image` bodies keep the existing pixel fields; new optional fields are omitted

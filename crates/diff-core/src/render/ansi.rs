@@ -1162,6 +1162,17 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 sanitize_controls(&info.note)
             );
         }
+        DiffBody::Hash(diff) => {
+            let state = if diff.equal { "equal" } else { "different" };
+            let _ = writeln!(
+                out,
+                "{pad}{marker} {label}{} ({} bits, {state})",
+                diff.algorithm.to_uppercase(),
+                diff.bits
+            );
+            let _ = writeln!(out, "{pad}  left  {}: {}", diff.algorithm, diff.left);
+            let _ = writeln!(out, "{pad}  right {}: {}", diff.algorithm, diff.right);
+        }
         DiffBody::Unsupported(info) => {
             let line = format!("{pad}{marker} {label}{}", info.note);
             let _ = writeln!(

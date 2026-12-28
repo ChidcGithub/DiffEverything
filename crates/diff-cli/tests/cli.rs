@@ -4577,3 +4577,108 @@ fn bench_runs_official_case_matrix_and_rejects_positional_inputs() {
         stderr(&conflict)
     );
 }
+
+#[test]
+fn sha_flags_compare_only_selected_hash_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.bin");
+    let same_path = dir.path().join("same.bin");
+    let right_path = dir.path().join("right.bin");
+    std::fs::write(&left_path, b"hello").unwrap();
+    std::fs::write(&same_path, b"hello").unwrap();
+    std::fs::write(&right_path, b"hello world").unwrap();
+    let left = left_path.to_str().unwrap();
+    let same = same_path.to_str().unwrap();
+    let right = right_path.to_str().unwrap();
+    let hello_sha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    let equal = run_str(&[left, same, "--sha256", "--no-color"]);
+    assert_eq!(equal.status.code(), Some(0), "{}", stderr(&equal));
+    let text = stdout(&equal);
+    assert!(text.contains("SHA256"), "{text}");
+    assert!(text.contains(hello_sha256), "{text}");
+    assert!(!text.contains("alpha"), "{text}");
+
+    let different = run_str(&[left, right, "--sha256", "--format", "json"]);
+    assert_eq!(different.status.code(), Some(1), "{}", stderr(&different));
+    let value: Value = serde_json::from_slice(&different.stdout).unwrap();
+    assert_eq!(value["status"], "different");
+    assert_eq!(value["root"]["body"]["type"], "hash");
+    assert_eq!(value["root"]["body"]["algorithm"], "sha256");
+    assert_eq!(value["root"]["body"]["bits"], 256);
+    assert_eq!(value["root"]["body"]["left"], hello_sha256);
+    assert_ne!(value["root"]["body"]["right"], hello_sha256);
+    assert_eq!(value["root"]["body"]["equal"], false);
+
+    let sha128 = run_str(&[left, same, "--sha128", "--format", "json"]);
+    assert_eq!(sha128.status.code(), Some(0), "{}", stderr(&sha128));
+    let value: Value = serde_json::from_slice(&sha128.stdout).unwrap();
+    assert_eq!(value["root"]["body"]["algorithm"], "sha128");
+    assert_eq!(value["root"]["body"]["bits"], 128);
+    assert_eq!(value["root"]["body"]["left"], &hello_sha256[..32]);
+    assert_eq!(value["root"]["body"]["right"], &hello_sha256[..32]);
+
+    let both = run_str(&[left, same, "--sha128", "--sha256"]);
+    assert_eq!(both.status.code(), Some(2), "{}", stdout(&both));
+    let conflict = run_str(&[left, same, "--sha256", "--sync", "left-to-right"]);
+    assert_eq!(conflict.status.code(), Some(2), "{}", stdout(&conflict));
+    assert!(
+        stderr(&conflict).contains("cannot be combined"),
+        "{}",
+        stderr(&conflict)
+    );
+
+    let help = run_str(&["--help"]);
+    let help_text = stdout(&help);
+    assert!(help_text.contains("--sha128"), "{help_text}");
+    assert!(help_text.contains("--sha256"), "{help_text}");
+    assert!(help_text.contains("SHA-128"), "{help_text}");
+
+    let tree_left = dir.path().join("tree-left");
+    let tree_right = dir.path().join("tree-right");
+    for root in [&tree_left, &tree_right] {
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"beta").unwrap();
+        std::fs::write(root.join("ignored.log"), b"log").unwrap();
+    }
+    let tree_equal = run_str(&[
+        tree_left.to_str().unwrap(),
+        tree_right.to_str().unwrap(),
+        "--sha256",
+        "--exclude",
+        "*.log",
+        "--quiet",
+    ]);
+    assert_eq!(tree_equal.status.code(), Some(0), "{}", stderr(&tree_equal));
+    std::fs::write(tree_right.join("ignored.log"), b"changed log").unwrap();
+    let excluded_equal = run_str(&[
+        tree_left.to_str().unwrap(),
+        tree_right.to_str().unwrap(),
+        "--sha256",
+        "--exclude",
+        "*.log",
+        "--quiet",
+    ]);
+    assert_eq!(
+        excluded_equal.status.code(),
+        Some(0),
+        "{}",
+        stderr(&excluded_equal)
+    );
+    std::fs::write(tree_right.join("sub/b.txt"), b"beta changed").unwrap();
+    let tree_different = run_str(&[
+        tree_left.to_str().unwrap(),
+        tree_right.to_str().unwrap(),
+        "--sha256",
+        "--exclude",
+        "*.log",
+        "--quiet",
+    ]);
+    assert_eq!(
+        tree_different.status.code(),
+        Some(1),
+        "{}",
+        stderr(&tree_different)
+    );
+}

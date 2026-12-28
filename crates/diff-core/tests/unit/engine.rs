@@ -1648,3 +1648,86 @@ fn parallel_seven_zip_budget_results_are_deterministic_across_jobs() {
         assert_eq!(parallel.3, sequential.3, "budget {budget}");
     }
 }
+
+#[test]
+fn hash_mode_compares_only_sha_values_for_files_and_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.bin");
+    let right = dir.path().join("right.bin");
+    let different = dir.path().join("different.bin");
+    fs::write(&left, b"hello").unwrap();
+    fs::write(&right, b"hello").unwrap();
+    fs::write(&different, b"hello world").unwrap();
+
+    let sha256 = DiffEngine::new(DiffOptions {
+        hash_algorithm: Some(HashAlgorithm::Sha256),
+        ..DiffOptions::default()
+    });
+    let equal = sha256.compare(&left, &right).unwrap();
+    assert_eq!(equal.status, DiffStatus::Equal);
+    let expected = hex_bytes(&Sha256::digest(b"hello"));
+    match &equal.root.body {
+        DiffBody::Hash(diff) => {
+            assert_eq!(diff.algorithm, "sha256");
+            assert_eq!(diff.bits, 256);
+            assert_eq!(diff.left, expected);
+            assert_eq!(diff.left, diff.right);
+            assert!(diff.equal);
+        }
+        other => panic!("expected hash body, got {other:?}"),
+    }
+    let changed = sha256.compare(&left, &different).unwrap();
+    assert_eq!(changed.status, DiffStatus::Different);
+    match &changed.root.body {
+        DiffBody::Hash(diff) => {
+            assert!(!diff.equal);
+            assert_ne!(diff.left, diff.right);
+            assert_eq!(diff.right, hex_bytes(&Sha256::digest(b"hello world")));
+        }
+        other => panic!("expected hash body, got {other:?}"),
+    }
+
+    let sha128 = DiffEngine::new(DiffOptions {
+        hash_algorithm: Some(HashAlgorithm::Sha128),
+        ..DiffOptions::default()
+    });
+    let short = sha128.compare(&left, &right).unwrap();
+    match &short.root.body {
+        DiffBody::Hash(diff) => {
+            assert_eq!(diff.algorithm, "sha128");
+            assert_eq!(diff.bits, 128);
+            assert_eq!(diff.left.len(), 32);
+            assert_eq!(diff.left, expected[..32]);
+        }
+        other => panic!("expected hash body, got {other:?}"),
+    }
+
+    let left_dir = dir.path().join("left-tree");
+    let right_dir = dir.path().join("right-tree");
+    for root in [&left_dir, &right_dir] {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        fs::write(root.join("sub/b.txt"), b"beta").unwrap();
+        fs::write(root.join("ignored.log"), b"log").unwrap();
+    }
+    let tree_options = DiffOptions {
+        hash_algorithm: Some(HashAlgorithm::Sha256),
+        excludes: vec!["*.log".to_string()],
+        ..DiffOptions::default()
+    };
+    let tree_engine = DiffEngine::new(tree_options);
+    assert_eq!(
+        tree_engine.compare(&left_dir, &right_dir).unwrap().status,
+        DiffStatus::Equal
+    );
+    fs::write(right_dir.join("ignored.log"), b"changed log").unwrap();
+    assert_eq!(
+        tree_engine.compare(&left_dir, &right_dir).unwrap().status,
+        DiffStatus::Equal
+    );
+    fs::write(right_dir.join("sub/b.txt"), b"beta changed").unwrap();
+    assert_eq!(
+        tree_engine.compare(&left_dir, &right_dir).unwrap().status,
+        DiffStatus::Different
+    );
+}
