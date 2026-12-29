@@ -5,7 +5,35 @@
 - Windows / PowerShell
 - Rust 1.100.1 (project MSRV 1.88)
 - Architecture: `diff-core` library + `diff-everything` CLI
-- Current package/display version: `2.0.2` (Cyprus)
+- Current package/display version: `2.0.3` (Cyprus)
+
+## 2.0.3 Stable Release Verification
+
+Version metadata is synchronized to `2.0.3` (Cyprus) with release notes in
+`docs/releases/v2.0.3.md`. This stable patch keeps report schema `2.0`, CLI
+flags/help, exit codes and format semantics compatible while bundling the
+post-2.0.2 allocation/chunk/compression hardening and CLI output polish
+(version metadata card, expanded `--support` format catalog, and cause-specific
+truncation notices).
+
+Verification (Windows x86_64, Rust 1.100.1, normal release profile):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --release --locked --workspace --all-targets --all-features -- -D warnings passed
+cargo clippy --release --locked --workspace --all-targets --no-default-features -- -D warnings passed
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1334 tests
+cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 115 tests
+cargo test --locked -p diff-cli --all-features --bin diff-everything        passed: 18 tests (debug profile)
+cargo test --release --locked --workspace                                   passed: 1438 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1397 tests
+powershell -ExecutionPolicy Bypass -File scripts\smoke-test.ps1 -Exe target\release\diff-everything.exe passed: 189 passed, 0 failed
+python tools/bump-version.py --check                                         passed: 2.0.3 (Cyprus)
+```
+
+All-features total: 1467 tests. All 13 official corpus JSON reports matched the
+saved pre-2.0.3 candidate after removing `elapsed_ms` and the expected package
+version string; `--help` remained byte-identical.
 
 ## 2.0.2 Stable Release Verification
 

@@ -524,7 +524,7 @@ ordered output; malformed inputs keep the existing binary-diff fallback.
 
 ## Version and Build Metadata
 
-- The package/display version is `2.0.2`, codename `Cyprus`.
+- The package/display version is `2.0.3`, codename `Cyprus`.
 - `tools/bump-version.py <version> <codename>` updates `Cargo.toml`, `Cargo.lock`, `TOOL_CODENAME`/`TOOL_VERSION`, the CLI version constants, the version CLI test, README and this document. `python tools/bump-version.py --check` verifies they agree and runs in CI and the release preflight job.
 - `diff-cli/build.rs` captures the git commit, Cargo target/profile and `rustc --version` at compile time. Missing git data falls back to `unknown`. `SOURCE_DATE_EPOCH` pins the embedded build timestamp for reproducible builds.
 - `-V` prints the short one-line version (`diff-everything <version> (<codename>) built <UTC>`); `--version` is handled before comparison startup and prints an aligned bordered card with title/version and rows for commit, build profile/target, build time, rustc, license and repository. The card uses ANSI accents only when stdout is a terminal and neither `--no-color` nor `NO_COLOR` is set; piped output is plain and aligned. Clap's automatic version flag is disabled so `-V` and `--version` keep their distinct short/long behavior while `--help` retains the `-V, --version` entry. Build metadata is display-only and does not affect diff behavior.
