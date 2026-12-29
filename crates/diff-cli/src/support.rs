@@ -1594,58 +1594,480 @@ const FORMATS: &[FormatInfo] = &[
 
 pub fn print(format: Option<&str>) -> Result<()> {
     println!("DiffEverything {TOOL_VERSION}");
-    match format.map(str::trim).filter(|value| !value.is_empty()) {
-        None | Some("all") => print_all(),
-        Some(name) => print_one(name)?,
+    let query = format.map(str::trim).filter(|value| !value.is_empty());
+    match query {
+        None | Some("all") | Some("list") => print_all(),
+        Some("categories") | Some("category") => print_categories(),
+        Some(name) if name.starts_with("search:") || name.starts_with("find:") => {
+            let term = name
+                .split_once(':')
+                .map(|(_, term)| term.trim())
+                .unwrap_or("");
+            if term.is_empty() {
+                anyhow::bail!("usage: --support search:<term>");
+            }
+            if !print_search(term) {
+                anyhow::bail!(
+                    "no formats matched `{term}`; run `diff-everything --support` to list supported formats"
+                );
+            }
+        }
+        Some(name) if name.starts_with("category:") => {
+            let term = name
+                .split_once(':')
+                .map(|(_, term)| term.trim())
+                .unwrap_or("");
+            let Some(category) = find_category(term) else {
+                anyhow::bail!(
+                    "unknown category `{term}`; run `diff-everything --support categories`"
+                );
+            };
+            print_category(category);
+        }
+        Some(name) => {
+            if let Some(info) = find_exact(name) {
+                print_one(info);
+            } else if let Some(category) = find_category(name) {
+                print_category(category);
+            } else {
+                anyhow::bail!(
+                    "unknown format `{name}`; run `diff-everything --support` to list supported formats"
+                );
+            }
+        }
     }
     Ok(())
 }
 
-fn print_all() {
-    println!("\nSupported formats\n");
-    let mut categories: Vec<&str> = Vec::new();
+fn normalized(text: &str) -> String {
+    text.trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .replace(['-', '_'], " ")
+}
+
+fn clip_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('\u{2026}');
+    clipped
+}
+
+fn find_exact(name: &str) -> Option<&'static FormatInfo> {
+    let query = name.trim().trim_start_matches('.').to_ascii_lowercase();
+    FORMATS
+        .iter()
+        .find(|info| info.name == query || info.aliases.contains(&query.as_str()))
+}
+
+fn categories() -> Vec<&'static str> {
+    let mut categories = Vec::new();
     for info in FORMATS {
         if !categories.contains(&info.category) {
             categories.push(info.category);
         }
     }
+    categories
+}
+
+fn find_category(query: &str) -> Option<&'static str> {
+    let query = normalized(query);
+    if query.is_empty() {
+        return None;
+    }
+    categories().into_iter().find(|category| {
+        let category = normalized(category);
+        category == query || category.starts_with(&query) || category.contains(&query)
+    })
+}
+
+fn print_wrapped(prefix: &str, continuation: &str, text: &str, width: usize) {
+    let width = width.max(prefix.len() + 16);
+    let mut line = String::new();
+    let mut current_prefix = prefix;
+    for word in text.split_whitespace() {
+        let extra = usize::from(!line.is_empty());
+        if !line.is_empty() && current_prefix.len() + line.len() + extra + word.len() > width {
+            println!("{current_prefix}{line}");
+            line.clear();
+            current_prefix = continuation;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        println!("{current_prefix}{line}");
+    }
+}
+
+fn print_all() {
+    let categories = categories();
+    let alias_count = FORMATS.iter().map(|info| info.aliases.len()).sum::<usize>();
+    println!("\nSupported formats\n");
+    println!(
+        "{} format families, {} aliases, {} categories",
+        FORMATS.len(),
+        alias_count,
+        categories.len()
+    );
+    println!("  Inspect one format:  diff-everything --support <format|alias>");
+    println!("  Search all fields:   diff-everything --support search:<term>");
+    println!("  Browse a category:   diff-everything --support categories\n");
     for category in categories {
-        println!("{category}");
-        for info in FORMATS.iter().filter(|info| info.category == category) {
-            println!("  {:<22} {}", info.name, info.aliases.join(", "));
-            println!("      {}", info.summary);
+        let formats: Vec<&FormatInfo> = FORMATS
+            .iter()
+            .filter(|info| info.category == category)
+            .collect();
+        println!("{category} ({} format(s))", formats.len());
+        println!("{}", "-".repeat((category.len() + 13).min(72)));
+        for info in formats {
+            println!("  {:<22} {}", info.name, info.summary);
+            print_wrapped(
+                "      aliases: ",
+                "               ",
+                &info.aliases.join(", "),
+                98,
+            );
         }
         println!();
     }
-    println!("Run `diff-everything --support <format>` for detailed diff capabilities.");
+    println!(
+        "Run `diff-everything --support <format|alias>` for capabilities, limits, related options and examples."
+    );
 }
 
-fn print_one(name: &str) -> Result<()> {
-    let query = name.to_ascii_lowercase();
-    let query = query.trim_start_matches('.');
-    let Some(info) = FORMATS
-        .iter()
-        .find(|info| info.name == query || info.aliases.contains(&query))
-    else {
-        anyhow::bail!(
-            "unknown format `{name}`; run `diff-everything --support` to list supported formats"
-        );
-    };
-    println!("\n{} [{}]", info.name.to_uppercase(), info.category);
-    println!("Aliases: {}", info.aliases.join(", "));
-    println!("Summary: {}", info.summary);
-    println!("\nDiff capabilities:");
-    for feature in info.features {
-        println!("  - {feature}");
+fn print_categories() {
+    println!("\nSupported categories\n");
+    for category in categories() {
+        let count = FORMATS
+            .iter()
+            .filter(|info| info.category == category)
+            .count();
+        println!("  {category} ({count})");
     }
-    if !info.notes.is_empty() {
-        println!("\nNotes:");
-        for note in info.notes {
-            println!("  - {note}");
+    println!(
+        "\nUse `diff-everything --support category:<name>` or `--support <category>` to list a category."
+    );
+}
+
+fn print_category(category: &str) {
+    let formats: Vec<&FormatInfo> = FORMATS
+        .iter()
+        .filter(|info| info.category == category)
+        .collect();
+    println!("\n{category} ({} format(s))\n", formats.len());
+    for info in formats {
+        println!("  {:<22} {}", info.name, info.summary);
+        print_wrapped(
+            "      aliases: ",
+            "               ",
+            &info.aliases.join(", "),
+            92,
+        );
+    }
+    println!("\nRun `diff-everything --support <format|alias>` for detailed capabilities.");
+}
+
+fn search_match(info: &FormatInfo, query: &str) -> Vec<String> {
+    let needle = query.to_ascii_lowercase();
+    let mut matches = Vec::new();
+    if info.name.to_ascii_lowercase().contains(&needle) {
+        matches.push("name".to_string());
+    }
+    if info
+        .aliases
+        .iter()
+        .any(|alias| alias.to_ascii_lowercase().contains(&needle))
+    {
+        let aliases: Vec<&str> = info
+            .aliases
+            .iter()
+            .copied()
+            .filter(|alias| alias.to_ascii_lowercase().contains(&needle))
+            .collect();
+        matches.push(format!("alias: {}", aliases.join(", ")));
+    }
+    if info.category.to_ascii_lowercase().contains(&needle) {
+        matches.push(format!("category: {}", info.category));
+    }
+    if info.summary.to_ascii_lowercase().contains(&needle) {
+        matches.push(format!("summary: {}", info.summary));
+    }
+    for feature in info.features {
+        if feature.to_ascii_lowercase().contains(&needle) {
+            matches.push(format!("capability: {feature}"));
+            if matches.len() >= 5 {
+                break;
+            }
         }
     }
+    if matches.len() < 5 {
+        for note in info.notes {
+            if note.to_ascii_lowercase().contains(&needle) {
+                matches.push(format!("note: {note}"));
+                if matches.len() >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn print_search(term: &str) -> bool {
+    let hits: Vec<(&FormatInfo, Vec<String>)> = FORMATS
+        .iter()
+        .filter_map(|info| {
+            let matches = search_match(info, term);
+            (!matches.is_empty()).then_some((info, matches))
+        })
+        .collect();
+    if hits.is_empty() {
+        return false;
+    }
+    println!("\nSearch results for `{term}` ({} match(es))\n", hits.len());
+    for (info, matches) in hits {
+        println!("{} [{}]", info.name.to_uppercase(), info.category);
+        print_wrapped("  ", "  ", info.summary, 92);
+        let matched = matches
+            .iter()
+            .take(3)
+            .map(|detail| clip_text(detail, 140))
+            .collect::<Vec<_>>()
+            .join("; ");
+        print_wrapped("  matched: ", "           ", &matched, 92);
+        print_wrapped("  aliases: ", "           ", &info.aliases.join(", "), 92);
+    }
+    println!("\nRun `diff-everything --support <format|alias>` for detailed capabilities.");
+    true
+}
+
+fn category_options(category: &str) -> &'static [&'static str] {
+    match category {
+        "Text and code" => &[
+            "--mode",
+            "--ignore-comments",
+            "--ignore-whitespace",
+            "--ignore-case",
+            "--detail",
+            "--format",
+        ],
+        "Structured data" => &["--detail", "--format", "--max-rows", "--no-limits"],
+        "Tables and spreadsheets" => &[
+            "--detail",
+            "--format",
+            "--key",
+            "--ignore-columns",
+            "--numeric-tolerance",
+            "--compare-formulas",
+            "--max-table-rows",
+            "--max-workbook-cells",
+            "--no-limits",
+        ],
+        "Documents and mail" => &[
+            "--detail",
+            "--format",
+            "--max-entries",
+            "--no-entry-limit",
+            "--pdf-visual",
+            "--pdf-output-dir",
+            "--ocr",
+            "--no-limits",
+        ],
+        "Images and media" => &[
+            "--detail",
+            "--format",
+            "--image-threshold",
+            "--image-heatmap",
+            "--image-side-by-side",
+            "--ocr",
+            "--pdf-visual",
+        ],
+        "Archives and packages" => &[
+            "--detail",
+            "--format",
+            "--max-entries",
+            "--no-entry-limit",
+            "--max-depth",
+            "--max-expanded-bytes",
+            "--no-limits",
+        ],
+        "Disk images" => &[
+            "--detail",
+            "--format",
+            "--max-entries",
+            "--max-depth",
+            "--max-expanded-bytes",
+            "--no-limits",
+        ],
+        "AI and model files" | "3D models" | "Scientific and imaging data" => &[
+            "--detail",
+            "--format",
+            "--max-rows",
+            "--max-expanded-bytes",
+            "--no-limits",
+        ],
+        "Inputs" => &[
+            "--download-timeout",
+            "--aria2",
+            "--no-security-scan",
+            "--git-history",
+        ],
+        _ => &["--detail", "--format", "--max-entries", "--no-limits"],
+    }
+}
+
+fn related_options(info: &FormatInfo) -> Vec<String> {
+    let mut options: Vec<String> = category_options(info.category)
+        .iter()
+        .map(|option| (*option).to_string())
+        .collect();
+    let mut add_from = |text: &str| {
+        let mut rest = text;
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('`') else {
+                break;
+            };
+            let token = &after[..end];
+            let option = token.split_whitespace().next().unwrap_or("");
+            if option.starts_with("--") || option == "-y" {
+                let owns = options.iter().any(|existing| existing == option);
+                if !owns {
+                    options.push(option.to_string());
+                }
+            }
+            rest = &after[end + 1..];
+        }
+    };
+    add_from(info.summary);
+    for feature in info.features {
+        add_from(feature);
+    }
+    for note in info.notes {
+        add_from(note);
+    }
+    options
+}
+
+fn example_extension(info: &FormatInfo) -> &'static str {
+    match info.name {
+        "text" => "txt",
+        "code" => "rs",
+        "structured" => "json",
+        "notebook" => "ipynb",
+        "workbook" => "xlsx",
+        "office" => "docx",
+        "image" => "png",
+        "audio" => "wav",
+        "video" => "mp4",
+        "font" => "ttf",
+        "archive" => "zip",
+        "binary" => "bin",
+        "executable" => "exe",
+        "directory" => "dir",
+        "git-history" => "git",
+        "linked-input" => "zip",
+        "remote-input" => "zip",
+        "package-image" => "deb",
+        "markdown" => "md",
+        "subtitle" => "srt",
+        "certificate" => "pem",
+        "ssh-key" => "pub",
+        "java-class" => "class",
+        "dotnet-metadata" => "dll",
+        "redis-rdb" => "rdb",
+        "berkeley-db" => "db",
+        "rocksdb-sstable" => "sst",
+        "matlab" => "mat",
+        "dicom" => "dcm",
+        "arrow-ipc" => "arrow",
+        "messagepack" => "msgpack",
+        "flatbuffers" => "bin",
+        "pytorch" => "pt",
+        "numpy" => "npy",
+        "protobuf" => "pb",
+        "lua-bytecode" => "luac",
+        "git-index" => "index",
+        "regf" => "reg",
+        _ if info.name.len() <= 8 && info.name.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
+            info.name
+        }
+        _ => info
+            .aliases
+            .iter()
+            .find(|alias| {
+                **alias != info.name
+                    && alias.len() <= 8
+                    && alias.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .or_else(|| {
+                info.aliases
+                    .iter()
+                    .find(|alias| alias.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            })
+            .copied()
+            .unwrap_or(info.name),
+    }
+}
+
+fn example_command(info: &FormatInfo) -> String {
+    match info.name {
+        "directory" => "diff-everything left/ right/ --detail full".to_string(),
+        "git-history" => "diff-everything repo-a repo-b --git-history --detail full".to_string(),
+        "linked-input" => "diff-everything https://host/old.zip https://host/new.zip".to_string(),
+        "remote-input" => "diff-everything webdav://host/left webdav://host/right".to_string(),
+        _ => {
+            let extension = example_extension(info);
+            format!("diff-everything old.{extension} new.{extension} --detail full")
+        }
+    }
+}
+
+fn print_one(info: &FormatInfo) {
+    println!("\n{} [{}]", info.name.to_uppercase(), info.category);
+    println!(
+        "{}",
+        "=".repeat((info.name.len() + info.category.len() + 3).max(24))
+    );
+    println!("\nSummary");
+    print_wrapped("  ", "  ", info.summary, 92);
+    println!("\nNames / aliases");
+    print_wrapped("  ", "  ", &info.aliases.join(", "), 92);
+    println!("\nDiff capabilities ({})", info.features.len());
+    for (index, feature) in info.features.iter().enumerate() {
+        let prefix = format!("  {:>2}. ", index + 1);
+        let continuation = " ".repeat(prefix.len());
+        print_wrapped(&prefix, &continuation, feature, 92);
+    }
+    if !info.notes.is_empty() {
+        println!("\nLimits and notes ({})", info.notes.len());
+        for note in info.notes {
+            print_wrapped("  - ", "    ", note, 92);
+        }
+    }
+    let options = related_options(info);
+    if !options.is_empty() {
+        println!("\nRelated options");
+        let line = options.join(", ");
+        print_wrapped("  ", "  ", &line, 92);
+    }
+    println!("\nExample");
+    println!("  {}", example_command(info));
+    let related: Vec<&str> = FORMATS
+        .iter()
+        .filter(|other| other.category == info.category && other.name != info.name)
+        .map(|other| other.name)
+        .collect();
+    if !related.is_empty() {
+        println!("\nRelated formats ({})", info.category);
+        print_wrapped("  ", "  ", &related.join(", "), 92);
+    }
     println!("\nDetail: concise caps units; full keeps the complete comparison.");
-    Ok(())
 }
 
 #[cfg(test)]

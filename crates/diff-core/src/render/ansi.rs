@@ -1,7 +1,9 @@
 use crate::model::*;
 use crate::render::{
-    RenderOptions, display_path, human_size, image_animation_summary, image_changed_frame_lines,
-    input_truncation_details, marker_for, sanitize_controls, summary_parts_for, truncate_chars,
+    RenderOptions, body_truncation_label, decompiled_truncation_label, detail_truncation_details,
+    display_path, human_size, image_animation_summary, image_changed_frame_lines,
+    input_truncation_details, input_truncation_notice, marker_for, sanitize_controls,
+    summary_parts_for, truncate_chars,
 };
 use std::fmt::Write;
 
@@ -115,8 +117,9 @@ fn render_plain_header(report: &DiffReport, options: &RenderOptions, out: &mut S
     if report.completeness.is_input_truncated() {
         let _ = writeln!(
             out,
-            "completeness: {} (part of the input was skipped by limits; counts cover only compared entries)",
-            paint("TRUNCATED", BOLD_YELLOW, options.color)
+            "completeness: {} ({})",
+            paint("TRUNCATED", BOLD_YELLOW, options.color),
+            input_truncation_notice(report)
         );
         for detail in input_truncation_details(report) {
             let _ = writeln!(out, "  input: {}", truncate_chars(&detail, 500));
@@ -127,6 +130,9 @@ fn render_plain_header(report: &DiffReport, options: &RenderOptions, out: &mut S
             "completeness: {} (all input was compared; some report detail was capped by limits)",
             paint("DETAIL TRUNCATED", YELLOW, options.color)
         );
+        for detail in detail_truncation_details(report) {
+            let _ = writeln!(out, "  detail: {}", truncate_chars(&detail, 500));
+        }
     }
     let _ = writeln!(out, "elapsed: {} ms", report.elapsed_ms);
 }
@@ -178,7 +184,7 @@ fn render_rich_header(report: &DiffReport, options: &RenderOptions, out: &mut St
             "{} {}",
             field_label("completeness", options),
             paint(
-                "TRUNCATED (part of the input was skipped by limits; counts cover only compared entries)",
+                &format!("TRUNCATED ({})", input_truncation_notice(report)),
                 BOLD_YELLOW,
                 options.color
             )
@@ -202,6 +208,14 @@ fn render_rich_header(report: &DiffReport, options: &RenderOptions, out: &mut St
                 options.color
             )
         );
+        for detail in detail_truncation_details(report) {
+            let _ = writeln!(
+                out,
+                "         {} {}",
+                paint("!", YELLOW, options.color),
+                truncate_chars(&detail, 500)
+            );
+        }
     }
     let _ = writeln!(
         out,
@@ -244,12 +258,13 @@ fn section_rule(title: &str, options: &RenderOptions, out: &mut String) {
 
 fn render_decompiled(report: &DiffReport, options: &RenderOptions, out: &mut String) {
     if let Some(decompiled) = &report.decompiled {
-        render_decompiled_content(decompiled, 0, options, out);
+        render_decompiled_content(decompiled, report.completeness, 0, options, out);
     }
 }
 
 fn render_decompiled_content(
     decompiled: &DecompilationDiff,
+    completeness: ComparisonCompleteness,
     indent: usize,
     options: &RenderOptions,
     out: &mut String,
@@ -263,8 +278,8 @@ fn render_decompiled_content(
         diff.added_lines,
         diff.removed_lines
     );
-    if decompiled.truncated || diff.truncated {
-        header.push_str(" (truncated)");
+    if let Some(reason) = decompiled_truncation_label(decompiled, completeness) {
+        header.push_str(&format!(" ({reason})"));
     }
     let _ = writeln!(
         out,
@@ -329,8 +344,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 "{pad}{marker} {label}{}: +{} -{}",
                 diff.format, diff.added_lines, diff.removed_lines
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             if diff.encoding_left != diff.encoding_right {
@@ -349,8 +364,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 "{pad}{marker} {label}{} tokens: +{} -{}",
                 diff.language, diff.added_tokens, diff.removed_tokens
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for chunk in &diff.chunks {
@@ -372,8 +387,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 diff.modified_nodes,
                 diff.moved_nodes
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for chunk in &diff.chunks {
@@ -402,8 +417,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 diff.changed_cells.len(),
                 diff.cells_moved
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for cell in &diff.changed_cells {
@@ -436,8 +451,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
             if breaking > 0 {
                 header.push_str(&format!(", {breaking} breaking"));
             }
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for change in &diff.changes {
@@ -495,8 +510,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 diff.tables.len(),
                 diff.media.len()
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for field in &diff.metadata {
@@ -629,8 +644,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 diff.slides_removed,
                 diff.slides_moved
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for slide in &diff.slides {
@@ -738,8 +753,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                     .filter(|row| matches!(row.kind, RowChangeKind::Changed | RowChangeKind::Moved))
                     .count()
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             if !diff.columns_added.is_empty() {
@@ -805,8 +820,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                     .map(|sheet| sheet.cells.len())
                     .sum::<usize>()
             );
-            if diff.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for name in &diff.sheets_added {
@@ -957,11 +972,14 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
             }
         }
         DiffBody::Image(diff) => {
-            let _ = writeln!(
-                out,
+            let mut header = format!(
                 "{pad}{marker} {label}image: {}x{} -> {}x{}",
                 diff.left_width, diff.left_height, diff.right_width, diff.right_height
             );
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
+            }
+            let _ = writeln!(out, "{header}");
             let mut detail = format!(
                 "{} pixels differ ({:.2}%), max channel delta {}",
                 diff.differing_pixels,
@@ -1018,11 +1036,14 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
             }
         }
         DiffBody::Audio(diff) => {
-            let _ = writeln!(
-                out,
+            let mut header = format!(
                 "{pad}{marker} {label}audio: {} {}ms -> {} {}ms",
                 diff.left_format, diff.left_duration_ms, diff.right_format, diff.right_duration_ms
             );
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
+            }
+            let _ = writeln!(out, "{header}");
             let _ = writeln!(
                 out,
                 "{pad}  bitrate {} -> {}, sample rate {} -> {}, channels {} -> {}",
@@ -1064,17 +1085,12 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
             if let Some(waveform) = &diff.waveform {
                 let _ = writeln!(
                     out,
-                    "{pad}  waveform: {} Hz, {} ch, {} ms windows, max delta {:.4}, {} changed{}",
+                    "{pad}  waveform: {} Hz, {} ch, {} ms windows, max delta {:.4}, {} changed",
                     waveform.sample_rate,
                     waveform.channels,
                     waveform.window_ms,
                     waveform.max_delta,
                     waveform.changed_windows,
-                    if waveform.truncated {
-                        " (truncated)"
-                    } else {
-                        ""
-                    }
                 );
                 for (index, (left, right)) in waveform
                     .left
@@ -1099,8 +1115,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 header.push_str(", ");
                 header.push_str(&tail.description());
             }
-            if diff.truncated {
-                header.push_str(" (detail truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             for row in &diff.rows {
@@ -1121,8 +1137,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 "{pad}{marker} {label}directory: {} entries",
                 directory.total_entries
             );
-            if directory.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             render_entries(&directory.entries, indent + 2, options, out);
@@ -1132,8 +1148,8 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
                 "{pad}{marker} {label}{} archive: {} entries",
                 archive.format, archive.total_entries
             );
-            if archive.truncated {
-                header.push_str(" (truncated)");
+            if let Some(reason) = body_truncation_label(node) {
+                header.push_str(&format!(" ({reason})"));
             }
             let _ = writeln!(out, "{header}");
             render_entries(&archive.entries, indent + 2, options, out);
@@ -1183,7 +1199,7 @@ fn render_node(node: &DiffNode, indent: usize, options: &RenderOptions, out: &mu
         }
     }
     if let Some(decompiled) = &node.decompiled {
-        render_decompiled_content(decompiled, indent + 2, options, out);
+        render_decompiled_content(decompiled, node.completeness, indent + 2, options, out);
     }
 }
 

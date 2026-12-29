@@ -168,7 +168,16 @@ crates. Construct a report with `DiffReport::new(...)` and options with
 part of the input; an equal verdict exits `3`) and `DetailTruncated` (all input
 was compared, but a report-detail cap omitted rendered rows/cells/hunks/class
 bodies; exit codes are unchanged). Merge precedence is `Truncated` >
-`DetailTruncated` > `Complete`.
+`DetailTruncated` > `Complete`. Human renderers derive cause-specific labels
+centrally in `render/mod.rs`: input truncation names limit categories (entry,
+depth, expanded-byte budget, row, page, size, duplicate archive entries,
+scan/read incomplete) plus the first concrete warnings, while detail truncation
+names each body's capped unit and option (text/token/tree hunks, table rows,
+workbook cells, structured changes, document blocks, slide shapes, binary hex
+rows or summary-only, image regions/animation, waveform windows, decompiled
+bodies/hunks, and container entries) with affected paths. JSON retains the
+existing structured `completeness` field, body truncation flags and warnings
+without a schema change.
 
 `DiffNode` is a recursive tree:
 
@@ -499,8 +508,9 @@ ordered output; malformed inputs keep the existing binary-diff fallback.
 
 ## Supported Format Catalog
 
-- `diff-cli/src/support.rs` contains a static catalog of format families, aliases, summaries, diff capabilities and notes.
-- `--support` prints the catalog grouped by category; `--support FORMAT` resolves a case-insensitive name or alias and prints the full capability list.
+- `diff-cli/src/support.rs` contains a static catalog of 112 format families, 368 aliases and 13 categories with summaries, diff capabilities and notes.
+- `--support` prints the overview grouped by category with counts, alias lists and quick-use commands (`all`/`list` are explicit equivalents); `--support FORMAT` resolves a case-insensitive name or alias to a detailed card: summary, names/aliases, numbered capabilities, limits/notes, related options (category defaults plus `--flag` references discovered in the entry), example invocation and related formats.
+- `--support categories` lists categories with counts; `--support category:<name>` (or a bare category name) lists that category; `--support search:<term>` performs case-insensitive full-text matching across names, aliases, categories, summaries, capabilities and notes. Unknown formats, categories and empty search results exit `2` with guidance.
 - The catalog is display-only: it does not change format detection, dispatch or comparison behavior.
 - `--version` intentionally omits the feature list; use `--support` for capability discovery.
 
@@ -517,7 +527,7 @@ ordered output; malformed inputs keep the existing binary-diff fallback.
 - The package/display version is `2.0.2`, codename `Cyprus`.
 - `tools/bump-version.py <version> <codename>` updates `Cargo.toml`, `Cargo.lock`, `TOOL_CODENAME`/`TOOL_VERSION`, the CLI version constants, the version CLI test, README and this document. `python tools/bump-version.py --check` verifies they agree and runs in CI and the release preflight job.
 - `diff-cli/build.rs` captures the git commit, Cargo target/profile and `rustc --version` at compile time. Missing git data falls back to `unknown`. `SOURCE_DATE_EPOCH` pins the embedded build timestamp for reproducible builds.
-- `-V` / `version` exposes the short semantic version; `--version` / `long_version` appends commit, build profile/target, rustc, license and repository metadata. Build metadata is display-only and does not affect diff behavior.
+- `-V` prints the short one-line version (`diff-everything <version> (<codename>) built <UTC>`); `--version` is handled before comparison startup and prints an aligned bordered card with title/version and rows for commit, build profile/target, build time, rustc, license and repository. The card uses ANSI accents only when stdout is a terminal and neither `--no-color` nor `NO_COLOR` is set; piped output is plain and aligned. Clap's automatic version flag is disabled so `-V` and `--version` keep their distinct short/long behavior while `--help` retains the `-V, --version` entry. Build metadata is display-only and does not affect diff behavior.
 
 ## Release Automation
 

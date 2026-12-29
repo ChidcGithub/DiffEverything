@@ -38,29 +38,14 @@ const SHORT_VERSION: &str = concat!(
     env!("BUILD_TIME")
 );
 
-const LONG_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    " (Cyprus)\n",
-    "Commit:     ",
-    env!("BUILD_COMMIT"),
-    "\n",
-    "Build:      ",
-    env!("BUILD_PROFILE"),
-    " / ",
-    env!("BUILD_TARGET"),
-    "\n",
-    "Built:      ",
-    env!("BUILD_TIME"),
-    "\n",
-    "Rust:       ",
-    env!("BUILD_RUSTC"),
-    "\n",
-    "License:    ",
-    env!("CARGO_PKG_LICENSE"),
-    "\n",
-    "Repository: ",
-    env!("CARGO_PKG_REPOSITORY")
-);
+const VERSION_DISPLAY: &str = concat!(env!("CARGO_PKG_VERSION"), " (Cyprus)");
+const BUILD_COMMIT: &str = env!("BUILD_COMMIT");
+const BUILD_PROFILE: &str = env!("BUILD_PROFILE");
+const BUILD_TARGET: &str = env!("BUILD_TARGET");
+const BUILD_TIME: &str = env!("BUILD_TIME");
+const BUILD_RUSTC: &str = env!("BUILD_RUSTC");
+const LICENSE: &str = env!("CARGO_PKG_LICENSE");
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
 const CLI_AFTER_HELP: &str = "\
 Examples:
@@ -98,7 +83,7 @@ difference ratio; --verdict adds it to concise reports too.";
     name = "diff-everything",
     bin_name = "diff-everything",
     version = SHORT_VERSION,
-    long_version = LONG_VERSION,
+    disable_version_flag = true,
     about = "Compare files, folders, archives, documents, media, links and Git histories",
     long_about = "DiffEverything compares files, folders, archives, documents, media, binaries, remote links and Git repositories. Formats are detected automatically and reports are rendered as ANSI, TUI, JSON, Markdown, HTML or unified diff.",
     after_help = CLI_AFTER_HELP,
@@ -112,6 +97,10 @@ struct Cli {
     left: Option<PathBuf>,
     /// Right / new input (optional with --load-session)
     right: Option<PathBuf>,
+
+    /// Print version
+    #[arg(short = 'V', long = "version", display_order = 1000)]
+    version: bool,
 
     /// Lines of context around text changes
     #[arg(
@@ -854,11 +843,17 @@ fn normalized_args() -> Vec<OsString> {
 }
 
 fn run() -> Result<i32> {
-    let matches = Cli::command().get_matches_from(normalized_args());
+    let raw_args = normalized_args();
+    let long_version_requested = requests_long_version(&raw_args);
+    let matches = Cli::command().get_matches_from(raw_args);
     let detail_explicit = matches.value_source("detail") == Some(ValueSource::CommandLine);
     let jobs_explicit = matches.value_source("jobs") == Some(ValueSource::CommandLine);
     let cli = Cli::from_arg_matches(&matches)?;
     error_report::set_no_color(cli.no_color);
+    if cli.version {
+        print_version(cli.no_color, long_version_requested);
+        return Ok(0);
+    }
     let hash_algorithm = if cli.sha128 {
         Some(HashAlgorithm::Sha128)
     } else if cli.sha256 {
@@ -1825,6 +1820,80 @@ fn exit_code(report: &DiffReport) -> i32 {
     } else {
         1
     }
+}
+
+fn requests_long_version(args: &[OsString]) -> bool {
+    let mut after_separator = false;
+    for arg in args.iter().skip(1) {
+        if after_separator {
+            continue;
+        }
+        if arg == "--" {
+            after_separator = true;
+            continue;
+        }
+        if let Some(text) = arg.to_str()
+            && (text == "--version" || text.starts_with("--version="))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn print_version(no_color: bool, long: bool) {
+    if !long {
+        println!("diff-everything {SHORT_VERSION}");
+        return;
+    }
+    let color = !no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
+    const CYAN: &str = "\x1b[1;36m";
+    const DIM: &str = "\x1b[2m";
+    const RESET: &str = "\x1b[0m";
+    let paint = |text: &str, code: &str| -> String {
+        if color {
+            format!("{code}{text}{RESET}")
+        } else {
+            text.to_string()
+        }
+    };
+    let title = format!("DiffEverything {VERSION_DISPLAY}");
+    let label_width = 11usize;
+    let rows: [(&str, String); 6] = [
+        ("Commit:", BUILD_COMMIT.to_string()),
+        ("Build:", format!("{BUILD_PROFILE} / {BUILD_TARGET}")),
+        ("Built:", BUILD_TIME.to_string()),
+        ("Rust:", BUILD_RUSTC.to_string()),
+        ("License:", LICENSE.to_string()),
+        ("Repository:", REPOSITORY.to_string()),
+    ];
+    let row_content = |label: &str, value: &str| format!("  {label:<label_width$} {value}");
+    let content_width = rows
+        .iter()
+        .map(|(label, value)| row_content(label, value).chars().count())
+        .chain(std::iter::once(title.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let border = format!("+{}+", "=".repeat(content_width + 2));
+    let separator = format!("| {} |", "-".repeat(content_width));
+    println!("{}", paint(&border, CYAN));
+    println!(
+        "| {}{} |",
+        paint(&title, CYAN),
+        " ".repeat(content_width.saturating_sub(title.chars().count()))
+    );
+    println!("{}", paint(&separator, DIM));
+    for (label, value) in rows {
+        let plain = row_content(label, &value);
+        let padding = " ".repeat(content_width.saturating_sub(plain.chars().count()));
+        println!(
+            "|   {} {}{} |",
+            paint(&format!("{label:<label_width$}"), CYAN),
+            value,
+            padding
+        );
+    }
+    println!("{}", paint(&border, CYAN));
 }
 
 fn render_sync_plan(plan: &diff_core::sync::SyncPlan) -> String {

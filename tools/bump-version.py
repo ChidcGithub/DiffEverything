@@ -111,7 +111,7 @@ def transform(version: str, codename: str) -> dict[Path, str]:
     )
     text = replace_exact(
         text,
-        rf'(" \(){codename_re}(\)\\n")',
+        rf'(" \(){codename_re}(\)")',
         rf"\g<1>{codename}\g<2>",
         1,
         path,
@@ -147,7 +147,7 @@ def transform(version: str, codename: str) -> dict[Path, str]:
         text,
         rf"(DiffEverything ){version_re} \({codename_re}\)",
         rf"\g<1>{version} ({codename})",
-        2,
+        3,
         path,
     )
     files[path] = text

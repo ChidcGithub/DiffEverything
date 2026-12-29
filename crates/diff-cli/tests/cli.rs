@@ -64,7 +64,10 @@ fn head_last_and_filter_select_text_content() {
     assert!(head_text.contains("-alpha"), "{head_text}");
     assert!(head_text.contains("-beta"), "{head_text}");
     assert!(!head_text.contains("delta"), "{head_text}");
-    assert!(head_text.contains("(truncated)"), "{head_text}");
+    assert!(
+        head_text.contains("text lines capped by display selection"),
+        "{head_text}"
+    );
 
     let last = run_str(&[old, new, "--no-color", "--last", "2", "--context", "0"]);
     let last_text = stdout(&last);
@@ -957,6 +960,10 @@ fn detail_truncation_is_labeled_separately_from_skipped_input() {
     let text = stdout(&ansi);
     assert!(text.contains("DETAIL TRUNCATED"), "{text}");
     assert!(text.contains("all input was compared"), "{text}");
+    assert!(
+        text.contains("table changed rows capped (--max-table-rows)"),
+        "{text}"
+    );
     assert!(
         !text.contains("part of the input was skipped by limits"),
         "{text}"
@@ -2707,6 +2714,37 @@ fn version_reports_codename_and_build_info() {
         assert!(text.contains(field), "missing {field}\n{text}");
     }
     assert!(!text.contains("Features:"), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= 8, "{text}");
+    assert!(lines[0].starts_with("+="), "{text}");
+    assert!(lines.last().unwrap().starts_with("+="), "{text}");
+    let width = lines[0].chars().count();
+    assert!(
+        lines.iter().all(|line| line.chars().count() == width),
+        "version card lines should align without color:\n{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("|   Commit:     ")),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("|   Build:      ")),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("|   Built:      ")),
+        "{text}"
+    );
+    assert!(
+        !text.contains('\x1b'),
+        "piped version output should not use ANSI: {text}"
+    );
 
     let short = run_str(&["-V"]);
     assert_eq!(short.status.code(), Some(0), "{}", stderr(&short));
@@ -2749,6 +2787,208 @@ fn support_lists_formats_and_details() {
         "{}",
         stderr(&unknown)
     );
+}
+
+#[test]
+fn support_catalog_lists_categories_and_searches() {
+    let categories = run_str(&["--support", "categories"]);
+    assert_eq!(categories.status.code(), Some(0), "{}", stderr(&categories));
+    let categories_text = stdout(&categories);
+    for expected in [
+        "Supported categories",
+        "Text and code",
+        "Structured data",
+        "Inputs",
+    ] {
+        assert!(
+            categories_text.contains(expected),
+            "missing {expected}\n{categories_text}"
+        );
+    }
+
+    let category = run_str(&["--support", "category:images"]);
+    assert_eq!(category.status.code(), Some(0), "{}", stderr(&category));
+    let category_text = stdout(&category);
+    assert!(
+        category_text.contains("Images and media ("),
+        "{category_text}"
+    );
+    assert!(category_text.contains("ico"), "{category_text}");
+
+    let list = run_str(&["--support", "list"]);
+    assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+    assert!(
+        stdout(&list).contains("Supported formats"),
+        "{}",
+        stdout(&list)
+    );
+
+    let search = run_str(&["--support", "search:parquet"]);
+    assert_eq!(search.status.code(), Some(0), "{}", stderr(&search));
+    let search_text = stdout(&search);
+    assert!(
+        search_text.contains("Search results for `parquet`"),
+        "{search_text}"
+    );
+    assert!(
+        search_text.contains("PARQUET [Serialized data]"),
+        "{search_text}"
+    );
+    assert!(search_text.contains("matched:"), "{search_text}");
+
+    let alias = run_str(&["--support", "yml"]);
+    assert_eq!(alias.status.code(), Some(0), "{}", stderr(&alias));
+    assert!(
+        stdout(&alias).contains("YAML [Structured data]"),
+        "{}",
+        stdout(&alias)
+    );
+
+    let unknown_category = run_str(&["--support", "category:nope"]);
+    assert_eq!(
+        unknown_category.status.code(),
+        Some(2),
+        "{}",
+        stderr(&unknown_category)
+    );
+    assert!(
+        stderr(&unknown_category).contains("unknown category"),
+        "{}",
+        stderr(&unknown_category)
+    );
+
+    let no_match = run_str(&["--support", "search:zzzz-no-such-format"]);
+    assert_eq!(no_match.status.code(), Some(2), "{}", stderr(&no_match));
+    assert!(
+        stderr(&no_match).contains("no formats matched"),
+        "{}",
+        stderr(&no_match)
+    );
+}
+
+#[test]
+fn truncation_reasons_are_specific_across_output_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    for index in 0..3 {
+        std::fs::write(
+            left.join(format!("f{index}.txt")),
+            format!("same {index}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            right.join(format!("f{index}.txt")),
+            format!("same {index}\n"),
+        )
+        .unwrap();
+    }
+
+    let entry_notice = "part of the input was skipped by limits: entry limit;";
+    let bin_ansi = run_str(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--max-entries",
+        "1",
+        "--no-color",
+        "--no-progress",
+    ]);
+    assert_eq!(bin_ansi.status.code(), Some(3), "{}", stderr(&bin_ansi));
+    assert!(
+        stdout(&bin_ansi).contains(entry_notice),
+        "{}",
+        stdout(&bin_ansi)
+    );
+    assert!(
+        stdout(&bin_ansi).contains("directory entry limit"),
+        "{}",
+        stdout(&bin_ansi)
+    );
+    for format in ["markdown", "html", "unified"] {
+        let output = run_str(&[
+            left.to_str().unwrap(),
+            right.to_str().unwrap(),
+            "--max-entries",
+            "1",
+            "--format",
+            format,
+            "--no-color",
+            "--no-progress",
+        ]);
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains("part of the input was skipped by limits: entry limit;"),
+            "{format}: {text}"
+        );
+        assert!(text.contains("directory entry limit"), "{format}: {text}");
+    }
+
+    let table_left = dir.path().join("left.csv");
+    let table_right = dir.path().join("right.csv");
+    std::fs::write(&table_left, "id,name\n1,Alice\n2,Bob\n3,Carol\n").unwrap();
+    std::fs::write(&table_right, "id,name\n1,Alicia\n2,Robert\n3,Caroline\n").unwrap();
+    let table_reason = "table changed rows capped (--max-table-rows)";
+    for format in ["ansi", "markdown", "html", "unified"] {
+        let mut args = vec![
+            table_left.to_str().unwrap(),
+            table_right.to_str().unwrap(),
+            "--detail",
+            "full",
+            "--max-table-rows",
+            "1",
+            "--no-color",
+            "--no-progress",
+        ];
+        if format != "ansi" {
+            args.extend(["--format", format]);
+        }
+        let output = run_str(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let text = stdout(&output);
+        if format == "unified" {
+            assert!(
+                text.contains("# detail truncated: all input was compared"),
+                "{format}: {text}"
+            );
+        } else {
+            assert!(text.contains("DETAIL TRUNCATED"), "{format}: {text}");
+        }
+        assert!(text.contains(table_reason), "{format}: {text}");
+        assert!(
+            !text.contains("part of the input was skipped by limits"),
+            "{format}: {text}"
+        );
+    }
+
+    let big_left = dir.path().join("old.bin");
+    let big_right = dir.path().join("new.bin");
+    std::fs::write(&big_left, "alpha\nbeta\n").unwrap();
+    std::fs::write(&big_right, "alphax\nbetax\n").unwrap();
+    let summary_reason = "summary only (detail truncated by --max-file-bytes detailed-diff limit)";
+    for format in ["ansi", "markdown", "html", "unified"] {
+        let mut args = vec![
+            big_left.to_str().unwrap(),
+            big_right.to_str().unwrap(),
+            "--max-file-bytes",
+            "4",
+            "--no-color",
+            "--no-progress",
+        ];
+        if format != "ansi" {
+            args.extend(["--format", format]);
+        }
+        let output = run_str(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains(summary_reason), "{format}: {text}");
+        assert!(
+            !text.contains("part of the input was skipped by limits"),
+            "{format}: {text}"
+        );
+    }
 }
 
 #[test]

@@ -60,9 +60,11 @@ diff-everything old.csv new.csv --key id
 # compare documents and emit Markdown
 diff-everything old.docx new.docx --format markdown --output report.md
 
-# list supported formats, or inspect one format's capabilities
+# list supported formats, inspect one format, browse categories or search
 diff-everything --support
 diff-everything --support parquet
+diff-everything --support categories
+diff-everything --support search:parquet
 ```
 
 Example output:
@@ -343,16 +345,21 @@ Build locally with `cargo build --release -p diff-cli` (standard), add `--no-def
 .\target\release\diff-everything.exe smb://user:pass@host:445/share/old.txt smb://host/share/new.txt --remote-user user --remote-password pass
 ```
 
-`--version` prints the codename plus commit/build/Rust metadata; `-V` prints the short version including the compile time:
+`--version` prints a bordered, aligned metadata card (plain text when piped or with `--no-color`/`NO_COLOR`, cyan accents on a terminal); `-V` prints the short version including the compile time:
 
 ```text
 diff-everything 2.0.2 (Cyprus) built 2026-12-19 02:16:09 UTC
-Commit:     <git-commit>
-Build:      release / <target-triple>
-Built:      <build-time>
-Rust:       <rustc-version>
-License:    MIT
-Repository: https://github.com/ChidcGithub/DiffEverything
+
++=============================================================+
+| DiffEverything 2.0.2 (Cyprus)                               |
+| ----------------------------------------------------------- |
+|   Commit:     <git-commit>                                  |
+|   Build:      release / <target-triple>                     |
+|   Built:      <build-time>                                  |
+|   Rust:       <rustc-version>                               |
+|   License:    MIT                                           |
+|   Repository: https://github.com/ChidcGithub/DiffEverything |
++=============================================================+
 ```
 
 ## Structured Documents, Slides and Spreadsheets
@@ -364,7 +371,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 - XLSX/XLS/ODS compare sheet order, renames, hidden sheets/rows/columns, merged ranges, defined names, drawing/chart references, conditional-formatting rules and cached cell values. `--compare-formulas` adds formula text; row insertion/deletion is aligned so later rows do not become thousands of shifted cell changes.
 - CSV/TSV uses keyed alignment when `--key` is present and LCS row alignment otherwise. Duplicate keys are reported as `key#2` instead of being overwritten; encoding/BOM detection, `--ignore-columns` and `--numeric-tolerance` are supported.
 - HTML reports include side-by-side tables for changed document blocks, slide titles/notes and workbook cells, in addition to the compact change list.
-- Any parser failure falls back to the previous text or binary comparison and emits a warning. Limits that skip input (document blocks, slides, archive entries, directory scans, depth, budget) mark `TRUNCATED` and exit code `3` when the comparison is equal but incomplete. Caps that only omit rendered report detail (changed table rows, workbook cells, structured changes, DEX class bodies, hunks) mark `DETAIL TRUNCATED`; the input was fully compared and exit codes are unchanged.
+- Any parser failure falls back to the previous text or binary comparison and emits a warning. Limits that skip input (document blocks, slides, archive entries, directory scans, depth, budget) mark `TRUNCATED` and exit code `3` when the comparison is equal but incomplete. Caps that only omit rendered report detail (changed table rows, workbook cells, structured changes, DEX class bodies, hunks) mark `DETAIL TRUNCATED`; the input was fully compared and exit codes are unchanged. Notices name the specific cause instead of a single generic label: input notices name categories such as `entry limit`, `depth limit`, `expanded-byte budget`, `row limit`, `page limit`, `size limit`, `duplicate archive entries` or `scan/read incomplete`, while detail notices and node headers name the capped unit and option (for example `table changed rows capped (--max-table-rows)`, `binary hex rows capped (--max-rows)`, `text hunks capped (hunk limit)`, `summary only (detail truncated by --max-file-bytes detailed-diff limit)` or `workbook changes/cells capped (--max-workbook-cells)`).
 - To keep the CLI small, document and slide item limits share the existing `--max-entries` / `--no-entry-limit` / `--no-limits` controls instead of adding separate flags.
 
 ## CLI Options
@@ -373,7 +380,7 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 |---|---|
 | **General** | |
 | `<LEFT>` `<RIGHT>` | Two files or directories; HTTP(S) file links, Git repository URLs, and WebDAV / SFTP / SMB URLs are also accepted |
-| `-h, --help` / `-V, --version` | Grouped help / short version with compile time; `--version` adds commit, build target/profile, compile time, Rust, license and repository metadata |
+| `-h, --help` / `-V, --version` | Grouped help / short version with compile time; `--version` shows an aligned metadata card with commit, build target/profile, compile time, Rust, license and repository |
 | **Comparison** | |
 | `--mode <text\|token\|tree\|graph>` | Diff mode: line text, tokens, syntax tree, or graph events |
 | `--context <N>` | Lines of context around text changes (default 3) |
@@ -439,11 +446,11 @@ Repository: https://github.com/ChidcGithub/DiffEverything
 | `--objdump <FILE>` | External objdump path (embedded pure-Rust decoders are default) |
 | **External tools & help** | |
 | `--external-tool <PROGRAM>` / `--external-arg <ARG>` | Delegate comparison to an external program; LEFT/RIGHT are appended; extra args repeatable |
-| `--support [FORMAT]` | List every supported format, or show all diff capabilities for one format |
+| `--support [FORMAT\|categories\|category:<name>\|search:<term>\|all\|list]` | List every supported format grouped by category with counts and quick-use guidance; inspect one format or alias for summary, numbered capabilities, limits/notes, related options, example and related formats; browse categories or full-text search the catalog |
 
-Filtering affects display only; it does not change comparison status, exit codes or summary counts. `--head` / `--last` mark truncated output with `(truncated)`.
+Filtering affects display only; it does not change comparison status, exit codes or summary counts. `--head` / `--last` mark truncated text output as `text lines capped by display selection` (other caps name their specific cause, for example a hunk limit, `--max-table-rows`, `--max-workbook-cells`, `--max-rows` or `--max-file-bytes`).
 
-Exit codes: `0` same, `1` differences or merge conflicts, `2` runtime error, `3` indeterminate (nothing differed among the compared part, but a limit omitted part of the input, so equality is not proven). Detail-only report truncation (`DETAIL TRUNCATED`) does not change exit codes. ANSI, Markdown, HTML and unified reports place the input-truncation notice and limit reason next to the summary.
+Exit codes: `0` same, `1` differences or merge conflicts, `2` runtime error, `3` indeterminate (nothing differed among the compared part, but a limit omitted part of the input, so equality is not proven). Detail-only report truncation (`DETAIL TRUNCATED`) does not change exit codes. ANSI, Markdown, HTML and unified reports place the input-truncation notice with named limit categories and the first limit warnings next to the summary, and detail-truncation notices list the specific capped units and affected paths.
 
 ## Architecture
 
@@ -560,7 +567,7 @@ elapsed  7 ms
 - `cargo build --release` is the only optimized profile: `opt-level = 3`, thin LTO, four codegen units and symbol stripping. Thin LTO keeps the binary close to a fat-LTO build while building roughly three times faster, and `cargo test --release` shares the same dependency artifacts, so the tested and the shipped binary come from one profile.
 - `crates/diff-core/tests/integration.rs` is the single integration-test target; the six case modules are included from `tests/cases/` and no longer produce six separate link steps.
 - Unit tests live outside `src/` in `tests/unit/<source path>.rs`; each source file mounts them with `#[cfg(test)] #[path]`, keeping private access without test code in the source files.
-- Every comparison carries a shared `ResourceBudget`: archive readers and decompressors charge the bytes they unpack atomically, so rayon workers cannot race past the cap, and the budget latches when spent. Containers that omitted entries (archive entry caps, directory scan stop, depth limit, budget exhaustion) propagate `ComparisonCompleteness::Truncated` (input skipped) up the `DiffNode` tree into `DiffReport.completeness`; the CLI then exits `3` instead of `0` when nothing differed but the input was not fully compared. Report-detail caps (changed table rows, workbook cells, structured changes, DEX class bodies/one-sided class sets, hunks, binary rows) propagate `ComparisonCompleteness::DetailTruncated` instead: all input was compared, the verdict covers it, and exit codes are unchanged. Summary counters carry a partial-comparison qualifier and the input-truncation notice with the first limit reasons appears next to the summary in every renderer.
+- Every comparison carries a shared `ResourceBudget`: archive readers and decompressors charge the bytes they unpack atomically, so rayon workers cannot race past the cap, and the budget latches when spent. Containers that omitted entries (archive entry caps, directory scan stop, depth limit, budget exhaustion) propagate `ComparisonCompleteness::Truncated` (input skipped) up the `DiffNode` tree into `DiffReport.completeness`; the CLI then exits `3` instead of `0` when nothing differed but the input was not fully compared. Report-detail caps (changed table rows, workbook cells, structured changes, DEX class bodies/one-sided class sets, hunks, binary rows) propagate `ComparisonCompleteness::DetailTruncated` instead: all input was compared, the verdict covers it, and exit codes are unchanged. Summary counters carry a partial-comparison qualifier, the input-truncation notice names the affected limit categories and the first limit warnings appear next to the summary in every renderer, while detail-truncation notices and per-node headers name the specific format/unit cap (text hunks, table rows, workbook cells, binary hex rows, image regions, waveform windows, decompiled bodies/hunks, and so on).
 - Every format parser runs inside a panic guard with a child context: if a malformed input makes a parser panic, that parser's partial counters and warnings are discarded and the entry falls back to the binary comparison with a `{parser} parser panicked` warning. Directory and archive workers isolate panics per entry, shared ZIP/TAR/in-flight mutexes recover from poison, and the CLI reports any remaining root-level unwind as one clean `internal error` line with exit code `2`.
 - Parsing safety hardening removes `unwrap`/`expect`/`unreachable!` panic paths from the format parsers, bounds ISO directory-record iteration (corrupt ISO images cannot spin the directory iterator forever and mark input truncation at the record cap), grows WOFF decompression buffers lazily instead of trusting declared table sizes, and validates fixed-width serialization fields with checked reads. A corrupted-fixture corpus test mutates representative fixtures for every format family and asserts no parser-panic warning or error escape.
 - The scheduler bounds the parallel work set instead of only the thread count: every file task acquires its footprint (left + right size) from an in-flight gate (`--max-inflight-bytes`, default 256 MiB) before its contents are read. Leaf tasks release it when the node is built; container tasks release it before expanding nested entries, so a parent archive can never wait for children that need capacity the parent holds. A task larger than the budget is clamped and runs alone, and finished entry results are aggregated chunk by chunk.

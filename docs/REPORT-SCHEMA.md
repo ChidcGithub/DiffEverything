@@ -48,9 +48,14 @@ envelope.
 
 `ComparisonCompleteness` merge precedence is `truncated` > `detail_truncated` >
 `complete`. Only `truncated` means the verdict may not cover all input; ANSI,
-Markdown, HTML and unified reports place an input-truncation notice and the
-first limit warning next to the summary so a partial count cannot be mistaken
-for a complete comparison.
+Markdown, HTML and unified reports place an input-truncation notice next to the
+summary that names the affected limit categories (entry, depth, expanded-byte
+budget, row, page, size, duplicate archive entries, scan/read incomplete) and
+the first concrete limit warnings so a partial count cannot be mistaken for a
+complete comparison. Detail-only truncation notices list the specific capped
+units/options and affected paths; JSON continues to expose the structured
+`completeness` value, body truncation flags and `warnings` without adding
+envelope fields.
 
 ## Additive hash body
 

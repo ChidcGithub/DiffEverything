@@ -1,7 +1,8 @@
 use crate::model::*;
 use crate::render::{
-    changed_entries, display_node_label, display_path, input_truncation_details, sanitize_controls,
-    summary_parts_for,
+    body_truncation_label, changed_entries, decompiled_truncation_label, detail_truncation_details,
+    display_node_label, display_path, input_truncation_details, input_truncation_notice,
+    sanitize_controls, summary_parts_for,
 };
 use std::fmt::Write;
 
@@ -12,7 +13,8 @@ pub fn render(report: &DiffReport) -> String {
     if report.completeness.is_input_truncated() {
         let _ = writeln!(
             out,
-            "# input truncated: part of the input was skipped by limits; counts cover only compared entries"
+            "# input truncated: {}",
+            sanitize_controls(&input_truncation_notice(report))
         );
         for detail in input_truncation_details(report) {
             let _ = writeln!(out, "# input: {}", sanitize_controls(&detail));
@@ -22,15 +24,19 @@ pub fn render(report: &DiffReport) -> String {
             out,
             "# detail truncated: all input was compared; some report detail was capped by limits"
         );
+        for detail in detail_truncation_details(report) {
+            let _ = writeln!(out, "# detail: {}", sanitize_controls(&detail));
+        }
     }
     render_node(&report.root, report, &mut out);
     if let Some(decompiled) = &report.decompiled {
         let _ = writeln!(out, "--- {} (decompiled)", report.left.path);
         let _ = writeln!(out, "+++ {} (decompiled)", report.right.path);
-        if decompiled.text.truncated {
+        if let Some(reason) = decompiled_truncation_label(decompiled, report.completeness) {
             let _ = writeln!(
                 out,
-                "# diff truncated: additional changes were omitted by a limit"
+                "# decompiled diff truncated: {}",
+                sanitize_controls(&reason)
             );
         }
         for hunk in &decompiled.text.hunks {
@@ -103,6 +109,10 @@ pub fn render_summary(report: &DiffReport) -> String {
         for detail in input_truncation_details(report) {
             let _ = writeln!(out, "# input: {}", sanitize_controls(&detail));
         }
+    } else if report.completeness.is_detail_truncated() {
+        for detail in detail_truncation_details(report) {
+            let _ = writeln!(out, "# detail: {}", sanitize_controls(&detail));
+        }
     }
     let entries = changed_entries(&report.root);
     if !entries.is_empty() {
@@ -153,11 +163,8 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
             let (left_path, right_path) = paths(node, report);
             let _ = writeln!(out, "--- {left_path}");
             let _ = writeln!(out, "+++ {right_path}");
-            if diff.truncated {
-                let _ = writeln!(
-                    out,
-                    "# diff truncated: additional changes were omitted by a limit"
-                );
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(out, "# text diff truncated: {}", sanitize_controls(&reason));
             }
             for hunk in &diff.hunks {
                 let _ = writeln!(
@@ -184,11 +191,27 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
             }
         }
         DiffBody::Directory(directory) => {
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(
+                    out,
+                    "# directory comparison truncated ({}): {}",
+                    display_path(&node.label),
+                    sanitize_controls(&reason)
+                );
+            }
             for entry in &directory.entries {
                 render_node(entry, report, out);
             }
         }
         DiffBody::Archive(archive) => {
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(
+                    out,
+                    "# archive comparison truncated ({}): {}",
+                    display_path(&node.label),
+                    sanitize_controls(&reason)
+                );
+            }
             for entry in &archive.entries {
                 render_node(entry, report, out);
             }
@@ -209,6 +232,13 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
         DiffBody::Binary(_) => {
             let (left_path, right_path) = paths(node, report);
             let _ = writeln!(out, "Binary files {left_path} and {right_path} differ");
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(
+                    out,
+                    "# binary diff truncated: {}",
+                    sanitize_controls(&reason)
+                );
+            }
         }
         DiffBody::Image(_)
         | DiffBody::Structured(_)
@@ -226,6 +256,14 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
                 "# {} diff between {left_path} and {right_path}; use --format ansi/json for details",
                 body_name(&node.body)
             );
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(
+                    out,
+                    "# {} comparison truncated: {}",
+                    body_name(&node.body),
+                    sanitize_controls(&reason)
+                );
+            }
         }
         DiffBody::Hash(diff) => {
             let _ = writeln!(
@@ -250,10 +288,11 @@ fn render_node(node: &DiffNode, report: &DiffReport, out: &mut String) {
     if let Some(decompiled) = &node.decompiled {
         let _ = writeln!(out, "--- {} (decompiled)", node.label);
         let _ = writeln!(out, "+++ {} (decompiled)", node.label);
-        if decompiled.text.truncated {
+        if let Some(reason) = decompiled_truncation_label(decompiled, node.completeness) {
             let _ = writeln!(
                 out,
-                "# diff truncated: additional changes were omitted by a limit"
+                "# decompiled diff truncated: {}",
+                sanitize_controls(&reason)
             );
         }
         for hunk in &decompiled.text.hunks {

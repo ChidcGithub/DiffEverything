@@ -1,10 +1,17 @@
 use crate::model::*;
 use crate::render::{
-    changed_entries, display_node_label, human_size, image_animation_summary,
-    image_changed_frame_lines, input_truncation_details, marker_for, summary_parts_for,
+    body_truncation_label, changed_entries, decompiled_truncation_label, detail_truncation_details,
+    display_node_label, human_size, image_animation_summary, image_changed_frame_lines,
+    input_truncation_details, input_truncation_notice, marker_for, summary_parts_for,
     truncate_chars,
 };
 use std::fmt::Write;
+
+fn truncation_suffix(node: &DiffNode) -> String {
+    body_truncation_label(node)
+        .map(|reason| format!(" &#183; {}", esc(&reason)))
+        .unwrap_or_default()
+}
 
 pub fn render(report: &DiffReport) -> String {
     render_impl(report, false, false)
@@ -169,7 +176,8 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
     if report.completeness.is_input_truncated() {
         let _ = writeln!(
             out,
-            r#"<div class="verdict">TRUNCATED (part of the input was skipped by limits; counts cover only compared entries)</div>"#
+            r#"<div class="verdict">TRUNCATED ({})</div>"#,
+            esc(&input_truncation_notice(report))
         );
     } else if report.completeness.is_detail_truncated() {
         let _ = writeln!(
@@ -216,6 +224,19 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
             );
         }
         out.push_str("</div>\n");
+    } else if report.completeness.is_detail_truncated() {
+        let details = detail_truncation_details(report);
+        if !details.is_empty() {
+            out.push_str("<div class=\"note warn\">\n");
+            for detail in details {
+                let _ = writeln!(
+                    out,
+                    "<p class=\"note warn\">{}</p>",
+                    esc(&truncate_chars(&detail, 500))
+                );
+            }
+            out.push_str("</div>\n");
+        }
     }
 
     if summary_only {
@@ -266,11 +287,9 @@ footer { margin-top: 34px; color: var(--muted); font-size: 12px; }
             esc(&decompiled.tool),
             decompiled.text.added_lines,
             decompiled.text.removed_lines,
-            if decompiled.truncated || decompiled.text.truncated {
-                " (truncated)"
-            } else {
-                ""
-            }
+            decompiled_truncation_label(decompiled, report.completeness)
+                .map(|reason| format!(" &#183; {}", esc(&reason)))
+                .unwrap_or_default()
         );
         out.push_str("<pre class=\"decompiled\">");
         for hunk in &decompiled.text.hunks {
@@ -317,7 +336,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 esc(&diff.format),
                 diff.added_lines,
                 diff.removed_lines,
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             out.push_str("<pre class=\"diff\">");
             for hunk in &diff.hunks {
@@ -345,7 +364,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 esc(&diff.language),
                 diff.added_tokens,
                 diff.removed_tokens,
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             out.push_str("<pre class=\"diff\">");
             for chunk in &diff.chunks {
@@ -371,7 +390,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 diff.removed_nodes,
                 diff.modified_nodes,
                 diff.moved_nodes,
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             out.push_str("<ul class=\"changes\">\n");
             for chunk in &diff.chunks {
@@ -400,7 +419,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 diff.cells_removed,
                 diff.changed_cells.len(),
                 diff.cells_moved,
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             for cell in &diff.changed_cells {
                 let _ = writeln!(
@@ -456,7 +475,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 } else {
                     ""
                 },
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             out.push_str("<ul class=\"changes\">\n");
             for change in &diff.changes {
@@ -520,7 +539,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 diff.blocks.len(),
                 diff.tables.len(),
                 diff.media.len(),
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             out.push_str("<ul class=\"changes\">\n");
             for field in &diff.metadata {
@@ -654,7 +673,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 diff.slides_added,
                 diff.slides_removed,
                 diff.slides_moved,
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             for slide in &diff.slides {
                 let class = match slide.change {
@@ -761,7 +780,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                     .iter()
                     .filter(|row| matches!(row.kind, RowChangeKind::Changed | RowChangeKind::Moved))
                     .count(),
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             if !diff.columns_added.is_empty() {
                 let _ = writeln!(
@@ -828,7 +847,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                     .iter()
                     .map(|sheet| sheet.cells.len())
                     .sum::<usize>(),
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             out.push_str("<ul class=\"changes\">\n");
             for name in &diff.sheets_added {
@@ -1021,6 +1040,9 @@ fn render_body(node: &DiffNode, out: &mut String) {
         }
         DiffBody::Image(diff) => {
             out.push_str("<dl class=\"stats\">\n");
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(out, "<dt>Truncation</dt><dd>{}</dd>", esc(&reason));
+            }
             let _ = writeln!(
                 out,
                 "<dt>Dimensions</dt><dd>{}x{} → {}x{}</dd>",
@@ -1094,6 +1116,9 @@ fn render_body(node: &DiffNode, out: &mut String) {
         }
         DiffBody::Audio(diff) => {
             out.push_str("<dl class=\"stats\">\n");
+            if let Some(reason) = body_truncation_label(node) {
+                let _ = writeln!(out, "<dt>Truncation</dt><dd>{}</dd>", esc(&reason));
+            }
             let _ = writeln!(
                 out,
                 "<dt>Format</dt><dd>{} → {}</dd>",
@@ -1127,17 +1152,12 @@ fn render_body(node: &DiffNode, out: &mut String) {
             if let Some(waveform) = &diff.waveform {
                 let _ = writeln!(
                     out,
-                    "<p class=\"meta\">Waveform {} Hz, {} ch, {} ms windows, max delta {:.4}, {} changed{}</p>",
+                    "<p class=\"meta\">Waveform {} Hz, {} ch, {} ms windows, max delta {:.4}, {} changed</p>",
                     waveform.sample_rate,
                     waveform.channels,
                     waveform.window_ms,
                     waveform.max_delta,
                     waveform.changed_windows,
-                    if waveform.truncated {
-                        " (truncated)"
-                    } else {
-                        ""
-                    }
                 );
                 if !waveform.left.is_empty() {
                     out.push_str("<ul class=\"changes\">\n");
@@ -1184,7 +1204,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                     .as_ref()
                     .map(|tail| format!(" · {}", esc(&tail.description())))
                     .unwrap_or_default(),
-                if diff.truncated { " · truncated" } else { "" }
+                truncation_suffix(node)
             );
             if !diff.rows.is_empty() {
                 out.push_str("<pre class=\"hex\">");
@@ -1211,11 +1231,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 out,
                 "<p class=\"meta\">Directory · {} entries{}</p>",
                 directory.total_entries,
-                if directory.truncated {
-                    " · truncated"
-                } else {
-                    ""
-                }
+                truncation_suffix(node)
             );
             out.push_str("<div class=\"entries\">\n");
             for entry in &directory.entries {
@@ -1229,11 +1245,7 @@ fn render_body(node: &DiffNode, out: &mut String) {
                 "<p class=\"meta\">{} archive · {} entries{}</p>",
                 esc(&archive.format),
                 archive.total_entries,
-                if archive.truncated {
-                    " · truncated"
-                } else {
-                    ""
-                }
+                truncation_suffix(node)
             );
             out.push_str("<div class=\"entries\">\n");
             for entry in &archive.entries {
@@ -1295,10 +1307,13 @@ fn render_body(node: &DiffNode, out: &mut String) {
         }
     }
     if let Some(decompiled) = &node.decompiled {
+        let suffix = decompiled_truncation_label(decompiled, node.completeness)
+            .map(|reason| format!(" &#183; {}", esc(&reason)))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "<details class=\"decompiled\"><summary>Decompiled code: +{} / -{} lines</summary><pre>",
-            decompiled.text.added_lines, decompiled.text.removed_lines
+            "<details class=\"decompiled\"><summary>Decompiled code: +{} / -{} lines{}</summary><pre>",
+            decompiled.text.added_lines, decompiled.text.removed_lines, suffix
         );
         for hunk in &decompiled.text.hunks {
             let _ = writeln!(

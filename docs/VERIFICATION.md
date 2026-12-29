@@ -280,6 +280,87 @@ extraction/size/SHA-256 test passed; the 13 official corpus JSON reports remain
 identical to the saved 2.0.2 baseline (ignoring elapsed time/output paths), and
 `--help` output is byte-identical.
 
+## Post-2.0.2 CLI Output Polish Pass (working tree)
+
+Polish of CLI-facing output without changing comparison behavior, report schema
+(`schema_version: "2.0"`), exit codes, hidden CLI behavior or help semantics.
+Workspace crates remain `#![forbid(unsafe_code)]`; only
+`crates/diff-packed-syntax` remains the intentional FFI boundary.
+
+- **Version card**: `--version` now renders an aligned bordered metadata card
+  with title `DiffEverything 2.0.2 (Cyprus)` and rows for commit, build
+  profile/target, compile time, Rust, license and repository. ANSI accents are
+  used only when stdout is a terminal and neither `--no-color` nor `NO_COLOR`
+  is set; piped output is plain, aligned ASCII with equal-width lines. `-V`
+  keeps its short one-line `diff-everything 2.0.2 (Cyprus) built <UTC>` output.
+  Clap's automatic version flag is replaced by an explicit boolean option
+  handled before comparison startup, so `--help` still shows the same
+  `-V, --version` entry and remains byte-identical. `tools/bump-version.py` now
+  tracks the `VERSION_DISPLAY` pattern without a trailing newline.
+- **Support catalog**: `--support` (and `all`/`list`) prints an overview with
+  112 format families, 368 aliases, 13 categories, counts and quick-use commands.
+  `--support FORMAT|ALIAS` prints a detailed card with summary, names/aliases,
+  numbered capabilities, limits/notes, related options (category defaults plus
+  flags referenced in the entry), example invocation and related formats.
+  `--support categories` and `category:<name>` browse categories;
+  `search:<term>` performs case-insensitive full-text matching across names,
+  aliases, categories, summaries, capabilities and notes. Unknown formats,
+  categories and unmatched searches exit `2` with guidance. Existing
+  `Supported formats`, `JSON [Structured data]`, alias lookup and
+  `unknown format` expectations are preserved.
+- **Cause-specific truncation notices**: centralized helpers in
+  `crates/diff-core/src/render/mod.rs` replace generic `(truncated)` /
+  `(detail truncated)` labels across ANSI, Markdown, HTML and unified output
+  (including decompiled sections and per-node headers). Display-selection caps
+  (for example `--head`, concise mode) say so; limit caps name the capped unit
+  and option/format-specific cause (text/token/tree hunks, table changed rows,
+  workbook changes/cells, structured changes, document blocks/media, slides,
+  binary hex rows or `summary only (detail truncated by --max-file-bytes
+  detailed-diff limit)`, directory/archive entries, image regions/animation,
+  waveform windows, decompiled bodies/hunks). Input-truncation notices name the
+  affected limit categories (entry, depth, expanded-byte budget, row, page,
+  size, duplicate archive entries, scan/read incomplete) and keep the first
+  concrete warnings next to the summary; detail-truncation notices list grouped
+  reasons with affected paths. JSON retains its structured `completeness`,
+  body truncation flags and `warnings` without adding envelope fields.
+
+Verification (Windows x86_64, Rust 1.100.1, normal release profile):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --release --locked --workspace --all-targets --all-features -- -D warnings passed
+cargo clippy --release --locked --workspace --all-targets --no-default-features -- -D warnings passed
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1334 tests
+cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 115 tests
+cargo test --locked -p diff-cli --all-features --bin diff-everything        passed: 18 tests (debug profile)
+cargo test --release --locked --workspace                                   passed: 1438 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1397 tests
+python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
+```
+
+All-features total: 1467 tests (1334 other workspace targets + 115 release CLI
+integration tests + 18 `diff-cli` unit tests in the debug profile, keeping the
+documented Kaspersky release-unit-test workaround). Coverage added:
+`render::truncation_tests` (5 tests for body/decompiled labels, input category
+mapping, grouped detail reasons and cross-renderer notices), three support unit
+tests (example extensions, category/alias/search discovery, related-option
+extraction), and two CLI tests (`support_catalog_lists_categories_and_searches`,
+`truncation_reasons_are_specific_across_output_formats`), plus version-card
+alignment/no-ANSI assertions in `version_reports_codename_and_build_info`.
+
+Behavior checks:
+
+- `--help` output is byte-identical to the saved
+  `.private/bench/candidate-2.0.2-chunk-final.exe`.
+- All 13 official corpus JSON reports match the saved pre-change candidate after
+  removing `elapsed_ms`, with identical exit codes (0/1/3), warnings,
+  `expanded_bytes` and completeness fields.
+- Release binary rebuilt at `target/release/diff-everything.exe` (all features,
+  51,271,680 bytes); `--version` prints the aligned plain card when piped and
+  `-V` prints the short line including the compile time.
+- User manual fixes remain intact: Arrow vtable soffset handling, `.email` to
+  EML detection, Markdown spacing, and `--no-progress` wording.
+
 ## Hash-Only Comparison Flags (post-2.0.1 working tree)
 
 Added independent `--sha256` and `--sha128` hash-only comparison flags:
