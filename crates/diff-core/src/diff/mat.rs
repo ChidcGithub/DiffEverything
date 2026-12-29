@@ -1716,8 +1716,35 @@ fn detect_v5_endian(bytes: &[u8]) -> Option<Endian> {
 }
 
 fn plausible_v4_header(bytes: &[u8]) -> bool {
-    parse_v4_header_at(bytes, 0, Endian::Little).is_ok()
-        || parse_v4_header_at(bytes, 0, Endian::Big).is_ok()
+    if bytes.len() < 20 {
+        return false;
+    }
+    let raw = &bytes[..4];
+    for endian in [Endian::Little, Endian::Big] {
+        let mopt = match endian {
+            Endian::Little => i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            Endian::Big => i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        };
+        if !(0..=5000).contains(&mopt) {
+            continue;
+        }
+        let order_code = mopt / 1000;
+        let rest = mopt % 1000;
+        let unused = rest / 100;
+        let data_code = (rest % 100) / 10;
+        let class_code = rest % 10;
+        if order_code != if endian == Endian::Little { 0 } else { 1 }
+            || unused != 0
+            || !(0..=5).contains(&data_code)
+            || !(0..=2).contains(&class_code)
+        {
+            continue;
+        }
+        if parse_v4_header_at(bytes, 0, endian).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse a MATLAB Level 4, Level 5 or Level 7.3 MAT-file.

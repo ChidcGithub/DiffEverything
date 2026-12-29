@@ -1,4 +1,5 @@
 use crate::engine::ResourceBudget;
+use flate2::{Decompress, FlushDecompress, Status};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::io::Read;
@@ -10,11 +11,25 @@ use zip::ZipArchive;
 /// per part.
 pub(crate) struct Package<'a> {
     archive: RefCell<ZipArchive<std::io::Cursor<&'a [u8]>>>,
+    bytes: &'a [u8],
     pub(crate) names: Vec<String>,
-    /// Reused 64 KiB read buffer for streamed entry hashing.
+    /// Reused 64 KiB output buffer for streaming decompression.
     scratch: RefCell<Vec<u8>>,
+    /// Reused raw-deflate state so each entry does not allocate a fresh
+    /// 32 KiB inflate window.
+    inflater: RefCell<Decompress>,
     budget: Option<Arc<ResourceBudget>>,
     max_entry_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RawEntry {
+    declared: u64,
+    compressed_size: u64,
+    data_start: u64,
+    crc32: u32,
+    compression: zip::CompressionMethod,
+    encrypted: bool,
 }
 
 const DEFAULT_PACKAGE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
@@ -43,13 +58,41 @@ impl<'a> Package<'a> {
             ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
         let mut names = Vec::with_capacity(archive.len());
         for index in 0..archive.len() {
-            let entry = archive.by_index(index).map_err(|error| error.to_string())?;
-            names.push(entry.name().to_string());
+            // Only the names are needed here; the raw reader avoids setting up
+            // a decompression buffer for every entry during package open.
+            let (name, encrypted, compression) = {
+                let entry = archive
+                    .by_index_raw(index)
+                    .map_err(|error| error.to_string())?;
+                (
+                    entry.name().to_string(),
+                    entry.encrypted(),
+                    entry.compression(),
+                )
+            };
+            // Preserve the full reader's open-time failures for encrypted or
+            // unsupported entries without paying its per-entry allocation cost
+            // for ordinary Stored/Deflated parts.
+            let supported_compression = matches!(
+                compression,
+                zip::CompressionMethod::Stored
+                    | zip::CompressionMethod::Deflated
+                    | zip::CompressionMethod::Deflate64
+                    | zip::CompressionMethod::Bzip2
+                    | zip::CompressionMethod::Zstd
+                    | zip::CompressionMethod::Lzma
+            );
+            if encrypted || !supported_compression {
+                archive.by_index(index).map_err(|error| error.to_string())?;
+            }
+            names.push(name);
         }
         Ok(Self {
             archive: RefCell::new(archive),
+            bytes,
             names,
             scratch: RefCell::new(vec![0; 64 * 1024]),
+            inflater: RefCell::new(Decompress::new(false)),
             budget,
             max_entry_bytes,
         })
@@ -59,10 +102,78 @@ impl<'a> Package<'a> {
         self.names.iter().any(|candidate| candidate == name)
     }
 
-    pub(crate) fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+    fn raw_entry(&self, name: &str) -> Option<RawEntry> {
         let mut archive = self.archive.borrow_mut();
-        let mut entry = archive.by_name(name).map_err(|error| error.to_string())?;
-        let declared = entry.size();
+        let index = archive.index_for_name(name)?;
+        let raw = archive.by_index_raw(index).ok()?;
+        Some(RawEntry {
+            declared: raw.size(),
+            compressed_size: raw.compressed_size(),
+            data_start: raw.data_start(),
+            crc32: raw.crc32(),
+            compression: raw.compression(),
+            encrypted: raw.encrypted(),
+        })
+    }
+
+    /// Decompresses a plain Stored/Deflated entry into `emit` using the
+    /// package's reusable inflater. Returns `None` for anything unusual so the
+    /// caller can fall back to the zip crate's full reader and error behavior.
+    fn decode_fast(&self, meta: &RawEntry, mut emit: impl FnMut(&[u8]) -> bool) -> Option<()> {
+        if meta.encrypted {
+            return None;
+        }
+        let start = usize::try_from(meta.data_start).ok()?;
+        let length = usize::try_from(meta.compressed_size).ok()?;
+        let end = start.checked_add(length)?;
+        let compressed = self.bytes.get(start..end)?;
+        match meta.compression {
+            zip::CompressionMethod::Stored => emit(compressed).then_some(()),
+            zip::CompressionMethod::Deflated => {
+                let mut inflater = self.inflater.borrow_mut();
+                inflater.reset(false);
+                let mut scratch = self.scratch.borrow_mut();
+                let mut input_pos = 0usize;
+                loop {
+                    let before_in = inflater.total_in();
+                    let before_out = inflater.total_out();
+                    let status = inflater
+                        .decompress(
+                            &compressed[input_pos..],
+                            &mut scratch[..],
+                            FlushDecompress::None,
+                        )
+                        .ok()?;
+                    let consumed = (inflater.total_in() - before_in) as usize;
+                    let produced = (inflater.total_out() - before_out) as usize;
+                    input_pos = input_pos.checked_add(consumed)?;
+                    if produced > 0 && !emit(&scratch[..produced]) {
+                        return None;
+                    }
+                    if status == Status::StreamEnd {
+                        return Some(());
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return None;
+                    }
+                    if input_pos >= compressed.len() && produced == 0 {
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+        let raw = self.raw_entry(name);
+        let declared = if let Some(meta) = raw {
+            meta.declared
+        } else {
+            let mut archive = self.archive.borrow_mut();
+            let entry = archive.by_name(name).map_err(|error| error.to_string())?;
+            entry.size()
+        };
         if declared > self.max_entry_bytes {
             return Err(format!(
                 "{name}: archive entry exceeds the detailed-diff limit"
@@ -94,9 +205,36 @@ impl<'a> Package<'a> {
         let mut data = Vec::new();
         data.try_reserve_exact(capacity)
             .map_err(|error| format!("{name}: failed to reserve archive entry: {error}"))?;
+        let mut size = 0u64;
+        if let Some(meta) = raw.as_ref() {
+            let mut crc = flate2::Crc::new();
+            let decoded = self.decode_fast(meta, |chunk| {
+                let next = size.saturating_add(chunk.len() as u64);
+                if next > limit {
+                    return false;
+                }
+                data.extend_from_slice(chunk);
+                crc.update(chunk);
+                size = next;
+                true
+            });
+            if decoded.is_some() && size == declared && crc.sum() == meta.crc32 {
+                if let Some(reservation) = reservation.as_mut()
+                    && !reservation.record(size)
+                {
+                    return Err(
+                        "expanded-bytes budget exhausted while reading document parts".into(),
+                    );
+                }
+                return Ok(data);
+            }
+            data.clear();
+            size = 0;
+        }
+        let mut archive = self.archive.borrow_mut();
+        let mut entry = archive.by_name(name).map_err(|error| error.to_string())?;
         let mut scratch = self.scratch.borrow_mut();
         let mut limited = (&mut entry).take(limit);
-        let mut size = 0u64;
         loop {
             let remaining = limit.saturating_sub(size);
             if remaining == 0 {
@@ -145,10 +283,13 @@ impl<'a> Package<'a> {
     /// for parts that are handed to a third-party parser (XLSX shared strings)
     /// so the comparison budget still sees them before that parser allocates.
     pub(crate) fn charge_declared_entry(&self, name: &str) -> std::result::Result<bool, String> {
-        let mut archive = self.archive.borrow_mut();
-        let entry = archive.by_name(name).map_err(|error| error.to_string())?;
-        let size = entry.size();
-        drop(entry);
+        let size = if let Some(meta) = self.raw_entry(name) {
+            meta.declared
+        } else {
+            let mut archive = self.archive.borrow_mut();
+            let entry = archive.by_name(name).map_err(|error| error.to_string())?;
+            entry.size()
+        };
         if size > self.max_entry_bytes {
             return Err(format!(
                 "{name}: archive entry exceeds the detailed-diff limit"
@@ -166,12 +307,17 @@ impl<'a> Package<'a> {
         &self,
         name: &str,
     ) -> std::result::Result<Option<(String, u64)>, String> {
-        let mut archive = self.archive.borrow_mut();
-        let mut entry = match archive.by_name(name) {
-            Ok(entry) => entry,
-            Err(_) => return Ok(None),
+        let raw = self.raw_entry(name);
+        let declared = if let Some(meta) = raw {
+            meta.declared
+        } else {
+            let mut archive = self.archive.borrow_mut();
+            let entry = match archive.by_name(name) {
+                Ok(entry) => entry,
+                Err(_) => return Ok(None),
+            };
+            entry.size()
         };
-        let declared = entry.size();
         if declared > self.max_entry_bytes {
             return Err(format!(
                 "{name}: archive entry exceeds the detailed-diff limit"
@@ -197,6 +343,44 @@ impl<'a> Package<'a> {
                 },
             },
             None => (None, probe_limit),
+        };
+        let finish_hash = |digest: [u8; 32]| -> String {
+            let mut hash = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(hash, "{byte:02x}");
+            }
+            hash
+        };
+        if let Some(meta) = raw.as_ref() {
+            let mut hasher = Sha256::new();
+            let mut crc = flate2::Crc::new();
+            let mut size = 0u64;
+            let decoded = self.decode_fast(meta, |chunk| {
+                let next = size.saturating_add(chunk.len() as u64);
+                if next > limit {
+                    return false;
+                }
+                hasher.update(chunk);
+                crc.update(chunk);
+                size = next;
+                true
+            });
+            if decoded.is_some() && size == declared && crc.sum() == meta.crc32 {
+                if let Some(reservation) = reservation.as_mut()
+                    && !reservation.record(size)
+                {
+                    return Err(
+                        "expanded-bytes budget exhausted while hashing document media".into(),
+                    );
+                }
+                return Ok(Some((finish_hash(hasher.finalize().into()), size)));
+            }
+        }
+        let mut archive = self.archive.borrow_mut();
+        let mut entry = match archive.by_name(name) {
+            Ok(entry) => entry,
+            Err(_) => return Ok(None),
         };
         let mut scratch = self.scratch.borrow_mut();
         let mut hasher = Sha256::new();
@@ -231,13 +415,7 @@ impl<'a> Package<'a> {
         {
             return Err("expanded-bytes budget exhausted while hashing document media".into());
         }
-        let digest = hasher.finalize();
-        let mut hash = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(hash, "{byte:02x}");
-        }
-        Ok(Some((hash, size)))
+        Ok(Some((finish_hash(hasher.finalize().into()), size)))
     }
 }
 

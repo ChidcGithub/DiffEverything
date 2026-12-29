@@ -243,12 +243,12 @@ fn peek_dotnet_pe(bytes: &[u8]) -> Option<bool> {
 
 /// Detection helper for `.dll`/`.exe` .NET PE files. Non-PE inputs return
 /// false; native PEs without a CLI directory stay generic executables.
-pub(crate) fn looks_like_dotnet_pe(bytes: &[u8], name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let pe_extension = lower.ends_with(".dll")
-        || lower.ends_with(".exe")
-        || lower.ends_with(".netmodule")
-        || lower.ends_with(".winmd");
+/// `name_lower` must already be ASCII-lowercased by the caller.
+pub(crate) fn looks_like_dotnet_pe(bytes: &[u8], name_lower: &str) -> bool {
+    let pe_extension = name_lower.ends_with(".dll")
+        || name_lower.ends_with(".exe")
+        || name_lower.ends_with(".netmodule")
+        || name_lower.ends_with(".winmd");
     if parse_pe_parts(bytes).is_err() {
         return false;
     }

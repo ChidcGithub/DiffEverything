@@ -240,10 +240,23 @@ fn payload_limit(remaining_total: u64) -> u64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn is_ntfs_boot(bytes: &[u8]) -> bool {
-    ntfs_boot_layout(bytes).is_ok()
+    bytes.len() >= SECTOR_SIZE
+        && bytes.get(3..11) == Some(b"NTFS    ".as_slice())
+        && read_u16_le(bytes, 510) == Some(0xaa55)
+        && (read_u8(bytes, 0) == Some(0xeb) || read_u8(bytes, 0) == Some(0xe9))
+        && ntfs_boot_layout(bytes).is_ok()
 }
 
 pub(crate) fn is_fat_boot(bytes: &[u8], name_lower: &str) -> bool {
+    if bytes.len() < SECTOR_SIZE
+        || !(read_u8(bytes, 0) == Some(0xeb) || read_u8(bytes, 0) == Some(0xe9))
+        || read_u16_le(bytes, 510) != Some(0xaa55)
+        || bytes.get(3..11).is_none_or(|oem| {
+            oem.is_empty() || !oem.iter().all(|byte| (0x20..=0x7e).contains(byte))
+        })
+    {
+        return false;
+    }
     let Ok(geometry) = fat_geometry(bytes) else {
         return false;
     };

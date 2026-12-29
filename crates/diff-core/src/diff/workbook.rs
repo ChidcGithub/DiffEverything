@@ -39,12 +39,13 @@ pub fn compare_workbooks_with_budget(
         } else {
             None
         };
-        let (book, input_truncated) = read_workbook(bytes, max_cells, meta.as_ref())?;
+        let (book, input_truncated) =
+            read_workbook(bytes, max_cells, meta.as_ref(), compare_formulas)?;
         Ok((book, meta, input_truncated))
     };
     let (left_side, right_side) = crate::parallel::join(|| parse_side(left), || parse_side(right));
-    let (left_book, left_meta, left_input_truncated) = left_side?;
-    let (right_book, right_meta, right_input_truncated) = right_side?;
+    let (mut left_book, left_meta, left_input_truncated) = left_side?;
+    let (mut right_book, right_meta, right_input_truncated) = right_side?;
     let ignored_columns: BTreeSet<String> = ignore_columns
         .iter()
         .map(|column| column.trim().to_ascii_uppercase())
@@ -69,6 +70,13 @@ pub fn compare_workbooks_with_budget(
     let mut sheets_renamed = Vec::new();
     let mut rename_candidates = Vec::new();
     let mut claimed_added = BTreeSet::new();
+    // Rename fingerprints include formulas even when formulas are not being
+    // compared, so reload them only for the rare workbook that both adds and
+    // removes sheets. Ordinary comparisons skip the second formula parse.
+    if !compare_formulas && !sheets_removed.is_empty() && !sheets_added.is_empty() {
+        left_book = read_workbook(left, max_cells, left_meta.as_ref(), true)?.0;
+        right_book = read_workbook(right, max_cells, right_meta.as_ref(), true)?.0;
+    }
     for removed in &sheets_removed {
         let Some(left_sheet) = left_book.sheet(removed) else {
             continue;
@@ -218,13 +226,16 @@ fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
     if left.len().saturating_mul(right.len()) > 4_000_000 {
         return Vec::new();
     }
-    let mut table = vec![vec![0usize; right.len() + 1]; left.len() + 1];
+    let width = right.len() + 1;
+    let mut table = vec![0usize; (left.len() + 1).saturating_mul(width)];
     for left_index in (0..left.len()).rev() {
         for right_index in (0..right.len()).rev() {
-            table[left_index][right_index] = if left[left_index] == right[right_index] {
-                table[left_index + 1][right_index + 1] + 1
+            let index = left_index * width + right_index;
+            table[index] = if left[left_index] == right[right_index] {
+                table[(left_index + 1) * width + right_index + 1] + 1
             } else {
-                table[left_index + 1][right_index].max(table[left_index][right_index + 1])
+                table[(left_index + 1) * width + right_index]
+                    .max(table[left_index * width + right_index + 1])
             };
         }
     }
@@ -235,7 +246,9 @@ fn lcs_names(left: &[String], right: &[String]) -> Vec<String> {
             kept.push(left[left_index].clone());
             left_index += 1;
             right_index += 1;
-        } else if table[left_index + 1][right_index] >= table[left_index][right_index + 1] {
+        } else if table[(left_index + 1) * width + right_index]
+            >= table[left_index * width + right_index + 1]
+        {
             left_index += 1;
         } else {
             right_index += 1;
@@ -257,13 +270,16 @@ fn align_signatures(left: &[String], right: &[String]) -> (Vec<Option<usize>>, V
             .collect();
         return (left_match, right_match);
     }
-    let mut table = vec![vec![0u32; right.len() + 1]; left.len() + 1];
+    let width = right.len() + 1;
+    let mut table = vec![0u32; (left.len() + 1).saturating_mul(width)];
     for left_index in (0..left.len()).rev() {
         for right_index in (0..right.len()).rev() {
-            table[left_index][right_index] = if left[left_index] == right[right_index] {
-                table[left_index + 1][right_index + 1] + 1
+            let index = left_index * width + right_index;
+            table[index] = if left[left_index] == right[right_index] {
+                table[(left_index + 1) * width + right_index + 1] + 1
             } else {
-                table[left_index + 1][right_index].max(table[left_index][right_index + 1])
+                table[(left_index + 1) * width + right_index]
+                    .max(table[left_index * width + right_index + 1])
             };
         }
     }
@@ -276,7 +292,9 @@ fn align_signatures(left: &[String], right: &[String]) -> (Vec<Option<usize>>, V
             right_match[right_index] = Some(left_index);
             left_index += 1;
             right_index += 1;
-        } else if table[left_index + 1][right_index] >= table[left_index][right_index + 1] {
+        } else if table[(left_index + 1) * width + right_index]
+            >= table[left_index * width + right_index + 1]
+        {
             left_index += 1;
         } else {
             right_index += 1;
@@ -286,9 +304,42 @@ fn align_signatures(left: &[String], right: &[String]) -> (Vec<Option<usize>>, V
 }
 
 fn push_signature_field(signature: &mut String, value: &str) {
-    signature.push_str(&value.len().to_string());
+    let mut digits = [0u8; 20];
+    let mut number = value.len();
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (number % 10) as u8;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(&digits[start..]) {
+        signature.push_str(text);
+    }
     signature.push(':');
     signature.push_str(value);
+}
+
+fn parse_ignored_columns(ignored: &BTreeSet<String>) -> BTreeSet<u32> {
+    ignored
+        .iter()
+        .filter_map(|name| {
+            let mut column = 0u32;
+            let mut digits = 0usize;
+            for byte in name.bytes() {
+                if !byte.is_ascii_uppercase() {
+                    return None;
+                }
+                column = column
+                    .checked_mul(26)?
+                    .checked_add(u32::from(byte - b'A') + 1)?;
+                digits += 1;
+            }
+            (digits != 0).then(|| column - 1)
+        })
+        .collect()
 }
 
 fn compare_sheet_cells(
@@ -303,21 +354,29 @@ fn compare_sheet_cells(
     Vec<crate::model::SheetColumnMove>,
     bool,
 ) {
+    let ignored_columns = parse_ignored_columns(ignored);
     let mut left_signatures = Vec::with_capacity(left.rows as usize);
     let mut left_has_content = Vec::with_capacity(left.rows as usize);
     for row in 0..left.rows {
-        let (signature, has_content) = sheet_row_signature(left, row, compare_formulas, ignored);
+        let (signature, has_content) =
+            sheet_row_signature_with(left, row, compare_formulas, &ignored_columns);
         left_signatures.push(signature);
         left_has_content.push(has_content);
     }
     let mut right_signatures = Vec::with_capacity(right.rows as usize);
     for row in 0..right.rows {
-        let (signature, _) = sheet_row_signature(right, row, compare_formulas, ignored);
+        let (signature, _) =
+            sheet_row_signature_with(right, row, compare_formulas, &ignored_columns);
         right_signatures.push(signature);
     }
     if left_signatures.len().saturating_mul(right_signatures.len()) > 4_000_000 {
-        let (cells, truncated) =
-            compare_sheet_cells_positionally(left, right, compare_formulas, max_cells, ignored);
+        let (cells, truncated) = compare_sheet_cells_positionally(
+            left,
+            right,
+            compare_formulas,
+            max_cells,
+            &ignored_columns,
+        );
         return (cells, Vec::new(), Vec::new(), truncated);
     }
     let (mut left_match, mut right_match) = align_signatures(&left_signatures, &right_signatures);
@@ -359,7 +418,7 @@ fn compare_sheet_cells(
     // then pair moved columns by content, and finally pair edited columns
     // positionally. This avoids reporting every cell in a moved column.
     let (left_column_match, right_column_match, columns_moved) =
-        align_sheet_columns(left, right, compare_formulas, ignored);
+        align_sheet_columns_with(left, right, compare_formulas, &ignored_columns);
 
     let mut cells = Vec::new();
     let mut truncated = false;
@@ -367,15 +426,16 @@ fn compare_sheet_cells(
         match matched {
             Some(left_row) => {
                 for right_column in 0..right.columns {
-                    if column_is_ignored(right_column, ignored) {
+                    if ignored_columns.contains(&right_column) {
                         continue;
                     }
-                    match right_column_match[right_column as usize] {
-                        Some(left_column) => push_sheet_cell(
-                            &mut cells,
-                            &mut truncated,
-                            max_cells,
-                            changed_sheet_cell_at(
+                    match right_column_match
+                        .get(right_column as usize)
+                        .copied()
+                        .flatten()
+                    {
+                        Some(left_column) => {
+                            if let Some(cell) = changed_sheet_cell_at(
                                 left,
                                 right,
                                 *left_row as u32,
@@ -383,28 +443,44 @@ fn compare_sheet_cells(
                                 left_column as u32,
                                 right_column,
                                 compare_formulas,
-                            ),
-                        ),
-                        None => push_sheet_cell(
-                            &mut cells,
-                            &mut truncated,
-                            max_cells,
-                            CellChange {
-                                column: cell_address(right_row as u32, right_column),
-                                left: None,
-                                right: right.value(right_row as u32, right_column),
-                                left_formula: None,
-                                right_formula: compare_formulas
-                                    .then(|| right.formula(right_row as u32, right_column))
-                                    .flatten(),
-                            },
-                        ),
+                            ) {
+                                push_sheet_cell(&mut cells, &mut truncated, max_cells, cell);
+                            }
+                        }
+                        None => {
+                            let right_value = right.value_ref(right_row as u32, right_column);
+                            let right_formula = compare_formulas
+                                .then(|| right.formula_ref(right_row as u32, right_column))
+                                .flatten();
+                            if right_value.is_none() && right_formula.is_none() {
+                                continue;
+                            }
+                            push_sheet_cell(
+                                &mut cells,
+                                &mut truncated,
+                                max_cells,
+                                CellChange {
+                                    column: cell_address(right_row as u32, right_column),
+                                    left: None,
+                                    right: right_value.map(str::to_owned),
+                                    left_formula: None,
+                                    right_formula: right_formula.map(str::to_owned),
+                                },
+                            );
+                        }
                     }
                 }
             }
             None => {
                 for column in 0..right.columns {
-                    if column_is_ignored(column, ignored) {
+                    if ignored_columns.contains(&column) {
+                        continue;
+                    }
+                    let right_value = right.value_ref(right_row as u32, column);
+                    let right_formula = compare_formulas
+                        .then(|| right.formula_ref(right_row as u32, column))
+                        .flatten();
+                    if right_value.is_none() && right_formula.is_none() {
                         continue;
                     }
                     push_sheet_cell(
@@ -414,11 +490,9 @@ fn compare_sheet_cells(
                         CellChange {
                             column: cell_address(right_row as u32, column),
                             left: None,
-                            right: right.value(right_row as u32, column),
+                            right: right_value.map(str::to_owned),
                             left_formula: None,
-                            right_formula: compare_formulas
-                                .then(|| right.formula(right_row as u32, column))
-                                .flatten(),
+                            right_formula: right_formula.map(str::to_owned),
                         },
                     );
                 }
@@ -427,14 +501,25 @@ fn compare_sheet_cells(
     }
     for (left_row, matched) in left_match.iter().enumerate() {
         for left_column in 0..left.columns {
-            if column_is_ignored(left_column, ignored) {
+            if ignored_columns.contains(&left_column) {
                 continue;
             }
             let removed = match matched {
                 None => true,
-                Some(_) => left_column_match[left_column as usize].is_none(),
+                Some(_) => left_column_match
+                    .get(left_column as usize)
+                    .copied()
+                    .flatten()
+                    .is_none(),
             };
             if !removed {
+                continue;
+            }
+            let left_value = left.value_ref(left_row as u32, left_column);
+            let left_formula = compare_formulas
+                .then(|| left.formula_ref(left_row as u32, left_column))
+                .flatten();
+            if left_value.is_none() && left_formula.is_none() {
                 continue;
             }
             push_sheet_cell(
@@ -443,11 +528,9 @@ fn compare_sheet_cells(
                 max_cells,
                 CellChange {
                     column: cell_address(left_row as u32, left_column),
-                    left: left.value(left_row as u32, left_column),
+                    left: left_value.map(str::to_owned),
                     right: None,
-                    left_formula: compare_formulas
-                        .then(|| left.formula(left_row as u32, left_column))
-                        .flatten(),
+                    left_formula: left_formula.map(str::to_owned),
                     right_formula: None,
                 },
             );
@@ -456,11 +539,11 @@ fn compare_sheet_cells(
     (cells, rows_moved, columns_moved, truncated)
 }
 
-fn align_sheet_columns(
+fn align_sheet_columns_with(
     left: &Sheet,
     right: &Sheet,
     compare_formulas: bool,
-    ignored: &BTreeSet<String>,
+    ignored: &BTreeSet<u32>,
 ) -> (
     Vec<Option<usize>>,
     Vec<Option<usize>>,
@@ -529,19 +612,24 @@ fn sheet_column_signature(
     sheet: &Sheet,
     column: u32,
     compare_formulas: bool,
-    ignored: &BTreeSet<String>,
+    ignored: &BTreeSet<u32>,
 ) -> (String, bool) {
-    if column_is_ignored(column, ignored) {
+    if ignored.contains(&column) {
         return (String::new(), false);
     }
-    let mut value = String::new();
+    let mut value = String::with_capacity((sheet.rows as usize).saturating_mul(8));
     let mut has_content = false;
     for row in 0..sheet.rows {
-        let cell_value = sheet.value(row, column).unwrap_or_default();
+        let cell_value = sheet.value_ref(row, column).unwrap_or("");
         has_content |= !cell_value.is_empty();
-        push_signature_field(&mut value, &cell_value);
+        push_signature_field(&mut value, cell_value);
         if compare_formulas {
-            let formula = normalize_formula(&sheet.formula(row, column).unwrap_or_default());
+            let raw_formula = sheet.formula_ref(row, column).unwrap_or("");
+            let formula = if raw_formula.is_empty() {
+                String::new()
+            } else {
+                normalize_formula(raw_formula)
+            };
             has_content |= !formula.is_empty();
             push_signature_field(&mut value, &formula);
         }
@@ -554,7 +642,7 @@ fn compare_sheet_cells_positionally(
     right: &Sheet,
     compare_formulas: bool,
     max_cells: usize,
-    ignored: &BTreeSet<String>,
+    ignored: &BTreeSet<u32>,
 ) -> (Vec<CellChange>, bool) {
     let mut cells = Vec::new();
     let mut truncated = false;
@@ -562,32 +650,61 @@ fn compare_sheet_cells_positionally(
     let columns = left.columns.max(right.columns);
     for row in 0..rows {
         for column in 0..columns {
-            if column_is_ignored(column, ignored) {
+            if ignored.contains(&column) {
                 continue;
             }
-            let cell = match (row < left.rows, row < right.rows) {
-                (true, true) => changed_sheet_cell(left, right, row, row, column, compare_formulas),
-                (true, false) => CellChange {
-                    column: cell_address(row, column),
-                    left: left.value(row, column),
-                    right: None,
-                    left_formula: compare_formulas
-                        .then(|| left.formula(row, column))
-                        .flatten(),
-                    right_formula: None,
-                },
-                (false, true) => CellChange {
-                    column: cell_address(row, column),
-                    left: None,
-                    right: right.value(row, column),
-                    left_formula: None,
-                    right_formula: compare_formulas
-                        .then(|| right.formula(row, column))
-                        .flatten(),
-                },
+            match (row < left.rows, row < right.rows) {
+                (true, true) => {
+                    if let Some(cell) =
+                        changed_sheet_cell(left, right, row, row, column, compare_formulas)
+                    {
+                        push_sheet_cell(&mut cells, &mut truncated, max_cells, cell);
+                    }
+                }
+                (true, false) => {
+                    let left_value = left.value_ref(row, column);
+                    let left_formula = compare_formulas
+                        .then(|| left.formula_ref(row, column))
+                        .flatten();
+                    if left_value.is_none() && left_formula.is_none() {
+                        continue;
+                    }
+                    push_sheet_cell(
+                        &mut cells,
+                        &mut truncated,
+                        max_cells,
+                        CellChange {
+                            column: cell_address(row, column),
+                            left: left_value.map(str::to_owned),
+                            right: None,
+                            left_formula: left_formula.map(str::to_owned),
+                            right_formula: None,
+                        },
+                    );
+                }
+                (false, true) => {
+                    let right_value = right.value_ref(row, column);
+                    let right_formula = compare_formulas
+                        .then(|| right.formula_ref(row, column))
+                        .flatten();
+                    if right_value.is_none() && right_formula.is_none() {
+                        continue;
+                    }
+                    push_sheet_cell(
+                        &mut cells,
+                        &mut truncated,
+                        max_cells,
+                        CellChange {
+                            column: cell_address(row, column),
+                            left: None,
+                            right: right_value.map(str::to_owned),
+                            left_formula: None,
+                            right_formula: right_formula.map(str::to_owned),
+                        },
+                    );
+                }
                 (false, false) => continue,
-            };
-            push_sheet_cell(&mut cells, &mut truncated, max_cells, cell);
+            }
         }
     }
     (cells, truncated)
@@ -600,7 +717,7 @@ fn changed_sheet_cell(
     right_row: u32,
     column: u32,
     compare_formulas: bool,
-) -> CellChange {
+) -> Option<CellChange> {
     changed_sheet_cell_at(
         left,
         right,
@@ -621,22 +738,25 @@ fn changed_sheet_cell_at(
     left_column: u32,
     right_column: u32,
     compare_formulas: bool,
-) -> CellChange {
-    let left_value = left.value(left_row, left_column);
-    let right_value = right.value(right_row, right_column);
+) -> Option<CellChange> {
+    let left_value = left.value_ref(left_row, left_column);
+    let right_value = right.value_ref(right_row, right_column);
     let left_formula = compare_formulas
-        .then(|| left.formula(left_row, left_column))
+        .then(|| left.formula_ref(left_row, left_column))
         .flatten();
     let right_formula = compare_formulas
-        .then(|| right.formula(right_row, right_column))
+        .then(|| right.formula_ref(right_row, right_column))
         .flatten();
-    CellChange {
-        column: cell_address(right_row, right_column),
-        left: left_value,
-        right: right_value,
-        left_formula,
-        right_formula,
+    if left_value == right_value && left_formula == right_formula {
+        return None;
     }
+    Some(CellChange {
+        column: cell_address(right_row, right_column),
+        left: left_value.map(str::to_owned),
+        right: right_value.map(str::to_owned),
+        left_formula: left_formula.map(str::to_owned),
+        right_formula: right_formula.map(str::to_owned),
+    })
 }
 
 fn push_sheet_cell(
@@ -655,23 +775,39 @@ fn push_sheet_cell(
     }
 }
 
+#[cfg(test)]
 fn sheet_row_signature(
     sheet: &Sheet,
     row: u32,
     compare_formulas: bool,
     ignored: &BTreeSet<String>,
 ) -> (String, bool) {
-    let mut value = String::new();
+    let ignored_columns = parse_ignored_columns(ignored);
+    sheet_row_signature_with(sheet, row, compare_formulas, &ignored_columns)
+}
+
+fn sheet_row_signature_with(
+    sheet: &Sheet,
+    row: u32,
+    compare_formulas: bool,
+    ignored: &BTreeSet<u32>,
+) -> (String, bool) {
+    let mut value = String::with_capacity((sheet.columns as usize).saturating_mul(8));
     let mut has_content = false;
     for column in 0..sheet.columns {
-        if column_is_ignored(column, ignored) {
+        if ignored.contains(&column) {
             continue;
         }
-        let cell_value = sheet.value(row, column).unwrap_or_default();
+        let cell_value = sheet.value_ref(row, column).unwrap_or("");
         has_content |= !cell_value.is_empty();
-        push_signature_field(&mut value, &cell_value);
+        push_signature_field(&mut value, cell_value);
         if compare_formulas {
-            let formula = normalize_formula(&sheet.formula(row, column).unwrap_or_default());
+            let raw_formula = sheet.formula_ref(row, column).unwrap_or("");
+            let formula = if raw_formula.is_empty() {
+                String::new()
+            } else {
+                normalize_formula(raw_formula)
+            };
             has_content |= !formula.is_empty();
             push_signature_field(&mut value, &formula);
         }
@@ -703,10 +839,6 @@ fn normalize_formula(formula: &str) -> String {
         }
     }
     normalized
-}
-
-fn column_is_ignored(column: u32, ignored: &BTreeSet<String>) -> bool {
-    ignored.contains(&column_name(column))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -885,8 +1017,8 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
                 Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
                     match event.local_name().as_ref() {
                         "c" => {
-                            if let Some(reference) = attribute_value(&event, "r")
-                                && let Some((row, column)) = parse_cell_reference(&reference)
+                            if let Some((row, column)) =
+                                attribute_text(&event, "r", parse_cell_reference).flatten()
                             {
                                 min_row = min_row.min(row);
                                 max_row = max_row.max(row);
@@ -1302,17 +1434,27 @@ fn hex_digest(bytes: &[u8]) -> String {
     output
 }
 
-fn attribute_value(event: &quick_xml::events::BytesStart<'_>, local: &str) -> Option<String> {
+fn attribute_text<R>(
+    event: &quick_xml::events::BytesStart<'_>,
+    local: &str,
+    transform: impl FnOnce(&str) -> R,
+) -> Option<R> {
     for attribute in event.attributes().with_checks(false).flatten() {
         let key = attribute.key.as_ref();
-        if key == local || key.ends_with(&format!(":{local}")) {
-            return attribute
-                .normalized_value(XmlVersion::Implicit1_0)
-                .ok()
-                .map(|value| value.into_owned());
+        let matches_local = key == local
+            || (key.len() > local.len()
+                && key.ends_with(local)
+                && key.as_bytes()[key.len() - local.len() - 1] == b':');
+        if matches_local {
+            let value = attribute.normalized_value(XmlVersion::Implicit1_0).ok()?;
+            return Some(transform(&value));
         }
     }
     None
+}
+
+fn attribute_value(event: &quick_xml::events::BytesStart<'_>, local: &str) -> Option<String> {
+    attribute_text(event, local, str::to_owned)
 }
 
 fn resolve_part_path(base: &str, target: &str) -> String {
@@ -1417,39 +1559,155 @@ fn compare_hidden_dimensions(sheet: &str, left: &SheetMeta, right: &SheetMeta) -
     changes
 }
 
+#[derive(Default)]
+struct CellGrid {
+    spans: Vec<Option<(usize, usize)>>,
+    text: String,
+}
+
+impl CellGrid {
+    fn with_capacity(cells: usize) -> Self {
+        Self {
+            spans: Vec::with_capacity(cells),
+            text: String::new(),
+        }
+    }
+
+    fn push_str(&mut self, value: &str) {
+        if value.is_empty() {
+            self.spans.push(None);
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(value);
+        self.spans.push(Some((start, self.text.len())));
+    }
+
+    fn push_formatted(&mut self, write: impl FnOnce(&mut String)) {
+        let start = self.text.len();
+        write(&mut self.text);
+        if self.text.len() == start {
+            self.spans.push(None);
+        } else {
+            self.spans.push(Some((start, self.text.len())));
+        }
+    }
+
+    fn push_data(&mut self, data: Option<&Data>) {
+        use std::fmt::Write as _;
+        match data {
+            None | Some(Data::Empty) => self.spans.push(None),
+            Some(Data::String(value)) => self.push_str(value),
+            Some(Data::Float(value)) => {
+                if value.fract() == 0.0 {
+                    self.push_formatted(|out| {
+                        let _ = write!(out, "{value:.0}");
+                    });
+                } else {
+                    self.push_formatted(|out| {
+                        let _ = write!(out, "{value}");
+                    });
+                }
+            }
+            Some(Data::Int(value)) => self.push_formatted(|out| {
+                let _ = write!(out, "{value}");
+            }),
+            Some(Data::Bool(value)) => self.push_formatted(|out| {
+                let _ = write!(out, "{value}");
+            }),
+            Some(Data::DateTime(value)) => self.push_formatted(|out| {
+                let _ = write!(out, "{value:?}");
+            }),
+            Some(Data::DateTimeIso(value)) | Some(Data::DurationIso(value)) => {
+                self.push_str(value);
+            }
+            Some(Data::Error(value)) => self.push_formatted(|out| {
+                let _ = write!(out, "#{value:?}");
+            }),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&str> {
+        let (start, end) = self.spans.get(index)?.as_ref()?;
+        self.text.get(*start..*end)
+    }
+}
+
 struct Sheet {
     rows: u32,
     columns: u32,
-    cells: Vec<Vec<Option<String>>>,
-    formulas: Vec<Vec<Option<String>>>,
+    cells: CellGrid,
+    /// Flat row-major formula grid; empty when formulas were not loaded.
+    formulas: Vec<Option<String>>,
     hidden: bool,
 }
 
 impl Sheet {
-    fn value(&self, row: u32, column: u32) -> Option<String> {
-        self.cells
-            .get(row as usize)
-            .and_then(|values| values.get(column as usize))
-            .cloned()
-            .flatten()
+    #[cfg(test)]
+    fn from_cells(
+        rows: u32,
+        columns: u32,
+        cells: Vec<Vec<Option<String>>>,
+        formulas: Vec<Vec<Option<String>>>,
+        hidden: bool,
+    ) -> Self {
+        let mut grid = CellGrid::with_capacity((rows as usize).saturating_mul(columns as usize));
+        for row in 0..rows as usize {
+            for column in 0..columns as usize {
+                let value = cells
+                    .get(row)
+                    .and_then(|values| values.get(column))
+                    .and_then(|value| value.as_deref());
+                grid.push_str(value.unwrap_or(""));
+            }
+        }
+        let mut flat_formulas =
+            Vec::with_capacity((rows as usize).saturating_mul(columns as usize));
+        for row in 0..rows as usize {
+            for column in 0..columns as usize {
+                flat_formulas.push(
+                    formulas
+                        .get(row)
+                        .and_then(|values| values.get(column))
+                        .cloned()
+                        .flatten(),
+                );
+            }
+        }
+        Self {
+            rows,
+            columns,
+            cells: grid,
+            formulas: flat_formulas,
+            hidden,
+        }
     }
 
-    fn formula(&self, row: u32, column: u32) -> Option<String> {
+    fn cell_index(&self, row: u32, column: u32) -> Option<usize> {
+        if row >= self.rows || column >= self.columns {
+            return None;
+        }
+        (row as usize)
+            .checked_mul(self.columns as usize)?
+            .checked_add(column as usize)
+    }
+
+    fn value_ref(&self, row: u32, column: u32) -> Option<&str> {
+        self.cells.get(self.cell_index(row, column)?)
+    }
+
+    fn formula_ref(&self, row: u32, column: u32) -> Option<&str> {
         self.formulas
-            .get(row as usize)
-            .and_then(|values| values.get(column as usize))
-            .cloned()
-            .flatten()
+            .get(self.cell_index(row, column)?)
+            .and_then(|value| value.as_deref())
     }
 
     fn fingerprint(&self) -> String {
         let mut value = String::new();
         for row in 0..self.rows {
             for column in 0..self.columns {
-                let cell_value = self.value(row, column).unwrap_or_default();
-                push_signature_field(&mut value, &cell_value);
-                let formula = self.formula(row, column).unwrap_or_default();
-                push_signature_field(&mut value, &formula);
+                push_signature_field(&mut value, self.value_ref(row, column).unwrap_or(""));
+                push_signature_field(&mut value, self.formula_ref(row, column).unwrap_or(""));
             }
         }
         value
@@ -1479,6 +1737,7 @@ fn read_workbook(
     bytes: &[u8],
     max_cells: usize,
     metadata: Option<&XlsxMetadata>,
+    load_formulas: bool,
 ) -> std::result::Result<(Workbook, bool), String> {
     let cursor = std::io::Cursor::new(bytes);
     let mut workbook = open_workbook_auto_from_rs(cursor).map_err(|error| error.to_string())?;
@@ -1519,7 +1778,7 @@ fn read_workbook(
                 Sheet {
                     rows: 0,
                     columns: 0,
-                    cells: Vec::new(),
+                    cells: CellGrid::default(),
                     formulas: Vec::new(),
                     hidden: visibility.get(&name).copied().unwrap_or(false),
                 },
@@ -1530,28 +1789,31 @@ fn read_workbook(
             Ok(range) => range,
             Err(error) => return Err(format!("sheet {name}: {error}")),
         };
-        let formula_range = workbook.worksheet_formula(&name).ok();
+        let formula_range = load_formulas
+            .then(|| workbook.worksheet_formula(&name).ok())
+            .flatten();
         let (rows, columns) = range.get_size();
-        let mut cells = Vec::with_capacity(rows);
-        let mut formulas = Vec::with_capacity(rows);
+        let cell_count = rows.saturating_mul(columns);
+        let mut cells = CellGrid::with_capacity(cell_count);
+        let mut formulas = if load_formulas {
+            Vec::with_capacity(cell_count)
+        } else {
+            Vec::new()
+        };
+        let mut raw_rows = range.rows();
         for row in 0..rows {
-            let mut values = Vec::with_capacity(columns);
-            let mut formula_values = Vec::with_capacity(columns);
+            let raw_row = raw_rows.next().unwrap_or(&[]);
             for column in 0..columns {
-                let value = range
-                    .get_value((row as u32, column as u32))
-                    .map(data_to_string)
-                    .filter(|value| !value.is_empty());
-                values.push(value);
-                let formula = formula_range
-                    .as_ref()
-                    .and_then(|range| range.get_value((row as u32, column as u32)))
-                    .cloned()
-                    .filter(|value| !value.is_empty());
-                formula_values.push(formula);
+                cells.push_data(raw_row.get(column));
+                if load_formulas {
+                    let formula = formula_range
+                        .as_ref()
+                        .and_then(|range| range.get_value((row as u32, column as u32)))
+                        .cloned()
+                        .filter(|value| !value.is_empty());
+                    formulas.push(formula);
+                }
             }
-            cells.push(values);
-            formulas.push(formula_values);
         }
         sheets.push((
             name.clone(),
@@ -1590,40 +1852,34 @@ fn parse_cell_reference(reference: &str) -> Option<(u32, u32)> {
     Some((row - 1, column - 1))
 }
 
-fn data_to_string(data: &Data) -> String {
-    match data {
-        Data::Empty => String::new(),
-        Data::String(value) => value.clone(),
-        Data::Float(value) => {
-            if value.fract() == 0.0 {
-                format!("{value:.0}")
-            } else {
-                value.to_string()
-            }
-        }
-        Data::Int(value) => value.to_string(),
-        Data::Bool(value) => value.to_string(),
-        Data::DateTime(value) => format!("{value:?}"),
-        Data::DateTimeIso(value) => value.clone(),
-        Data::DurationIso(value) => value.clone(),
-        Data::Error(value) => format!("#{value:?}"),
-    }
-}
-
 fn cell_address(row: u32, column: u32) -> String {
-    format!("{}{}", column_name(column), row + 1)
+    let mut output = String::with_capacity(8);
+    push_column_name(&mut output, column);
+    use std::fmt::Write as _;
+    let _ = write!(output, "{}", row + 1);
+    output
 }
 
-fn column_name(mut column: u32) -> String {
-    let mut chars = Vec::new();
+fn push_column_name(output: &mut String, mut column: u32) {
+    let mut letters = [0u8; 8];
+    let mut start = letters.len();
     loop {
-        chars.push((b'A' + (column % 26) as u8) as char);
+        start -= 1;
+        letters[start] = b'A' + (column % 26) as u8;
         if column < 26 {
             break;
         }
         column = column / 26 - 1;
     }
-    chars.iter().rev().collect()
+    if let Ok(text) = std::str::from_utf8(&letters[start..]) {
+        output.push_str(text);
+    }
+}
+
+fn column_name(column: u32) -> String {
+    let mut output = String::with_capacity(3);
+    push_column_name(&mut output, column);
+    output
 }
 
 #[cfg(test)]

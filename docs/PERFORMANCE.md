@@ -1,10 +1,139 @@
 # Performance baseline and results
 
 This document records the original M0 baseline, the M1–M4 engineering results
-and the 2.0.0 performance/input-trust pass. It is meant to be reproducible:
+and the 2.0.0 performance/input-trust and 2.0.2 allocation/dispatch passes.
+It is meant to be reproducible:
 the corpus generator, runner and allocation harness live outside the
 repository (`.private/bench/`) so the published tree stays small, and the
 commands below rebuild the same inputs.
+
+## 2.0.2 allocation and dispatch optimization pass (December 2026)
+
+Measured on the same machine and 13-case synthetic corpus against the saved
+2.0.2 release binary (`.private/bench/baseline-2.0.2.exe`) with the unchanged
+CLI flags (`--quiet --jobs 4 --max-entries 20000`). The candidate is the
+all-features working tree built with `cargo build --release --locked -p
+diff-cli --all-features`. The host was busy during part of the final runs, so
+startup-dominated Office cases vary by several milliseconds; times below are
+best observed across repeated alternating warm-cache runs (12 runs per side,
+5 for `directory-10k`), peak working set is the maximum observed
+`PeakWorkingSetSize` from `GetProcessMemoryInfo`, and read bytes come from
+`GetProcessIoCounters` (`ReadTransferCount`). All 13 JSON reports are identical
+to the baseline after removing `elapsed_ms`, including warnings and
+`expanded_bytes`; `--help` and `--version` output is also unchanged.
+
+| Case | 2.0.2 ms | Optimized ms | Speedup | 2.0.2 peak MB | Optimized peak MB | Read MB (old/new) | Expanded MB (old/new) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `text-prefix` | 52.3 | 48.8 | 1.07x | 8.5 | 8.2 | 9.6 / 9.6 | 0 / 0 |
+| `text-prefix-large` | 132.2 | 129.1 | 1.02x | 8.5 | 8.2 | 93.5 / 93.5 | 0 / 0 |
+| `text-insert` | 55.0 | 50.6 | 1.09x | 12.7 | 12.1 | 4.8 / 4.8 | 0 / 0 |
+| `json-large` | 82.3 | 75.0 | 1.10x | 17.0 | 16.4 | 6.5 / 6.5 | 0 / 0 |
+| `directory-10k` | 1345.6 | 1278.2 | 1.05x | 20.7 | 21.3 | 0.4 / 0.4 | 0 / 0 |
+| `zip-10k` | 121.5 | 99.7 | 1.22x | 39.7 | 37.4 | 3.6 / 3.6 | 0.13 / 0.13 |
+| `tar-10k` | 230.7 | 214.9 | 1.07x | 28.3 | 26.4 | 107.8 / 107.8 | 0.06 / 0.06 |
+| `pdf-1000` | 88.6 | 72.0 | 1.23x | 20.9 | 20.2 | 0.5 / 0.5 | 0 / 0 |
+| `docx-1000` | 43.8 | 43.5 | 1.01x | 8.9 | 8.9 | 0.0 / 0.0 | 0.13 / 0.13 |
+| `docx-multipart` | 49.7 | 47.0 | 1.06x | 9.5 | 9.6 | 0.2 / 0.2 | 1.12 / 1.12 |
+| `odt-multipart` | 48.3 | 46.3 | 1.04x | 9.1 | 9.1 | 0.1 / 0.1 | 1.41 / 1.41 |
+| `pptx-500` | 46.7 | 44.4 | 1.05x | 9.6 | 9.5 | 0.3 / 0.3 | 0.01 / 0.01 |
+| `xlsx-100` | 176.7 | 101.7 | 1.74x | 14.8 | 13.0 | 0.3 / 0.3 | 3.16 / 3.16 |
+
+Allocation volume moves much more than RSS because the executable image and
+runtime startup dominate peak working set on the short cases. The local
+counting-allocator harness (`jobs = 4`, `max_zip_entries = 20000`, same
+dependencies for both revisions, fast harness profile) reports:
+
+| Case | 2.0.2 allocations | Optimized allocations | Change | 2.0.2 allocated MB | Optimized allocated MB | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| `text-prefix` | 671 | 523 | -22% | 2.1 | 0.7 | -67% |
+| `text-prefix-large` | 671 | 523 | -22% | 2.1 | 0.7 | -67% |
+| `text-insert` | 230 | 56 | -76% | 4.7 | 4.7 | +0% |
+| `json-large` | 296 | 128 | -57% | 10.4 | 10.4 | +0% |
+| `directory-10k` | 535,584 | 125,384 | -77% | 54.6 | 37.0 | -32% |
+| `zip-10k` | 213,040 | 141,031 | -34% | 54.0 | 33.8 | -37% |
+| `tar-10k` | 164,426 | 92,419 | -44% | 38.5 | 18.4 | -52% |
+| `pdf-1000` | 204,849 | 164,790 | -20% | 34.4 | 26.6 | -23% |
+| `docx-1000` | 11,260 | 10,233 | -9% | 5.4 | 2.2 | -59% |
+| `docx-multipart` | 66,302 | 62,418 | -6% | 77.6 | 8.7 | -89% |
+| `odt-multipart` | 19,586 | 15,147 | -23% | 60.4 | 5.8 | -90% |
+| `pptx-500` | 46,698 | 35,190 | -25% | 111.9 | 4.4 | -96% |
+| `xlsx-100` | 1,040,456 | 159,580 | -85% | 92.9 | 42.7 | -54% |
+
+What moved the numbers:
+
+- **Dispatch and scheduling**: worker pools are created lazily, cached by
+  worker count, and installed only around real fan-out (`parallel::join`,
+  `parallel::run`, `par_iter`). Single-file text/JSON comparisons that never
+  fan out no longer start rayon threads, while `--jobs 1` and lazy mode stay
+  sequential. `InflightGate` uses an optimistic atomic CAS fast path and a
+  waiter-aware condvar slow path instead of locking the mutex on every acquire;
+  chunk/archive batching and the shared expanded-bytes budget are unchanged.
+- **Detection and directory walking**: `detect_bytes` borrows lowercase and
+  extension hints instead of allocating per file, reads only the metadata-sized
+  header up to the detection window, and checks cheap magic prefixes before
+  validators that format error strings (NTFS/FAT/exFAT/UDF/FITS/MAT/Android LP,
+  .NET PE, native executables). RocksDB protected-content detection is skipped
+  unless the SSTable tail magic matched. Small directory files are read through
+  4096-byte stack buffers with `read_up_to`; filenames and entry keys are
+  borrowed, `DirEntry::into_path` avoids a path clone, directory state is one
+  `BTreeMap<bool>`, and archive path normalization allocates once.
+- **Archive and Office packaging**: streaming archive entries borrow names,
+  store nodes by index instead of cloning keys into a map, and preallocate the
+  result vector. `Package` opens entries through the raw ZIP index to collect
+  names, preserves open-time errors for encrypted/unsupported entries, and
+  reads/hashes ordinary Stored/Deflated entries with one reusable raw-deflate
+  state, reusable 64 KiB buffer and CRC-32 verification; other methods,
+  encryption or validation failures fall back to the `zip` reader. The
+  declared-size charge path reads only raw metadata.
+- **Workbooks**: `CellGrid` stores cell text once in a string arena with flat
+  spans, and formulas use a flat grid; per-cell `String`/`Vec` clones are gone.
+  Formula XML is parsed only when formulas are compared (or during the rare
+  rename reparse when both sheets are added and removed), equal matched cells
+  are rejected before allocating `CellChange`s, ignored columns become a
+  `BTreeSet<u32>`, cell/column addresses and signature lengths are
+  allocation-light, LCS tables are flat and trim equal prefixes, and XLSX
+  metadata parses cell references from borrowed attribute text.
+- **PDF and document parsing**: page geometry uses a fixed struct instead of a
+  per-page `BTreeMap`, stable-ID font metadata is cached, font/XObject maps and
+  inherited page chains borrow parser names, space-separated operands use a
+  stack array, text blocks reuse their allocation, `normalize_text` trims in
+  place, and PDF/DOCX/PPTX alignment uses flat LCS tables with common-prefix
+  trimming. Attribute matching no longer builds `format!(":{local}")`.
+- **Large text streaming**: the 256 KiB scan/suffix/line-count buffers are
+  allocated once per comparison and reused across the window scan and
+  boundary lookups instead of allocating fresh buffers for each helper.
+
+Trade-offs and limits:
+
+- `text-insert` and `json-large` allocate the same cumulative MB as 2.0.2 even
+  though their allocation counts drop sharply; their remaining memory is the
+  decoded input/diff structures, not repeated small allocations.
+- `directory-10k` peak working set is effectively flat (the +0.6 MB is
+  run-to-run variation on a ~21 MB process); the win is 77% fewer allocations
+  and 32% fewer cumulative allocated MB while preserving the same 0.4 MB read
+  volume and report.
+- Multi-part Office cumulative allocation volume falls by up to 96% while
+  wall time is startup-dominated (1.01-1.06x). The larger wall-time wins are in
+  XLSX (`1.74x`), PDF (`1.23x`) and ZIP (`1.22x`), where per-cell or per-entry
+  parsing/allocation was a larger share of the run.
+- Reports, warnings, expanded-byte accounting and exit behavior are unchanged;
+  the fast ZIP path only handles ordinary Stored/Deflated entries and validates
+  exact size and CRC-32 before returning.
+
+Reproduce the 2.0.2 pass with the saved baseline binary and the all-features
+candidate:
+
+```powershell
+cargo build --release --locked -p diff-cli --all-features
+powershell -File .private/bench/run_bench.ps1 `
+  -Exe .private/bench/baseline-2.0.2.exe -Label baseline-2.0.2
+powershell -File .private/bench/run_bench.ps1 `
+  -Exe target/release/diff-everything.exe -Label candidate-2.0.2-perf
+```
+
+The counting allocator harness is under `.private/bench/alloc_harness/` (and
+`.private/bench/alloc_harness_baseline/` against commit `4d49b9a`). Compare
+report JSON after stripping `elapsed_ms` to confirm semantic equality.
 
 ## 2.0.0 performance and input-trust pass (December 2026)
 

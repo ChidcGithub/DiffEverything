@@ -1377,12 +1377,29 @@ fn resolve_part_path(base: &str, target: &str) -> String {
     parts.join("/")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default, Clone)]
+struct PdfPageGeometry {
+    crop_box: Option<String>,
+    rotation: Option<String>,
+    size: Option<String>,
+}
+
+impl PdfPageGeometry {
+    fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "crop-box" => self.crop_box.as_deref(),
+            "rotation" => self.rotation.as_deref(),
+            "size" => self.size.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 struct PdfParsed {
     pages: Vec<String>,
     blocks: Vec<ParsedBlock>,
     metadata: BTreeMap<String, String>,
-    page_geometry: Vec<BTreeMap<String, String>>,
+    page_geometry: Vec<PdfPageGeometry>,
 }
 
 pub fn compare_pdf_documents(
@@ -1433,20 +1450,10 @@ pub fn compare_pdf_documents(
         left_blocks,
         right_blocks,
     )?;
-    let left_file_metadata: BTreeMap<String, String> = left_parsed
-        .metadata
-        .iter()
-        .filter(|(key, _)| !key.starts_with("page["))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let right_file_metadata: BTreeMap<String, String> = right_parsed
-        .metadata
-        .iter()
-        .filter(|(key, _)| !key.starts_with("page["))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    diff.metadata
-        .extend(compare_metadata(&left_file_metadata, &right_file_metadata));
+    diff.metadata.extend(compare_pdf_file_metadata(
+        &left_parsed.metadata,
+        &right_parsed.metadata,
+    ));
     diff.metadata.extend(compare_pdf_page_geometry(
         &left_parsed.pages,
         &right_parsed.pages,
@@ -1459,9 +1466,10 @@ pub fn compare_pdf_documents(
 fn compare_pdf_page_geometry(
     left_pages: &[String],
     right_pages: &[String],
-    left_geometry: &[BTreeMap<String, String>],
-    right_geometry: &[BTreeMap<String, String>],
+    left_geometry: &[PdfPageGeometry],
+    right_geometry: &[PdfPageGeometry],
 ) -> Vec<FieldChange> {
+    const GEOMETRY_KEYS: [&str; 3] = ["crop-box", "rotation", "size"];
     let (left_match, right_match, _) = align_keys(left_pages, right_pages);
     let mut changes = Vec::new();
     for (left_index, matched) in left_match.iter().enumerate() {
@@ -1469,31 +1477,28 @@ fn compare_pdf_page_geometry(
             Some(right_index) => {
                 let left_page = left_geometry.get(left_index);
                 let right_page = right_geometry.get(*right_index);
-                let keys: BTreeSet<&String> = left_page
-                    .into_iter()
-                    .flat_map(|page| page.keys())
-                    .chain(right_page.into_iter().flat_map(|page| page.keys()))
-                    .collect();
-                for key in keys {
-                    let left_value = left_page.and_then(|page| page.get(key)).cloned();
-                    let right_value = right_page.and_then(|page| page.get(key)).cloned();
+                for key in GEOMETRY_KEYS {
+                    let left_value = left_page.and_then(|page| page.get(key));
+                    let right_value = right_page.and_then(|page| page.get(key));
                     if left_value != right_value {
                         changes.push(FieldChange {
                             path: format!("metadata/page[{}]/{key}", right_index + 1),
-                            left: left_value,
-                            right: right_value,
+                            left: left_value.map(str::to_owned),
+                            right: right_value.map(str::to_owned),
                         });
                     }
                 }
             }
             None => {
                 if let Some(page) = left_geometry.get(left_index) {
-                    for (key, value) in page {
-                        changes.push(FieldChange {
-                            path: format!("metadata/page[{}]/{key}", left_index + 1),
-                            left: Some(value.clone()),
-                            right: None,
-                        });
+                    for key in GEOMETRY_KEYS {
+                        if let Some(value) = page.get(key) {
+                            changes.push(FieldChange {
+                                path: format!("metadata/page[{}]/{key}", left_index + 1),
+                                left: Some(value.to_string()),
+                                right: None,
+                            });
+                        }
                     }
                 }
             }
@@ -1504,12 +1509,14 @@ fn compare_pdf_page_geometry(
             continue;
         }
         if let Some(page) = right_geometry.get(right_index) {
-            for (key, value) in page {
-                changes.push(FieldChange {
-                    path: format!("metadata/page[{}]/{key}", right_index + 1),
-                    left: None,
-                    right: Some(value.clone()),
-                });
+            for key in GEOMETRY_KEYS {
+                if let Some(value) = page.get(key) {
+                    changes.push(FieldChange {
+                        path: format!("metadata/page[{}]/{key}", right_index + 1),
+                        left: None,
+                        right: Some(value.to_string()),
+                    });
+                }
             }
         }
     }
@@ -2146,7 +2153,7 @@ fn page_resource_dicts(
 fn fonts_from_resources<'a>(
     document: &'a lopdf::Document,
     resources: &[&'a lopdf::Dictionary],
-) -> BTreeMap<Vec<u8>, PdfFontDecoder<'a>> {
+) -> BTreeMap<&'a [u8], PdfFontDecoder<'a>> {
     let mut decoders = BTreeMap::new();
     for resource in resources {
         let Ok(font_entry) = resource.get(b"Font") else {
@@ -2156,13 +2163,13 @@ fn fonts_from_resources<'a>(
             continue;
         };
         for (name, value) in fonts.iter() {
-            if decoders.contains_key(name) {
+            if decoders.contains_key(name.as_slice()) {
                 continue;
             }
             let Some(font) = pdf_resolve_dict(document, value) else {
                 continue;
             };
-            decoders.insert(name.clone(), pdf_font_decoder(document, font));
+            decoders.insert(name.as_slice(), pdf_font_decoder(document, font));
         }
     }
     decoders
@@ -2171,7 +2178,7 @@ fn fonts_from_resources<'a>(
 fn xobjects_from_resources<'a>(
     document: &'a lopdf::Document,
     resources: &[&'a lopdf::Dictionary],
-) -> BTreeMap<Vec<u8>, lopdf::ObjectId> {
+) -> BTreeMap<&'a [u8], lopdf::ObjectId> {
     let mut xobjects = BTreeMap::new();
     for resource in resources {
         let Ok(xobject_entry) = resource.get(b"XObject") else {
@@ -2181,11 +2188,11 @@ fn xobjects_from_resources<'a>(
             continue;
         };
         for (name, value) in dictionary.iter() {
-            if xobjects.contains_key(name) {
+            if xobjects.contains_key(name.as_slice()) {
                 continue;
             }
             if let Ok((Some(id), _)) = document.dereference(value) {
-                xobjects.insert(name.clone(), id);
+                xobjects.insert(name.as_slice(), id);
             }
         }
     }
@@ -2280,7 +2287,7 @@ impl<'a> PdfPageWalker<'a> {
         &mut self,
         content_data: &[u8],
         resources: &[&'a lopdf::Dictionary],
-        fonts: &BTreeMap<Vec<u8>, PdfFontDecoder<'a>>,
+        fonts: &BTreeMap<&'a [u8], PdfFontDecoder<'a>>,
         mut state: PdfTextState,
         depth: usize,
     ) {
@@ -2303,7 +2310,7 @@ impl<'a> PdfPageWalker<'a> {
                     }
                 }
                 "cm" => {
-                    if let Some(values) = operation_numbers(&operation.operands, 6)
+                    if let Some(values) = operation_f32_prefix::<6>(&operation.operands)
                         && let Some(matrix) = pdf_matrix_from_values(&values)
                     {
                         state.ctm = matrix.concat(state.ctm);
@@ -2332,7 +2339,7 @@ impl<'a> PdfPageWalker<'a> {
                     }
                 }
                 "Tm" => {
-                    if let Some(values) = operation_numbers(&operation.operands, 6)
+                    if let Some(values) = operation_f32_prefix::<6>(&operation.operands)
                         && let Some(matrix) = pdf_matrix_from_values(&values)
                     {
                         state.tm = matrix;
@@ -2340,7 +2347,7 @@ impl<'a> PdfPageWalker<'a> {
                     }
                 }
                 "Td" | "TD" => {
-                    if let Some(values) = operation_numbers(&operation.operands, 2) {
+                    if let Some(values) = operation_f32_prefix::<2>(&operation.operands) {
                         if operation.operator == "TD" {
                             state.leading = -values[1];
                         }
@@ -2361,7 +2368,7 @@ impl<'a> PdfPageWalker<'a> {
                     let decoder = state
                         .font_name
                         .as_ref()
-                        .and_then(|name| fonts.get(name))
+                        .and_then(|name| fonts.get(name.as_slice()))
                         .unwrap_or(&default_decoder);
                     let mut shown = String::new();
                     decode_pdf_text_operands(&mut shown, decoder, &operation.operands, 0);
@@ -2381,7 +2388,7 @@ impl<'a> PdfPageWalker<'a> {
                     let decoder = state
                         .font_name
                         .as_ref()
-                        .and_then(|name| fonts.get(name))
+                        .and_then(|name| fonts.get(name.as_slice()))
                         .unwrap_or(&default_decoder);
                     let mut shown = String::new();
                     decode_pdf_text_operands(&mut shown, decoder, &operation.operands, 0);
@@ -2402,7 +2409,7 @@ impl<'a> PdfPageWalker<'a> {
                         let decoder = state
                             .font_name
                             .as_ref()
-                            .and_then(|name| fonts.get(name))
+                            .and_then(|name| fonts.get(name.as_slice()))
                             .unwrap_or(&default_decoder);
                         let mut shown = String::new();
                         decode_pdf_text_operands(
@@ -2501,15 +2508,20 @@ impl<'a> PdfPageWalker<'a> {
     }
 
     fn push_block(&mut self, text: String, position: String) {
-        let text = text.trim();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return;
         }
+        let needs_trim = text.trim().len() != text.len();
+        let text = if needs_trim {
+            text.trim().to_string()
+        } else {
+            text
+        };
         self.block_index += 1;
         self.blocks.push(ParsedBlock {
             path: format!("page[{}]/block[{}]", self.page_number, self.block_index),
             kind: "text".to_string(),
-            text: text.to_string(),
+            text,
             style: None,
             position: Some(position),
         });
@@ -2956,10 +2968,25 @@ fn pdf_font_info(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pdf_font_has_stable_name(document: &lopdf::Document, font: &lopdf::Dictionary) -> bool {
+    let direct = font
+        .get_deref(b"BaseFont", document)
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .is_some();
+    let descriptor_name = pdf_font_descriptor(document, font)
+        .and_then(|descriptor| descriptor.get_deref(b"FontName", document).ok())
+        .and_then(|object| object.as_name().ok())
+        .is_some();
+    direct || descriptor_name
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_pdf_fonts_from_resources<'a>(
     document: &'a lopdf::Document,
     resources: &[&'a lopdf::Dictionary],
     depth: usize,
+    visited_fonts: &mut BTreeSet<lopdf::ObjectId>,
     visited_xobjects: &mut BTreeSet<lopdf::ObjectId>,
     fonts: &mut BTreeSet<PdfFontInfo>,
     font_count: &mut usize,
@@ -2978,6 +3005,12 @@ fn collect_pdf_fonts_from_resources<'a>(
                     continue;
                 };
                 *font_count += 1;
+                if let Ok((Some(id), _)) = document.dereference(value)
+                    && pdf_font_has_stable_name(document, font)
+                    && !visited_fonts.insert(id)
+                {
+                    continue;
+                }
                 let resource_name = String::from_utf8_lossy(name);
                 fonts.insert(pdf_font_info(document, font, &resource_name));
             }
@@ -3021,6 +3054,7 @@ fn collect_pdf_fonts_from_resources<'a>(
                         document,
                         &[form_resources],
                         depth + 1,
+                        visited_fonts,
                         visited_xobjects,
                         fonts,
                         font_count,
@@ -3037,6 +3071,7 @@ fn pdf_font_metadata(
     pages: &BTreeMap<u32, lopdf::ObjectId>,
 ) -> BTreeMap<String, String> {
     let mut fonts = BTreeSet::new();
+    let mut visited_fonts = BTreeSet::new();
     let mut visited_xobjects = BTreeSet::new();
     let mut font_count = 0usize;
     let mut truncated = false;
@@ -3046,6 +3081,7 @@ fn pdf_font_metadata(
             document,
             &resources,
             0,
+            &mut visited_fonts,
             &mut visited_xobjects,
             &mut fonts,
             &mut font_count,
@@ -3103,31 +3139,30 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
         pages.push(normalize_text(extraction.text));
         blocks.extend(extraction.blocks);
 
-        let mut geometry = BTreeMap::new();
+        let mut geometry = PdfPageGeometry::default();
         let media_box = pdf_page_box(&document, page_id, b"MediaBox")
             .or_else(|| pdf_page_box(&document, page_id, b"CropBox"));
         if let Some(media_box) = media_box {
             let width = (media_box[2] - media_box[0]).abs();
             let height = (media_box[3] - media_box[1]).abs();
-            geometry.insert("size".to_string(), format!("{width:.1}x{height:.1}"));
+            geometry.size = Some(format!("{width:.1}x{height:.1}"));
             if let Some(crop_box) = pdf_page_box(&document, page_id, b"CropBox")
                 && !pdf_boxes_match(&media_box, &crop_box)
             {
-                geometry.insert(
-                    "crop-box".to_string(),
-                    format!(
-                        "{:.1},{:.1},{:.1},{:.1}",
-                        crop_box[0], crop_box[1], crop_box[2], crop_box[3]
-                    ),
-                );
+                geometry.crop_box = Some(format!(
+                    "{:.1},{:.1},{:.1},{:.1}",
+                    crop_box[0], crop_box[1], crop_box[2], crop_box[3]
+                ));
             }
         }
         let rotation = pdf_page_rotation(&document, page_id);
         if rotation != 0 {
-            geometry.insert("rotation".to_string(), rotation.to_string());
+            geometry.rotation = Some(rotation.to_string());
         }
-        for (key, value) in &geometry {
-            metadata.insert(format!("page[{page_number}]/{key}"), value.clone());
+        for key in ["crop-box", "rotation", "size"] {
+            if let Some(value) = geometry.get(key) {
+                metadata.insert(format!("page[{page_number}]/{key}"), value.to_string());
+            }
         }
         page_geometry.push(geometry);
     }
@@ -3152,10 +3187,24 @@ fn pdf_inherited_page_value<'a>(
     key: &[u8],
 ) -> Option<&'a lopdf::Object> {
     let mut current = Some(page_id);
-    let mut seen = BTreeSet::new();
+    let mut small_seen = [page_id; 32];
+    let mut small_count = 0usize;
+    let mut spilled: Option<Vec<lopdf::ObjectId>> = None;
     while let Some(id) = current {
-        if !seen.insert(id) {
+        if let Some(seen) = &mut spilled {
+            if seen.contains(&id) {
+                break;
+            }
+            seen.push(id);
+        } else if small_seen[..small_count].contains(&id) {
             break;
+        } else if small_count < small_seen.len() {
+            small_seen[small_count] = id;
+            small_count += 1;
+        } else {
+            let mut seen = small_seen.to_vec();
+            seen.push(id);
+            spilled = Some(seen);
         }
         let Ok(page) = document.get_dictionary(id) else {
             break;
@@ -3242,14 +3291,15 @@ fn pdf_info_metadata(document: &lopdf::Document) -> BTreeMap<String, String> {
     values
 }
 
-fn operation_numbers(operands: &[lopdf::Object], count: usize) -> Option<Vec<f32>> {
-    if operands.len() < count {
+fn operation_f32_prefix<const N: usize>(operands: &[lopdf::Object]) -> Option<[f32; N]> {
+    if operands.len() < N {
         return None;
     }
-    operands[..count]
-        .iter()
-        .map(|object| object.as_float().ok())
-        .collect()
+    let mut values = [0.0f32; N];
+    for (slot, object) in values.iter_mut().zip(&operands[..N]) {
+        *slot = object.as_float().ok()?;
+    }
+    Some(values)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3337,18 +3387,23 @@ fn parse_mixed_side(
             })
         }
         crate::model::FileKind::Pdf => {
-            let parsed = parse_pdf(bytes)?;
-            let mut blocks = if parsed.blocks.is_empty() {
-                pages_to_blocks(&parsed.pages)
+            let PdfParsed {
+                pages,
+                blocks: parsed_blocks,
+                metadata,
+                page_geometry: _,
+            } = parse_pdf(bytes)?;
+            let mut blocks = if parsed_blocks.is_empty() {
+                pages_to_blocks(&pages)
             } else {
-                parsed.blocks
+                parsed_blocks
             };
             let truncated = blocks.len() > max_blocks;
             blocks.truncate(max_blocks);
             Ok(MixedDocument {
                 blocks,
                 tables: Vec::new(),
-                metadata: parsed.metadata,
+                metadata,
                 truncated,
             })
         }
@@ -3746,6 +3801,25 @@ fn odf_metadata(package: &Package<'_>) -> BTreeMap<String, String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn compare_pdf_file_metadata(
+    left: &BTreeMap<String, String>,
+    right: &BTreeMap<String, String>,
+) -> Vec<FieldChange> {
+    let keys: BTreeSet<&String> = left
+        .keys()
+        .chain(right.keys())
+        .filter(|key| !key.starts_with("page["))
+        .collect();
+    keys.into_iter()
+        .filter(|key| left.get(*key) != right.get(*key))
+        .map(|key| FieldChange {
+            path: format!("metadata/{key}"),
+            left: left.get(key).cloned(),
+            right: right.get(key).cloned(),
+        })
+        .collect()
 }
 
 fn compare_metadata(
@@ -6208,7 +6282,11 @@ fn push_break(target: &mut String, local_name: &str) {
 fn attribute_value(event: &BytesStart<'_>, local: &str) -> Option<String> {
     for attribute in event.attributes().with_checks(false).flatten() {
         let key = attribute.key.as_ref();
-        if key == local || key.ends_with(&format!(":{local}")) {
+        let matches = key == local
+            || (key.len() > local.len()
+                && key.ends_with(local)
+                && key.as_bytes()[key.len() - local.len() - 1] == b':');
+        if matches {
             return attribute
                 .normalized_value(XmlVersion::Implicit1_0)
                 .ok()
@@ -6234,27 +6312,42 @@ fn compare_blocks(left: &[ParsedBlock], right: &[ParsedBlock]) -> Vec<BlockChang
     if left.len().saturating_mul(right.len()) > 4_000_000 {
         return compare_blocks_positionally(left, right);
     }
-    let mut table = vec![vec![0u32; right.len() + 1]; left.len() + 1];
-    for left_index in (0..left.len()).rev() {
-        for right_index in (0..right.len()).rev() {
-            table[left_index][right_index] = if left[left_index].text == right[right_index].text {
-                table[left_index + 1][right_index + 1] + 1
+    let mut prefix = 0usize;
+    while prefix < left.len() && prefix < right.len() && left[prefix].text == right[prefix].text {
+        prefix += 1;
+    }
+    let left_rest = &left[prefix..];
+    let right_rest = &right[prefix..];
+    let width = right_rest.len() + 1;
+    let mut table = vec![0u32; (left_rest.len() + 1).saturating_mul(width)];
+    for left_index in (0..left_rest.len()).rev() {
+        for right_index in (0..right_rest.len()).rev() {
+            let index = left_index * width + right_index;
+            table[index] = if left_rest[left_index].text == right_rest[right_index].text {
+                table[(left_index + 1) * width + right_index + 1] + 1
             } else {
-                table[left_index + 1][right_index].max(table[left_index][right_index + 1])
+                table[(left_index + 1) * width + right_index]
+                    .max(table[left_index * width + right_index + 1])
             };
         }
     }
     let mut left_match = vec![None; left.len()];
     let mut right_match = vec![None; right.len()];
+    for index in 0..prefix {
+        left_match[index] = Some(index);
+        right_match[index] = Some(index);
+    }
     let mut moved = BTreeSet::new();
     let (mut left_index, mut right_index) = (0, 0);
-    while left_index < left.len() && right_index < right.len() {
-        if left[left_index].text == right[right_index].text {
-            left_match[left_index] = Some(right_index);
-            right_match[right_index] = Some(left_index);
+    while left_index < left_rest.len() && right_index < right_rest.len() {
+        if left_rest[left_index].text == right_rest[right_index].text {
+            left_match[prefix + left_index] = Some(prefix + right_index);
+            right_match[prefix + right_index] = Some(prefix + left_index);
             left_index += 1;
             right_index += 1;
-        } else if table[left_index + 1][right_index] >= table[left_index][right_index + 1] {
+        } else if table[(left_index + 1) * width + right_index]
+            >= table[left_index * width + right_index + 1]
+        {
             left_index += 1;
         } else {
             right_index += 1;
@@ -6505,24 +6598,38 @@ fn compare_docx_tables(
     let right_sigs: Vec<String> = right.iter().map(table_signature).collect();
     let mut matches: Vec<(usize, usize)> = Vec::new();
     if left_sigs.len().saturating_mul(right_sigs.len()) <= 4_000_000 {
-        let mut table = vec![vec![0u32; right_sigs.len() + 1]; left_sigs.len() + 1];
-        for left_index in (0..left_sigs.len()).rev() {
-            for right_index in (0..right_sigs.len()).rev() {
-                table[left_index][right_index] = if left_sigs[left_index] == right_sigs[right_index]
-                {
-                    table[left_index + 1][right_index + 1] + 1
+        let mut prefix = 0usize;
+        while prefix < left_sigs.len()
+            && prefix < right_sigs.len()
+            && left_sigs[prefix] == right_sigs[prefix]
+        {
+            matches.push((prefix, prefix));
+            prefix += 1;
+        }
+        let left_rest = &left_sigs[prefix..];
+        let right_rest = &right_sigs[prefix..];
+        let width = right_rest.len() + 1;
+        let mut table = vec![0u32; (left_rest.len() + 1).saturating_mul(width)];
+        for left_index in (0..left_rest.len()).rev() {
+            for right_index in (0..right_rest.len()).rev() {
+                let index = left_index * width + right_index;
+                table[index] = if left_rest[left_index] == right_rest[right_index] {
+                    table[(left_index + 1) * width + right_index + 1] + 1
                 } else {
-                    table[left_index + 1][right_index].max(table[left_index][right_index + 1])
+                    table[(left_index + 1) * width + right_index]
+                        .max(table[left_index * width + right_index + 1])
                 };
             }
         }
         let (mut left_index, mut right_index) = (0, 0);
-        while left_index < left_sigs.len() && right_index < right_sigs.len() {
-            if left_sigs[left_index] == right_sigs[right_index] {
-                matches.push((left_index, right_index));
+        while left_index < left_rest.len() && right_index < right_rest.len() {
+            if left_rest[left_index] == right_rest[right_index] {
+                matches.push((prefix + left_index, prefix + right_index));
                 left_index += 1;
                 right_index += 1;
-            } else if table[left_index + 1][right_index] >= table[left_index][right_index + 1] {
+            } else if table[(left_index + 1) * width + right_index]
+                >= table[left_index * width + right_index + 1]
+            {
                 left_index += 1;
             } else {
                 right_index += 1;
@@ -8896,27 +9003,42 @@ fn align_keys(
         }
         return (left_match, right_match, BTreeSet::new());
     }
-    let mut table = vec![vec![0u32; right.len() + 1]; left.len() + 1];
-    for left_index in (0..left.len()).rev() {
-        for right_index in (0..right.len()).rev() {
-            table[left_index][right_index] = if left[left_index] == right[right_index] {
-                table[left_index + 1][right_index + 1] + 1
+    let mut prefix = 0usize;
+    while prefix < left.len() && prefix < right.len() && left[prefix] == right[prefix] {
+        prefix += 1;
+    }
+    let left_rest = &left[prefix..];
+    let right_rest = &right[prefix..];
+    let width = right_rest.len() + 1;
+    let mut table = vec![0u32; (left_rest.len() + 1).saturating_mul(width)];
+    for left_index in (0..left_rest.len()).rev() {
+        for right_index in (0..right_rest.len()).rev() {
+            let index = left_index * width + right_index;
+            table[index] = if left_rest[left_index] == right_rest[right_index] {
+                table[(left_index + 1) * width + right_index + 1] + 1
             } else {
-                table[left_index + 1][right_index].max(table[left_index][right_index + 1])
+                table[(left_index + 1) * width + right_index]
+                    .max(table[left_index * width + right_index + 1])
             };
         }
     }
     let mut left_match = vec![None; left.len()];
     let mut right_match = vec![None; right.len()];
+    for index in 0..prefix {
+        left_match[index] = Some(index);
+        right_match[index] = Some(index);
+    }
     let mut moved = BTreeSet::new();
     let (mut left_index, mut right_index) = (0, 0);
-    while left_index < left.len() && right_index < right.len() {
-        if left[left_index] == right[right_index] {
-            left_match[left_index] = Some(right_index);
-            right_match[right_index] = Some(left_index);
+    while left_index < left_rest.len() && right_index < right_rest.len() {
+        if left_rest[left_index] == right_rest[right_index] {
+            left_match[prefix + left_index] = Some(prefix + right_index);
+            right_match[prefix + right_index] = Some(prefix + left_index);
             left_index += 1;
             right_index += 1;
-        } else if table[left_index + 1][right_index] >= table[left_index][right_index + 1] {
+        } else if table[(left_index + 1) * width + right_index]
+            >= table[left_index * width + right_index + 1]
+        {
             left_index += 1;
         } else {
             right_index += 1;
@@ -9305,6 +9427,9 @@ fn first_line(text: &str) -> String {
 }
 
 fn normalize_text(text: String) -> String {
+    if text.is_empty() {
+        return text;
+    }
     let mut out = String::with_capacity(text.len());
     let mut blank_lines = 0;
     for line in text.lines() {
@@ -9320,7 +9445,9 @@ fn normalize_text(text: String) -> String {
         out.push_str(trimmed);
         out.push('\n');
     }
-    out.trim_end().to_string()
+    let len = out.trim_end().len();
+    out.truncate(len);
+    out
 }
 
 #[cfg(test)]

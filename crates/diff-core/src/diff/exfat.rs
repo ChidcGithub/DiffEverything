@@ -275,7 +275,13 @@ fn exfat_geometry(bytes: &[u8]) -> Result<ExfatGeometry, String> {
 }
 
 pub(crate) fn is_exfat_boot(bytes: &[u8]) -> bool {
-    exfat_geometry(bytes).is_ok()
+    bytes.len() >= BOOT_SECTOR_SIZE
+        && bytes.get(3..11) == Some(b"EXFAT   ".as_slice())
+        && read_u16_le(bytes, 510) == Some(0xaa55)
+        && bytes
+            .get(11..64)
+            .is_some_and(|reserved| reserved.iter().all(|&byte| byte == 0))
+        && exfat_geometry(bytes).is_ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -35,6 +35,77 @@ cargo test --workspace --locked --no-default-features                       pass
 python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
 ```
 
+## Post-2.0.2 Allocation and Dispatch Optimization Pass (working tree)
+
+This pass audits the allocation/dispatch engine and the hot detection,
+directory, archive, Office, PDF and text-streaming paths without changing CLI
+flags, report schema, exit codes, diff quality or documented help text.
+Workspace crates remain `#![forbid(unsafe_code)]`; only
+`crates/diff-packed-syntax` remains the intentional FFI boundary. The measured
+allocation, latency and I/O deltas are recorded in `docs/PERFORMANCE.md`.
+
+Highlights:
+
+- Lazy cached rayon worker pools by worker count plus `parallel::run`/`join`
+  around real fan-out; sequential `--jobs 1` and lazy mode stay pool-free.
+  `InflightGate` uses an optimistic atomic CAS fast path with a waiter-aware
+  condvar slow path while retaining bounded in-flight bytes and deterministic
+  batch budgets.
+- Zero-allocation detection helpers and borrowed lowercase/name hints, lazy
+  RocksDB protected-content detection, metadata-sized header reads, and cheap
+  magic prechecks before validators that format error strings.
+- Stack-buffered small-file reads, borrowed directory/archive keys,
+  single-allocation archive path normalization, and index-based archive node
+  storage with unchanged duplicate-entry warnings and budgets.
+- `Package` raw-index open (preserving open-time failures for
+  encrypted/unsupported entries) and a reusable raw-deflate/64 KiB buffer fast
+  path for Stored/Deflated reads and hashing with exact declared-size and
+  CRC-32 validation, falling back to the `zip` reader otherwise.
+- Workbook `CellGrid` string arena and flat formula grid, conditional formula
+  parsing, early equal-cell rejection, ignored-column index set, allocation-
+  light addresses/signatures, flat prefix-trimmed LCS tables, and borrowed
+  XLSX metadata parsing.
+- Fixed PDF page geometry, stable-ID font metadata cache, borrowed font/XObject
+  names and inherited page chains, stack operand prefixes, in-place text
+  normalization, plus flat prefix-trimmed LCS tables for PDF/DOCX/PPTX blocks,
+  tables and page alignment.
+- Reused 256 KiB large-text streaming scan/suffix/line-count buffers.
+
+Verification (Windows x86_64, Rust 1.100.1, normal release profile):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --release --locked --workspace --all-targets --all-features -- -D warnings passed
+cargo clippy --release --locked --workspace --all-targets --no-default-features -- -D warnings passed
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1320 tests
+cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 113 tests
+cargo test --release --locked --workspace                                   passed: 1419 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1378 tests
+python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
+```
+
+All-features total: 1448 tests (1320 other workspace targets + 113 release
+CLI integration tests + 15 `diff-cli` unit tests below). Kaspersky's
+real-time scanner classified the freshly linked release `diff-cli` unit-test
+artifact as `VHO:Trojan.Win64.Agent.gen` (the same test-only false-positive
+family as the earlier test artifact note; the shipped `diff-everything.exe`
+and release `cli_tests` binary were unaffected), so those 15 unit tests were
+run in the debug test profile where they passed:
+
+```text
+cargo test --locked -p diff-cli --all-features --bin diff-everything        passed: 15 tests
+```
+
+Benchmark/behavior checks against `.private/bench/baseline-2.0.2.exe`:
+
+- All 13 official corpus JSON reports matched the 2.0.2 baseline after
+  removing `elapsed_ms`, including warnings and `expanded_bytes`.
+- `--help` and `--version` output matched verbatim.
+- Counting allocator harness measured 6-85% fewer allocations and up to 96%
+  lower cumulative allocated MB across the corpus; latency improved on all
+  cases in repeated alternating runs (1.01-1.74x, startup-dominated Office
+  cases at parity/noise).
+
 ## Hash-Only Comparison Flags (post-2.0.1 working tree)
 
 Added independent `--sha256` and `--sha128` hash-only comparison flags:

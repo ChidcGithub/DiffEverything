@@ -359,9 +359,25 @@ fn vds_extent_valid(bytes: &[u8], extent: &UdfExtentAd) -> bool {
     end <= bytes.len() as u64
 }
 
+fn has_anchor_candidate(bytes: &[u8]) -> bool {
+    UDF_ANCHOR_SECTORS.iter().any(|&sector| {
+        let Some(offset) = sector
+            .checked_mul(UDF_SECTOR_SIZE as u64)
+            .and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return false;
+        };
+        read_slice(bytes, offset, UDF_SECTOR_SIZE)
+            .is_some_and(|block| read_u16_le(block, 0) == Some(TAG_IDENT_AVDP))
+    })
+}
+
 pub(crate) fn is_udf_volume(bytes: &[u8]) -> bool {
     if udf_volume_recognition(bytes).present {
         return true;
+    }
+    if !has_anchor_candidate(bytes) {
+        return false;
     }
     let Ok(anchor) = find_udf_anchor(bytes) else {
         return false;

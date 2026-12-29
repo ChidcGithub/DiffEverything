@@ -2,6 +2,7 @@ use crate::diff::{
     arrow_ipc, berkeley_db, dicom, duckdb, fits, hdf5, lmdb, mat, openssh_key, redis_rdb, rocksdb,
 };
 use crate::model::FileKind;
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Enough leading bytes for every header magic checked in `detect_bytes`,
@@ -17,10 +18,11 @@ pub fn detect_file(path: &Path) -> FileKind {
         return FileKind::Directory;
     }
 
-    let name = path
+    let name_os = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| Cow::Borrowed(""));
+    let name = lowercase_cow(&name_os);
 
     if let Some(kind) = kind_from_name(&name)
         && is_container_extension(kind)
@@ -28,42 +30,51 @@ pub fn detect_file(path: &Path) -> FileKind {
         return kind;
     }
 
-    let mut header = vec![0u8; DETECT_HEADER_BYTES];
-    let mut tail = [0u8; 8];
-    let (read, tail_magic) = match std::fs::File::open(path) {
+    let kind = match std::fs::File::open(path) {
         Ok(mut file) => {
             let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let mut header =
+                vec![0u8; usize::try_from(len.min(DETECT_HEADER_BYTES as u64)).unwrap_or(0)];
             let read = read_header(&mut file, &mut header);
+            let mut tail = [0u8; 8];
             let tail_read =
                 if len >= 8 && std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-8)).is_ok() {
                     read_header(&mut file, &mut tail)
                 } else {
                     0
                 };
-            (read, tail_read == 8 && rocksdb::is_sstable_tail(&tail))
+            let mut kind = detect_bytes(&name, &header[..read]);
+            if tail_read == 8
+                && rocksdb::is_sstable_tail(&tail)
+                && !is_protected_content_magic(detect_bytes("", &header[..read]))
+                && matches!(
+                    kind,
+                    FileKind::Unknown
+                        | FileKind::Text
+                        | FileKind::Binary
+                        | FileKind::Sqlite
+                        | FileKind::RocksDbSstable
+                )
+            {
+                kind = FileKind::RocksDbSstable;
+            }
+            kind
         }
-        Err(_) => (0, false),
+        Err(_) => detect_bytes(&name, &[]),
     };
-    let content_kind = detect_bytes("", &header[..read]);
-    let mut kind = detect_bytes(&name, &header[..read]);
-    if tail_magic
-        && !is_protected_content_magic(content_kind)
-        && matches!(
-            kind,
-            FileKind::Unknown
-                | FileKind::Text
-                | FileKind::Binary
-                | FileKind::Sqlite
-                | FileKind::RocksDbSstable
-        )
-    {
-        kind = FileKind::RocksDbSstable;
-    }
     if kind != FileKind::Unknown {
         return kind;
     }
 
     kind_from_name(&name).unwrap_or(kind)
+}
+
+fn lowercase_cow(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 fn is_protected_content_magic(kind: FileKind) -> bool {
@@ -92,7 +103,8 @@ fn read_header(file: &mut std::fs::File, buffer: &mut [u8]) -> usize {
 
 /// Extension/name hint without reading file contents.
 pub(crate) fn extension_kind(name: &str) -> Option<FileKind> {
-    kind_from_name(&name.to_ascii_lowercase())
+    let lower = lowercase_cow(name);
+    kind_from_name(&lower)
 }
 
 /// Detect a file kind from its name and the leading bytes already read by the
@@ -119,7 +131,7 @@ pub(crate) fn detect_header_bytes(name: &str, bytes: &[u8]) -> FileKind {
 
 /// Detect a file kind from a name and its leading bytes.
 pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
-    let lower = name.to_ascii_lowercase();
+    let lower = lowercase_cow(name);
 
     // Property lists can start with an XML declaration or the binary plist
     // magic, so the extension must win over generic XML detection.
@@ -286,7 +298,10 @@ pub fn detect_bytes(name: &str, bytes: &[u8]) -> FileKind {
     {
         return FileKind::JavaClass;
     }
-    if crate::diff::dotnet::looks_like_dotnet_pe(bytes, &lower) {
+    if bytes.len() >= 0x40
+        && bytes.starts_with(b"MZ")
+        && crate::diff::dotnet::looks_like_dotnet_pe(bytes, &lower)
+    {
         return FileKind::DotNetMetadata;
     }
     if is_executable(bytes) {
@@ -809,8 +824,8 @@ fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
     false
 }
 
-fn kind_from_name(name: &str) -> Option<FileKind> {
-    let lower = name.to_ascii_lowercase();
+/// Maps a lowercase file name to its broad kind without allocating.
+fn kind_from_name(lower: &str) -> Option<FileKind> {
     if lower.ends_with(".super.img") || lower == "super.img" {
         return Some(FileKind::AndroidLp);
     }
@@ -828,7 +843,7 @@ fn kind_from_name(name: &str) -> Option<FileKind> {
         return Some(FileKind::Tar);
     }
 
-    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or(&lower);
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or(lower);
     let kind = match ext {
         "json" | "json5" | "har" => FileKind::Json,
         "jsonl" | "ndjson" => FileKind::JsonLines,
@@ -1065,7 +1080,8 @@ fn is_ssh_option_list(token: &str) -> bool {
     if token.starts_with('"') {
         return false;
     }
-    let mut segments = Vec::new();
+    let mut segments: [&str; 32] = [""; 32];
+    let mut segment_count = 0usize;
     let mut start = 0usize;
     let mut in_quotes = false;
     let mut escaped = false;
@@ -1078,17 +1094,21 @@ fn is_ssh_option_list(token: &str) -> bool {
             '\\' => escaped = true,
             '"' => in_quotes = !in_quotes,
             ',' if !in_quotes => {
-                segments.push(&token[start..index]);
+                if segment_count >= 32 {
+                    return false;
+                }
+                segments[segment_count] = &token[start..index];
+                segment_count += 1;
                 start = index + 1;
             }
             _ => {}
         }
     }
-    if in_quotes || escaped || segments.len() >= 32 {
+    if in_quotes || escaped || segment_count >= 32 {
         return false;
     }
-    segments.push(&token[start..]);
-    segments.iter().all(|segment| {
+    segments[segment_count] = &token[start..];
+    segments[..=segment_count].iter().all(|segment| {
         let (name, has_value) = match segment.split_once('=') {
             Some((name, value)) => (name, !value.is_empty()),
             None => (*segment, false),

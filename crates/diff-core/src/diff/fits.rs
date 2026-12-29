@@ -717,6 +717,9 @@ fn primary_card_is_valid(card: &[u8]) -> bool {
     if card.len() < CARD_SIZE {
         return false;
     }
+    if card.get(..6) != Some(b"SIMPLE".as_slice()) || card.get(8) != Some(&b'=') {
+        return false;
+    }
     let keyword = match parse_keyword(card) {
         Ok(keyword) => keyword,
         Err(_) => return false,
@@ -751,6 +754,13 @@ pub(crate) fn looks_like_fits_structure(bytes: &[u8]) -> bool {
     let Some(first_card) = bytes.get(..CARD_SIZE) else {
         return false;
     };
+    if first_card
+        .get(..6)
+        .is_none_or(|prefix| !prefix.eq_ignore_ascii_case(b"SIMPLE"))
+        || first_card.get(8) != Some(&b'=')
+    {
+        return false;
+    }
     let Ok(keyword) = parse_keyword(first_card) else {
         return false;
     };

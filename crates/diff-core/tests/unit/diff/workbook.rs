@@ -19,27 +19,27 @@ fn unchanged_sheet_order_is_not_a_move() {
 
 #[test]
 fn aligns_inserted_rows_before_comparing_cells() {
-    let left = Sheet {
-        rows: 2,
-        columns: 2,
-        cells: vec![
+    let left = Sheet::from_cells(
+        2,
+        2,
+        vec![
             vec![Some("Alice".into()), Some("1".into())],
             vec![Some("Bob".into()), Some("2".into())],
         ],
-        formulas: vec![vec![None, None], vec![None, None]],
-        hidden: false,
-    };
-    let right = Sheet {
-        rows: 3,
-        columns: 2,
-        cells: vec![
+        vec![vec![None, None], vec![None, None]],
+        false,
+    );
+    let right = Sheet::from_cells(
+        3,
+        2,
+        vec![
             vec![Some("Zoe".into()), Some("0".into())],
             vec![Some("Alice".into()), Some("1".into())],
             vec![Some("Bob".into()), Some("2".into())],
         ],
-        formulas: vec![vec![None, None], vec![None, None], vec![None, None]],
-        hidden: false,
-    };
+        vec![vec![None, None], vec![None, None], vec![None, None]],
+        false,
+    );
     let (cells, _rows_moved, _columns_moved, truncated) = compare_sheet_cells(
         &left,
         &right,
@@ -56,28 +56,28 @@ fn aligns_inserted_rows_before_comparing_cells() {
 
 #[test]
 fn reports_moved_rows_without_cell_changes() {
-    let left = Sheet {
-        rows: 3,
-        columns: 1,
-        cells: vec![
+    let left = Sheet::from_cells(
+        3,
+        1,
+        vec![
             vec![Some("Alpha".into())],
             vec![Some("Beta".into())],
             vec![Some("Gamma".into())],
         ],
-        formulas: vec![vec![None], vec![None], vec![None]],
-        hidden: false,
-    };
-    let right = Sheet {
-        rows: 3,
-        columns: 1,
-        cells: vec![
+        vec![vec![None], vec![None], vec![None]],
+        false,
+    );
+    let right = Sheet::from_cells(
+        3,
+        1,
+        vec![
             vec![Some("Gamma".into())],
             vec![Some("Alpha".into())],
             vec![Some("Beta".into())],
         ],
-        formulas: vec![vec![None], vec![None], vec![None]],
-        hidden: false,
-    };
+        vec![vec![None], vec![None], vec![None]],
+        false,
+    );
     let (cells, rows_moved, columns_moved, truncated) = compare_sheet_cells(
         &left,
         &right,
@@ -95,26 +95,26 @@ fn reports_moved_rows_without_cell_changes() {
 
 #[test]
 fn reports_moved_columns_without_cell_changes() {
-    let left = Sheet {
-        rows: 2,
-        columns: 3,
-        cells: vec![
+    let left = Sheet::from_cells(
+        2,
+        3,
+        vec![
             vec![Some("A1".into()), Some("B1".into()), Some("C1".into())],
             vec![Some("A2".into()), Some("B2".into()), Some("C2".into())],
         ],
-        formulas: vec![vec![None, None, None], vec![None, None, None]],
-        hidden: false,
-    };
-    let right = Sheet {
-        rows: 2,
-        columns: 3,
-        cells: vec![
+        vec![vec![None, None, None], vec![None, None, None]],
+        false,
+    );
+    let right = Sheet::from_cells(
+        2,
+        3,
+        vec![
             vec![Some("C1".into()), Some("A1".into()), Some("B1".into())],
             vec![Some("C2".into()), Some("A2".into()), Some("B2".into())],
         ],
-        formulas: vec![vec![None, None, None], vec![None, None, None]],
-        hidden: false,
-    };
+        vec![vec![None, None, None], vec![None, None, None]],
+        false,
+    );
     let (cells, rows_moved, columns_moved, truncated) = compare_sheet_cells(
         &left,
         &right,
@@ -549,20 +549,20 @@ fn renames_duplicate_sheets_one_to_one() {
 
 #[test]
 fn row_and_sheet_fingerprints_do_not_collide_on_embedded_separators() {
-    let left = Sheet {
-        rows: 1,
-        columns: 2,
-        cells: vec![vec![Some("x".into()), Some("y\u{1f}\u{1e}".into())]],
-        formulas: vec![vec![None, None]],
-        hidden: false,
-    };
-    let right = Sheet {
-        rows: 1,
-        columns: 2,
-        cells: vec![vec![Some("x\u{1f}\u{1e}y".into()), None]],
-        formulas: vec![vec![None, None]],
-        hidden: false,
-    };
+    let left = Sheet::from_cells(
+        1,
+        2,
+        vec![vec![Some("x".into()), Some("y\u{1f}\u{1e}".into())]],
+        vec![vec![None, None]],
+        false,
+    );
+    let right = Sheet::from_cells(
+        1,
+        2,
+        vec![vec![Some("x\u{1f}\u{1e}y".into()), None]],
+        vec![vec![None, None]],
+        false,
+    );
     let ignored = std::collections::BTreeSet::new();
     let (left_signature, left_has_content) = sheet_row_signature(&left, 0, false, &ignored);
     let (right_signature, right_has_content) = sheet_row_signature(&right, 0, false, &ignored);

@@ -212,9 +212,20 @@ fn valid_lp_header_prefix(bytes: &[u8], offset: u64) -> bool {
     Sha256::digest(&temp).as_slice() == stored_checksum
 }
 
+fn geometry_magic_at(bytes: &[u8], offset: u64) -> bool {
+    usize::try_from(offset)
+        .ok()
+        .is_some_and(|offset| read_u32_le(bytes, offset) == Some(LP_GEOMETRY_MAGIC))
+}
+
 pub(crate) fn is_android_lp_volume(bytes: &[u8]) -> bool {
-    if parse_lp_geometry_at(bytes, LP_PRIMARY_GEOMETRY_OFFSET).is_ok()
-        || parse_lp_geometry_at(bytes, LP_BACKUP_GEOMETRY_OFFSET).is_ok()
+    if geometry_magic_at(bytes, LP_PRIMARY_GEOMETRY_OFFSET)
+        && parse_lp_geometry_at(bytes, LP_PRIMARY_GEOMETRY_OFFSET).is_ok()
+    {
+        return true;
+    }
+    if geometry_magic_at(bytes, LP_BACKUP_GEOMETRY_OFFSET)
+        && parse_lp_geometry_at(bytes, LP_BACKUP_GEOMETRY_OFFSET).is_ok()
     {
         return true;
     }

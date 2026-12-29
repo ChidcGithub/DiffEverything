@@ -163,13 +163,13 @@ fn scan_pair(
     right: &mut File,
     left_length: u64,
     right_length: u64,
+    left_buffer: &mut [u8],
+    right_buffer: &mut [u8],
 ) -> io::Result<PairScan> {
     left.seek(SeekFrom::Start(0))?;
     right.seek(SeekFrom::Start(0))?;
     let common_length = left_length.min(right_length);
     let max_length = left_length.max(right_length);
-    let mut left_buffer = vec![0u8; CHUNK_BYTES + 4];
-    let mut right_buffer = vec![0u8; CHUNK_BYTES + 4];
     let mut left_utf8 = Utf8State::new();
     let mut right_utf8 = Utf8State::new();
     let mut left_counter = LineCounter::default();
@@ -230,8 +230,8 @@ fn scan_pair(
             left_has_utf8_bom = left_new.starts_with(&[0xEF, 0xBB, 0xBF]);
             right_has_utf8_bom = right_new.starts_with(&[0xEF, 0xBB, 0xBF]);
         }
-        left_utf8.process(&mut left_buffer, left_end);
-        right_utf8.process(&mut right_buffer, right_end);
+        left_utf8.process(left_buffer, left_end);
+        right_utf8.process(right_buffer, right_end);
         offset += CHUNK_BYTES as u64;
     }
     if left_utf8.carry != 0 {
@@ -267,9 +267,13 @@ fn scan_pair(
     })
 }
 
-fn count_lines_range(file: &mut File, start: u64, length: u64) -> io::Result<usize> {
+fn count_lines_range(
+    file: &mut File,
+    start: u64,
+    length: u64,
+    buffer: &mut [u8],
+) -> io::Result<usize> {
     file.seek(SeekFrom::Start(start))?;
-    let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut remaining = length;
     let mut counter = LineCounter::default();
     while remaining > 0 {
@@ -287,6 +291,7 @@ fn prefix_and_suffix_line_counts_file(
     suffix_start: u64,
     length: u64,
     total_lines: usize,
+    buffer: &mut [u8],
 ) -> io::Result<(usize, usize)> {
     let prefix_end = prefix_end.min(length);
     let suffix_start = suffix_start.max(prefix_end).min(length);
@@ -296,7 +301,7 @@ fn prefix_and_suffix_line_counts_file(
     order.sort_unstable_by_key(|&index| lengths[index]);
     let mut counts = [0usize; 3];
     for &index in &order[..2] {
-        counts[index] = count_lines_range(file, starts[index], lengths[index])?;
+        counts[index] = count_lines_range(file, starts[index], lengths[index], buffer)?;
     }
     let counted = counts[0] + counts[1] + counts[2];
     debug_assert!(counted <= total_lines);
@@ -310,13 +315,14 @@ fn common_suffix_files(
     left_length: u64,
     right_length: u64,
     prefix: u64,
+    left_buffer: &mut [u8],
+    right_buffer: &mut [u8],
 ) -> io::Result<u64> {
     let max = (left_length - prefix).min(right_length - prefix);
     let mut matched = 0u64;
-    let mut left_buffer = vec![0u8; CHUNK_BYTES];
-    let mut right_buffer = vec![0u8; CHUNK_BYTES];
+    let chunk = left_buffer.len().min(right_buffer.len());
     while matched < max {
-        let want = (max - matched).min(CHUNK_BYTES as u64) as usize;
+        let want = (max - matched).min(chunk as u64) as usize;
         let start = matched + want as u64;
         read_exact_at(left, left_length - start, &mut left_buffer[..want])?;
         read_exact_at(right, right_length - start, &mut right_buffer[..want])?;
@@ -358,11 +364,16 @@ fn is_line_start_file(file: &mut File, position: u64, length: u64) -> io::Result
     is_line_boundary_file(file, position, length)
 }
 
-fn line_start_before_file(file: &mut File, index: u64, length: u64) -> io::Result<u64> {
+fn line_start_before_file(
+    file: &mut File,
+    index: u64,
+    length: u64,
+    buffer: &mut [u8],
+) -> io::Result<u64> {
     let mut end = index.min(length);
-    let mut buffer = vec![0u8; 64 * 1024];
+    let window = buffer.len().min(64 * 1024);
     while end > 0 {
-        let start = end.saturating_sub(buffer.len() as u64);
+        let start = end.saturating_sub(window as u64);
         let want = (end - start) as usize;
         read_exact_at(file, start, &mut buffer[..want])?;
         if let Some(position) = memchr::memrchr2(b'\r', b'\n', &buffer[..want]) {
@@ -373,7 +384,12 @@ fn line_start_before_file(file: &mut File, index: u64, length: u64) -> io::Resul
     Ok(0)
 }
 
-fn previous_line_start_file(file: &mut File, end: u64, length: u64) -> io::Result<u64> {
+fn previous_line_start_file(
+    file: &mut File,
+    end: u64,
+    length: u64,
+    buffer: &mut [u8],
+) -> io::Result<u64> {
     if end == 0 {
         return Ok(0);
     }
@@ -388,15 +404,19 @@ fn previous_line_start_file(file: &mut File, end: u64, length: u64) -> io::Resul
         Some(b'\r') => content_end -= 1,
         _ => {}
     }
-    line_start_before_file(file, content_end, length)
+    line_start_before_file(file, content_end, length, buffer)
 }
 
-fn find_next_eol_in_range(file: &mut File, start: u64, end: u64) -> io::Result<Option<u64>> {
+fn find_next_eol_in_range(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    buffer: &mut [u8],
+) -> io::Result<Option<u64>> {
     if start >= end {
         return Ok(None);
     }
     file.seek(SeekFrom::Start(start))?;
-    let mut buffer = vec![0u8; CHUNK_BYTES];
     let mut position = start;
     while position < end {
         let want = (end - position).min(buffer.len() as u64) as usize;
@@ -414,12 +434,13 @@ fn advance_lines_file(
     mut position: u64,
     lines: usize,
     length: u64,
+    buffer: &mut [u8],
 ) -> io::Result<u64> {
     for _ in 0..lines {
         if position >= length {
             return Ok(length);
         }
-        let Some(terminator) = find_next_eol_in_range(file, position, length)? else {
+        let Some(terminator) = find_next_eol_in_range(file, position, length, buffer)? else {
             return Ok(length);
         };
         let byte = byte_at(file, terminator, length)?.unwrap_or(b'\n');
@@ -490,7 +511,16 @@ fn try_text_window_inner(
     right_length: u64,
     context: usize,
 ) -> io::Result<Option<TextWindow>> {
-    let scan = scan_pair(left, right, left_length, right_length)?;
+    let mut left_buffer = vec![0u8; CHUNK_BYTES + 4];
+    let mut right_buffer = vec![0u8; CHUNK_BYTES + 4];
+    let scan = scan_pair(
+        left,
+        right,
+        left_length,
+        right_length,
+        &mut left_buffer,
+        &mut right_buffer,
+    )?;
     // Fall back to the full decoding path for BOM-prefixed or NUL-containing
     // input: UTF-16 (including BOM-less files) is not plain UTF-8 even when
     // its bytes happen to form valid UTF-8, and the full path preserves the
@@ -518,9 +548,22 @@ fn try_text_window_inner(
     {
         prefix
     } else {
-        line_start_before_file(left, prefix.saturating_sub(1), left_length)?
+        line_start_before_file(
+            left,
+            prefix.saturating_sub(1),
+            left_length,
+            &mut left_buffer[..CHUNK_BYTES],
+        )?
     };
-    let suffix = common_suffix_files(left, right, left_length, right_length, prefix)?;
+    let suffix = common_suffix_files(
+        left,
+        right,
+        left_length,
+        right_length,
+        prefix,
+        &mut left_buffer[..CHUNK_BYTES],
+        &mut right_buffer[..CHUNK_BYTES],
+    )?;
     let left_suffix_byte_start = left_length - suffix;
     let right_suffix_byte_start = right_length - suffix;
     let mut suffix_offset = 0u64;
@@ -538,7 +581,12 @@ fn try_text_window_inner(
             }
             let remaining_start = left_suffix_byte_start + suffix_offset;
             let remaining_end = left_suffix_byte_start + suffix;
-            let Some(terminator) = find_next_eol_in_range(left, remaining_start, remaining_end)?
+            let Some(terminator) = find_next_eol_in_range(
+                left,
+                remaining_start,
+                remaining_end,
+                &mut left_buffer[..CHUNK_BYTES],
+            )?
             else {
                 suffix_offset = suffix;
                 break;
@@ -564,6 +612,7 @@ fn try_text_window_inner(
         left_suffix_line_start,
         left_length,
         scan.left.lines,
+        &mut left_buffer[..CHUNK_BYTES],
     )?;
 
     let middle_start_line = prefix_lines.saturating_sub(context);
@@ -572,18 +621,37 @@ fn try_text_window_inner(
     } else {
         let mut start = prefix_end;
         for _ in 0..context {
-            start = previous_line_start_file(left, start, left_length)?;
+            start = previous_line_start_file(
+                left,
+                start,
+                left_length,
+                &mut left_buffer[..CHUNK_BYTES],
+            )?;
         }
         start
     };
-    let middle_end_for = |file: &mut File, suffix_start: u64, length: u64| -> io::Result<u64> {
-        if suffix_lines <= context {
-            return Ok(length);
-        }
-        advance_lines_file(file, suffix_start, context, length)
+    let left_middle_end = if suffix_lines <= context {
+        left_length
+    } else {
+        advance_lines_file(
+            left,
+            left_suffix_line_start,
+            context,
+            left_length,
+            &mut left_buffer[..CHUNK_BYTES],
+        )?
     };
-    let left_middle_end = middle_end_for(left, left_suffix_line_start, left_length)?;
-    let right_middle_end = middle_end_for(right, right_suffix_line_start, right_length)?;
+    let right_middle_end = if suffix_lines <= context {
+        right_length
+    } else {
+        advance_lines_file(
+            right,
+            right_suffix_line_start,
+            context,
+            right_length,
+            &mut right_buffer[..CHUNK_BYTES],
+        )?
+    };
     if left_middle_end < middle_start || right_middle_end < middle_start {
         return Ok(None);
     }

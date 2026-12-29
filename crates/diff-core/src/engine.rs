@@ -10,14 +10,14 @@ use crate::text_stream;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
-use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256, Sha512};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use zip::ZipArchive;
@@ -137,7 +137,9 @@ pub const DEFAULT_MAX_INFLIGHT_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(Debug)]
 struct InflightGate {
     max_bytes: u64,
-    used: std::sync::Mutex<u64>,
+    used: AtomicU64,
+    waiters: AtomicUsize,
+    wait_lock: Mutex<()>,
     available: std::sync::Condvar,
 }
 
@@ -155,7 +157,9 @@ impl InflightGate {
     fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
-            used: std::sync::Mutex::new(0),
+            used: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
             available: std::sync::Condvar::new(),
         }
     }
@@ -172,19 +176,44 @@ impl InflightGate {
                 footprint: 0,
             };
         }
-        let mut used = lock_unpoisoned(&self.used);
-        // `footprint <= max_bytes`, so subtraction avoids overflowing when
-        // callers configure a limit close to `u64::MAX`.
-        while footprint > self.max_bytes.saturating_sub(*used) {
-            used = self
-                .available
-                .wait(used)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        *used = used.saturating_add(footprint);
-        InflightPermit {
-            gate: self,
-            footprint,
+        loop {
+            let used = self.used.load(Ordering::Relaxed);
+            // `footprint <= max_bytes`, so subtraction avoids overflowing when
+            // callers configure a limit close to `u64::MAX`.
+            if footprint <= self.max_bytes.saturating_sub(used)
+                && self
+                    .used
+                    .compare_exchange_weak(
+                        used,
+                        used + footprint,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                return InflightPermit {
+                    gate: self,
+                    footprint,
+                };
+            }
+            let mut wait = lock_unpoisoned(&self.wait_lock);
+            // The slow path and release form a Dekker-style handshake on two
+            // atomics (`used` and `waiters`). SeqCst ordering prevents a
+            // waiter from publishing itself and then reading a stale `used`
+            // value after release observed zero waiters (which would lose the
+            // wakeup on weakly ordered CPUs).
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let used = self.used.load(Ordering::SeqCst);
+                if footprint <= self.max_bytes.saturating_sub(used) {
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    break;
+                }
+                wait = self
+                    .available
+                    .wait(wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         }
     }
 
@@ -192,9 +221,11 @@ impl InflightGate {
         if footprint == 0 {
             return;
         }
-        let mut used = lock_unpoisoned(&self.used);
-        *used = used.saturating_sub(footprint);
-        self.available.notify_all();
+        self.used.fetch_sub(footprint, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _wait = lock_unpoisoned(&self.wait_lock);
+            self.available.notify_all();
+        }
     }
 }
 
@@ -335,8 +366,9 @@ struct ZipStream<'a> {
 
 const ZIP_COMMENT_ENTRY: &str = ".__diff_everything_zip_comment__";
 
-type LoadedStreamEntry = (String, String, Option<Vec<u8>>, Option<Vec<u8>>);
-type LoadedStreamEntryWithCtx = (String, String, Option<Vec<u8>>, Option<Vec<u8>>, Ctx);
+type LoadedStreamEntry = (usize, String, String, Option<Vec<u8>>, Option<Vec<u8>>);
+type LoadedStreamEntryWithCtx = (usize, String, String, Option<Vec<u8>>, Option<Vec<u8>>, Ctx);
+type LoadedStreamBatch = (usize, String, String, Vec<u8>, Vec<u8>);
 
 trait StreamEntries {
     fn names(&self) -> Vec<&str>;
@@ -1384,7 +1416,7 @@ impl DiffEngine {
 
     pub fn compare(&self, left: &Path, right: &Path) -> Result<DiffReport> {
         let started = Instant::now();
-        let _parallel_scope = crate::parallel::scope(self.options.jobs != 1);
+        let _parallel_scope = crate::parallel::scope_for_jobs(self.options.jobs);
         if let Some(algorithm) = self.options.hash_algorithm {
             return self.compare_hashes(left, right, algorithm, started);
         }
@@ -1400,24 +1432,10 @@ impl DiffEngine {
             excludes: self.build_excludes()?.map(Arc::new),
             ..Ctx::default()
         };
-        let pool = if self.options.jobs > 1 {
-            Some(
-                ThreadPoolBuilder::new()
-                    .num_threads(self.options.jobs)
-                    .build()
-                    .map_err(|error| DiffError::Invalid(format!("worker pool: {error}")))?,
-            )
-        } else {
-            None
-        };
         if let Some(progress) = &self.progress {
             progress.start("Comparing");
         }
-        let result = if let Some(pool) = &pool {
-            pool.install(|| self.compare_paths(left, right, "", 0, &mut ctx))
-        } else {
-            self.compare_paths(left, right, "", 0, &mut ctx)
-        };
+        let result = self.compare_paths(left, right, "", 0, &mut ctx);
         let root = match result {
             Ok(root) => root,
             Err(error) => {
@@ -1590,33 +1608,115 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> Result<Option<DiffNode>> {
         const SMALL_FILE_BYTES: u64 = 64 * 1024;
-        let read_small = |path: &Path| -> Result<Option<Vec<u8>>> {
-            let max = self.options.max_file_bytes.min(SMALL_FILE_BYTES);
-            let mut file = fs::File::open(path)?;
-            let mut bytes = Vec::new();
-            let mut limited = (&mut file).take(max.saturating_add(1));
-            limited.read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > max {
-                return Ok(None);
+        const INLINE_BYTES: usize = 4096;
+        let max = self.options.max_file_bytes.min(SMALL_FILE_BYTES);
+        let mut left_inline = [0u8; INLINE_BYTES];
+        let mut right_inline = [0u8; INLINE_BYTES];
+        #[allow(unused_assignments)]
+        let mut left_owned: Option<Vec<u8>> = None;
+        #[allow(unused_assignments)]
+        let mut right_owned: Option<Vec<u8>> = None;
+        let (left_bytes, right_bytes): (&[u8], &[u8]) = if max >= INLINE_BYTES as u64 {
+            let cap = max.saturating_add(1);
+            let read_rest = |mut file: fs::File, already: &[u8]| -> Result<Option<Vec<u8>>> {
+                let reserve = file
+                    .metadata()
+                    .map(|metadata| metadata.len().min(cap))
+                    .unwrap_or(0);
+                let capacity = usize::try_from(reserve).unwrap_or(0).max(already.len());
+                let mut bytes = Vec::with_capacity(capacity);
+                bytes.extend_from_slice(already);
+                let remaining = cap.saturating_sub(already.len() as u64);
+                if remaining > 0 {
+                    let mut limited = (&mut file).take(remaining);
+                    limited.read_to_end(&mut bytes)?;
+                }
+                if bytes.len() as u64 > max {
+                    return Ok(None);
+                }
+                Ok(Some(bytes))
+            };
+            // Keep the historical open order: a left file over the limit
+            // returns None before the right side is opened.
+            let mut left_file = fs::File::open(left)?;
+            let left_read = read_up_to(&mut left_file, &mut left_inline)?;
+            if left_read < INLINE_BYTES {
+                let mut right_file = fs::File::open(right)?;
+                let right_read = read_up_to(&mut right_file, &mut right_inline)?;
+                if right_read < INLINE_BYTES {
+                    (&left_inline[..left_read], &right_inline[..right_read])
+                } else {
+                    let Some(bytes) = read_rest(right_file, &right_inline[..right_read])? else {
+                        return Ok(None);
+                    };
+                    right_owned = Some(bytes);
+                    (
+                        &left_inline[..left_read],
+                        right_owned.as_deref().unwrap_or(&[]),
+                    )
+                }
+            } else {
+                let Some(bytes) = read_rest(left_file, &left_inline[..left_read])? else {
+                    return Ok(None);
+                };
+                left_owned = Some(bytes);
+                let mut right_file = fs::File::open(right)?;
+                let right_read = read_up_to(&mut right_file, &mut right_inline)?;
+                if right_read < INLINE_BYTES {
+                    (
+                        left_owned.as_deref().unwrap_or(&[]),
+                        &right_inline[..right_read],
+                    )
+                } else {
+                    let Some(bytes) = read_rest(right_file, &right_inline[..right_read])? else {
+                        return Ok(None);
+                    };
+                    right_owned = Some(bytes);
+                    (
+                        left_owned.as_deref().unwrap_or(&[]),
+                        right_owned.as_deref().unwrap_or(&[]),
+                    )
+                }
             }
-            Ok(Some(bytes))
-        };
-        let Some(left_bytes) = read_small(left)? else {
-            return Ok(None);
-        };
-        let Some(right_bytes) = read_small(right)? else {
-            return Ok(None);
+        } else {
+            let read_small = |path: &Path| -> Result<Option<Vec<u8>>> {
+                let cap = max.saturating_add(1);
+                let mut file = fs::File::open(path)?;
+                let reserve = file
+                    .metadata()
+                    .map(|metadata| metadata.len().min(cap))
+                    .unwrap_or(0);
+                let mut bytes = Vec::with_capacity(usize::try_from(reserve).unwrap_or(0));
+                let mut limited = (&mut file).take(cap);
+                limited.read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > max {
+                    return Ok(None);
+                }
+                Ok(Some(bytes))
+            };
+            let Some(bytes) = read_small(left)? else {
+                return Ok(None);
+            };
+            left_owned = Some(bytes);
+            let Some(bytes) = read_small(right)? else {
+                return Ok(None);
+            };
+            right_owned = Some(bytes);
+            (
+                left_owned.as_deref().unwrap_or(&[]),
+                right_owned.as_deref().unwrap_or(&[]),
+            )
         };
         let hint = left
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_else(|| Cow::Borrowed(""));
         let right_name = right
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let left_kind = detect_header_bytes(&hint, &left_bytes);
-        let right_kind = detect_header_bytes(&right_name, &right_bytes);
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_else(|| Cow::Borrowed(""));
+        let left_kind = detect_header_bytes(&hint, left_bytes);
+        let right_kind = detect_header_bytes(&right_name, right_bytes);
         let kind = effective_kind(left_kind, right_kind);
         warn_type_mismatch(label, left_kind, right_kind, ctx);
         if let Some(node) =
@@ -1633,8 +1733,8 @@ impl DiffEngine {
         let mut node = self.compare_bytes_internal(
             label,
             &hint,
-            &left_bytes,
-            &right_bytes,
+            left_bytes,
+            right_bytes,
             left_kind,
             right_kind,
             depth,
@@ -1690,12 +1790,12 @@ impl DiffEngine {
     ) -> Result<DiffNode> {
         let hint = left
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_else(|| Cow::Borrowed(""));
         let right_name = right
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_else(|| Cow::Borrowed(""));
         let limit = self.options.max_file_bytes;
 
         // Files above the limit still get the path-based special comparators
@@ -2918,7 +3018,7 @@ impl DiffEngine {
         ctx: &mut Ctx,
     ) -> DiffNode {
         let (left_result, right_result) = if self.options.jobs > 1 {
-            rayon::join(
+            crate::parallel::join(
                 || executable::parse_executable(left),
                 || executable::parse_executable(right),
             )
@@ -4030,17 +4130,18 @@ impl DiffEngine {
         )))
     }
 
-    fn compare_entry_sets<F>(
+    fn compare_entry_sets<F, K>(
         &self,
         label: &str,
-        keys: Vec<String>,
+        keys: Vec<K>,
         limit: usize,
         kind: &str,
         ctx: &mut Ctx,
         compare_one: F,
     ) -> Result<EntryComparison>
     where
-        F: Fn(&String, &mut Ctx) -> Result<DiffNode> + Sync + Send,
+        F: Fn(&str, &mut Ctx) -> Result<DiffNode> + Sync + Send,
+        K: AsRef<str> + Sync + Send,
     {
         let total_entries = keys.len();
         let truncated = total_entries > limit;
@@ -4069,7 +4170,8 @@ impl DiffEngine {
         let display = display_label(label).to_string();
         let excludes = ctx.excludes.clone();
         let budget = ctx.budget.clone();
-        let process = |key: &String| {
+        let process = |key: &K| {
+            let key = key.as_ref();
             let mut local = Ctx::child(excludes.clone(), budget.clone());
             let node = match crate::panic_guard::catch_silent(|| compare_one(key, &mut local)) {
                 Ok(result) => result,
@@ -4081,7 +4183,7 @@ impl DiffEngine {
                     local.summary.files_compared += 1;
                     local.summary.files_changed += 1;
                     Ok(DiffNode::new(
-                        key.clone(),
+                        key,
                         DiffStatus::Unsupported,
                         DiffBody::Unsupported(UnsupportedInfo {
                             note: "internal comparison error; entry could not be compared"
@@ -4108,7 +4210,7 @@ impl DiffEngine {
             let results: Vec<(Result<DiffNode>, Ctx)> = if self.options.jobs == 1 {
                 chunk.iter().map(process).collect()
             } else {
-                chunk.par_iter().map(process).collect()
+                crate::parallel::run(|| chunk.par_iter().map(process).collect())
             };
             for (result, local) in results {
                 ctx.merge(local);
@@ -4133,7 +4235,7 @@ impl DiffEngine {
         let (left_walk, right_walk) = if self.options.jobs > 1 {
             let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
             let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-            let (left_walk, right_walk) = rayon::join(
+            let (left_walk, right_walk) = crate::parallel::join(
                 || self.collect_files(left, &mut left_local),
                 || self.collect_files(right, &mut right_local),
             );
@@ -4170,17 +4272,17 @@ impl DiffEngine {
         // presence (and emptiness) explicitly so removing an empty folder is
         // not reported as EQUAL.
         let mut dir_extras: BTreeMap<String, DirExtra> = BTreeMap::new();
-        for key in left_walk.dirs.iter().chain(right_walk.dirs.iter()) {
+        for key in left_walk.dirs.keys().chain(right_walk.dirs.keys()) {
             if left_files.contains_key(key)
                 || right_files.contains_key(key)
                 || unscanned.contains(key)
             {
                 continue;
             }
-            let in_left = left_walk.dirs.contains(key);
-            let in_right = right_walk.dirs.contains(key);
-            let left_empty = left_walk.empty_dirs.contains(key);
-            let right_empty = right_walk.empty_dirs.contains(key);
+            let in_left = left_walk.dirs.contains_key(key);
+            let in_right = right_walk.dirs.contains_key(key);
+            let left_empty = left_walk.dirs.get(key).copied().unwrap_or(false);
+            let right_empty = right_walk.dirs.get(key).copied().unwrap_or(false);
             match (in_left, in_right) {
                 (true, true) if left_empty != right_empty => {
                     dir_extras.insert(key.clone(), DirExtra::EmptyMismatch);
@@ -4207,12 +4309,12 @@ impl DiffEngine {
             .collect();
         let renames =
             detect_directory_renames(&self.gate, &left_only, &right_only, left_files, right_files);
-        let renamed_right: BTreeSet<String> = renames.values().cloned().collect();
-        let mut keys = merged_keys(left_files, right_files);
-        keys.retain(|key| !renamed_right.contains(key));
-        keys.extend(unscanned.iter().cloned());
-        keys.extend(dir_extras.keys().cloned());
-        keys.sort();
+        let renamed_right: BTreeSet<&str> = renames.values().map(String::as_str).collect();
+        let mut keys: Vec<&str> = merged_key_refs(left_files, right_files);
+        keys.retain(|key| !renamed_right.contains(*key));
+        keys.extend(unscanned.iter().map(String::as_str));
+        keys.extend(dir_extras.keys().map(String::as_str));
+        keys.sort_unstable();
         keys.dedup();
         let comparison = self.compare_entry_sets(
             label,
@@ -4326,7 +4428,7 @@ impl DiffEngine {
                         let was_equal = node.status == DiffStatus::Equal;
                         if let Some(renamed) = renames.get(key) {
                             node.label = renamed.clone();
-                            node.renamed_from = Some(key.clone());
+                            node.renamed_from = Some(key.to_string());
                             node.status = DiffStatus::Different;
                         }
                         if was_equal && node.status != DiffStatus::Equal {
@@ -4447,7 +4549,7 @@ impl DiffEngine {
         let (left_result, right_result) = if self.options.jobs > 1 {
             let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
             let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-            let results = rayon::join(
+            let results = crate::parallel::join(
                 || self.open_zip_file_stream(left_file, left_raw, label, &mut left_local),
                 || self.open_zip_file_stream(right_file, right_raw, label, &mut right_local),
             );
@@ -4655,28 +4757,27 @@ impl DiffEngine {
         depth: usize,
         ctx: &mut Ctx,
     ) -> Result<DiffNode> {
-        let left_only: Vec<String> = left
-            .names()
-            .into_iter()
+        let left_names = left.names();
+        let right_names = right.names();
+        let left_only: Vec<String> = left_names
+            .iter()
             .filter(|key| !right.contains(key))
-            .map(str::to_string)
+            .map(|key| (*key).to_string())
             .collect();
-        let right_only: Vec<String> = right
-            .names()
-            .into_iter()
+        let right_only: Vec<String> = right_names
+            .iter()
             .filter(|key| !left.contains(key))
-            .map(str::to_string)
+            .map(|key| (*key).to_string())
             .collect();
         let renames = self.detect_stream_renames(left, right, &left_only, &right_only, ctx)?;
-        let renamed_right: BTreeSet<String> = renames.values().cloned().collect();
-        let mut keys: Vec<String> = left
-            .names()
-            .into_iter()
-            .chain(right.names())
+        let renamed_right: BTreeSet<&str> = renames.values().map(String::as_str).collect();
+        let mut keys: Vec<&str> = left_names
+            .iter()
+            .copied()
+            .chain(right_names.iter().copied())
             .filter(|key| !renamed_right.contains(*key))
-            .map(str::to_string)
             .collect();
-        keys.sort();
+        keys.sort_unstable();
         keys.dedup();
         let total_entries = keys.len();
         let limit = self.options.max_zip_entries;
@@ -4697,10 +4798,11 @@ impl DiffEngine {
         }
         let display = display_label(label).to_string();
 
-        let mut nodes: BTreeMap<String, DiffNode> = BTreeMap::new();
-        let mut pending: Vec<String> = Vec::new();
-        for key in &keys {
-            let right_key = renames.get(key).map(String::as_str).unwrap_or(key.as_str());
+        let mut nodes: Vec<Option<DiffNode>> = Vec::with_capacity(keys.len());
+        nodes.resize_with(keys.len(), || None);
+        let mut pending: Vec<usize> = Vec::new();
+        for (key_index, &key) in keys.iter().enumerate() {
+            let right_key = renames.get(key).map(String::as_str).unwrap_or(key);
             let left_size = left.size(key);
             let right_size = right.size(right_key);
             match (left_size, right_size) {
@@ -4710,7 +4812,7 @@ impl DiffEngine {
                     // first read and materialise them only for the detailed
                     // comparison below.
                     if left_size != right_size {
-                        pending.push(key.clone());
+                        pending.push(key_index);
                         continue;
                     }
                     let total_size = left_size.saturating_add(right_size);
@@ -4738,10 +4840,10 @@ impl DiffEngine {
                             }
                             if let Some(kind) = kind_hint {
                                 let node = self.equal_archive_pair(key, kind, ctx);
-                                nodes.insert(key.clone(), node);
+                                nodes[key_index] = Some(node);
                             }
                         }
-                        Some(_) => pending.push(key.clone()),
+                        Some(_) => pending.push(key_index),
                         None => {
                             let left_data = left.read_with_progress(
                                 key,
@@ -4764,9 +4866,9 @@ impl DiffEngine {
                                             depth,
                                             ctx,
                                         )?;
-                                        nodes.insert(key.clone(), node);
+                                        nodes[key_index] = Some(node);
                                     } else {
-                                        pending.push(key.clone());
+                                        pending.push(key_index);
                                     }
                                 }
                                 (Some(left_data), None) => {
@@ -4776,7 +4878,7 @@ impl DiffEngine {
                                         &left_data,
                                         ctx,
                                     );
-                                    nodes.insert(key.clone(), node);
+                                    nodes[key_index] = Some(node);
                                 }
                                 (None, Some(right_data)) => {
                                     let node = self.one_sided_archive_node(
@@ -4785,7 +4887,7 @@ impl DiffEngine {
                                         &right_data,
                                         ctx,
                                     );
-                                    nodes.insert(key.clone(), node);
+                                    nodes[key_index] = Some(node);
                                 }
                                 (None, None) => {}
                             }
@@ -4794,37 +4896,31 @@ impl DiffEngine {
                 }
                 (Some(_), None) => {
                     if let Some(stamp) = left.stamp(key, ctx)? {
-                        nodes.insert(
-                            key.clone(),
-                            self.one_sided_archive_stamp(
-                                key,
-                                PresenceSide::LeftOnly,
-                                stamp.kind,
-                                stamp.size,
-                                ctx,
-                            ),
-                        );
+                        nodes[key_index] = Some(self.one_sided_archive_stamp(
+                            key,
+                            PresenceSide::LeftOnly,
+                            stamp.kind,
+                            stamp.size,
+                            ctx,
+                        ));
                     }
                 }
                 (None, Some(_)) => {
                     if let Some(stamp) = right.stamp(right_key, ctx)? {
-                        nodes.insert(
-                            key.clone(),
-                            self.one_sided_archive_stamp(
-                                key,
-                                PresenceSide::RightOnly,
-                                stamp.kind,
-                                stamp.size,
-                                ctx,
-                            ),
-                        );
+                        nodes[key_index] = Some(self.one_sided_archive_stamp(
+                            key,
+                            PresenceSide::RightOnly,
+                            stamp.kind,
+                            stamp.size,
+                            ctx,
+                        ));
                     }
                 }
                 (None, None) => {}
             }
             if let Some(progress) = &self.progress
                 && progress.enabled()
-                && nodes.contains_key(key)
+                && nodes[key_index].is_some()
             {
                 progress.inc(&format!("{display}: {key}"));
             }
@@ -4840,21 +4936,23 @@ impl DiffEngine {
         let batch_limit = self.options.jobs.max(1).saturating_mul(2).max(2);
         let mut index = 0usize;
         while index < pending.len() {
-            let mut specs: Vec<(String, String, u64)> = Vec::new();
+            let mut specs: Vec<(usize, String, String, u64)> = Vec::new();
             let mut estimated_bytes = 0u64;
             while index < pending.len()
                 && specs.len() < batch_limit
                 && estimated_bytes < BATCH_BYTES
             {
-                let key = pending[index].clone();
+                let pending_index = pending[index];
                 index += 1;
-                let right_key = renames.get(&key).cloned().unwrap_or_else(|| key.clone());
+                let key_str = keys[pending_index];
+                let key = key_str.to_string();
+                let right_key = renames.get(key_str).cloned().unwrap_or_else(|| key.clone());
                 let total_bytes = left
-                    .size(&key)
+                    .size(key_str)
                     .unwrap_or(0)
                     .saturating_add(right.size(&right_key).unwrap_or(0));
                 estimated_bytes = estimated_bytes.saturating_add(total_bytes);
-                specs.push((key, right_key, total_bytes));
+                specs.push((pending_index, key, right_key, total_bytes));
             }
             if specs.is_empty() {
                 continue;
@@ -4865,7 +4963,7 @@ impl DiffEngine {
             // scheduling cannot change which entries fit the shared budget.
             let load_budget = ctx.budget.clone();
             let batch_reservation = if self.options.jobs > 1
-                && specs.iter().all(|(key, right_key, _)| {
+                && specs.iter().all(|(_, key, right_key, _)| {
                     left.supports_parallel_read(key) && right.supports_parallel_read(right_key)
                 }) {
                 load_budget.reserve(estimated_bytes)
@@ -4876,28 +4974,37 @@ impl DiffEngine {
             if let Some(mut batch_reservation) = batch_reservation {
                 let excludes = ctx.excludes.clone();
                 let batch_budget = Arc::new(ResourceBudget::new(estimated_bytes));
-                let results: Vec<Result<LoadedStreamEntryWithCtx>> = specs
-                    .par_iter()
-                    .map(|(key, right_key, total_bytes)| {
-                        let mut local = Ctx::child(excludes.clone(), batch_budget.clone());
-                        let entry_progress = self.entry_progress(key, *total_bytes);
-                        let left_data = left.read_with_progress(
-                            key,
-                            &mut local,
-                            entry_progress.as_ref().map(EntryProgress::handle),
-                        )?;
-                        let right_data = right.read_with_progress(
-                            right_key,
-                            &mut local,
-                            entry_progress.as_ref().map(EntryProgress::handle),
-                        )?;
-                        Ok((key.clone(), right_key.clone(), left_data, right_data, local))
-                    })
-                    .collect();
+                let results: Vec<Result<LoadedStreamEntryWithCtx>> = crate::parallel::run(|| {
+                    specs
+                        .par_iter()
+                        .map(|(pending_index, key, right_key, total_bytes)| {
+                            let mut local = Ctx::child(excludes.clone(), batch_budget.clone());
+                            let entry_progress = self.entry_progress(key, *total_bytes);
+                            let left_data = left.read_with_progress(
+                                key,
+                                &mut local,
+                                entry_progress.as_ref().map(EntryProgress::handle),
+                            )?;
+                            let right_data = right.read_with_progress(
+                                right_key,
+                                &mut local,
+                                entry_progress.as_ref().map(EntryProgress::handle),
+                            )?;
+                            Ok((
+                                *pending_index,
+                                key.clone(),
+                                right_key.clone(),
+                                left_data,
+                                right_data,
+                                local,
+                            ))
+                        })
+                        .collect()
+                });
                 for result in results {
-                    let (key, right_key, left_data, right_data, local) = result?;
+                    let (pending_index, key, right_key, left_data, right_data, local) = result?;
                     ctx.merge(local);
-                    loaded.push((key, right_key, left_data, right_data));
+                    loaded.push((pending_index, key, right_key, left_data, right_data));
                 }
                 let actual = batch_budget.expanded_bytes();
                 if !batch_reservation.record(actual) {
@@ -4906,7 +5013,7 @@ impl DiffEngine {
                     loaded.clear();
                 }
             } else {
-                for (key, right_key, total_bytes) in specs {
+                for (pending_index, key, right_key, total_bytes) in specs {
                     let entry_progress = self.entry_progress(&key, total_bytes);
                     let left_data = left.read_with_progress(
                         &key,
@@ -4918,14 +5025,14 @@ impl DiffEngine {
                         ctx,
                         entry_progress.as_ref().map(EntryProgress::handle),
                     )?;
-                    loaded.push((key, right_key, left_data, right_data));
+                    loaded.push((pending_index, key, right_key, left_data, right_data));
                 }
             }
-            let mut batch: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::new();
-            for (key, right_key, left_data, right_data) in loaded {
+            let mut batch: Vec<LoadedStreamBatch> = Vec::new();
+            for (pending_index, key, right_key, left_data, right_data) in loaded {
                 match (left_data, right_data) {
                     (Some(left_data), Some(right_data)) => {
-                        batch.push((key, right_key, left_data, right_data));
+                        batch.push((pending_index, key, right_key, left_data, right_data));
                     }
                     (Some(left_data), None) => {
                         let node = self.one_sided_archive_node(
@@ -4934,7 +5041,7 @@ impl DiffEngine {
                             &left_data,
                             ctx,
                         );
-                        nodes.insert(key, node);
+                        nodes[pending_index] = Some(node);
                     }
                     (None, Some(right_data)) => {
                         let node = self.one_sided_archive_node(
@@ -4943,7 +5050,7 @@ impl DiffEngine {
                             &right_data,
                             ctx,
                         );
-                        nodes.insert(key, node);
+                        nodes[pending_index] = Some(node);
                     }
                     (None, None) => {}
                 }
@@ -4952,7 +5059,8 @@ impl DiffEngine {
                 continue;
             }
             let process =
-                |(key, _right_key, left_data, right_data): &(String, String, Vec<u8>, Vec<u8>)| {
+                |(pending_index, _key, _right_key, left_data, right_data): &LoadedStreamBatch| {
+                    let key = keys[*pending_index];
                     let total = (left_data.len() + right_data.len()) as u64;
                     let entry_progress = self.entry_progress(key, total);
                     if let Some(progress) = &entry_progress {
@@ -4986,14 +5094,14 @@ impl DiffEngine {
                             Ok(node)
                         }
                     };
-                    (key.clone(), node, local)
+                    (*pending_index, key.to_string(), node, local)
                 };
-            let results: Vec<(String, Result<DiffNode>, Ctx)> = if self.options.jobs == 1 {
+            let results: Vec<(usize, String, Result<DiffNode>, Ctx)> = if self.options.jobs == 1 {
                 batch.iter().map(process).collect()
             } else {
-                batch.par_iter().map(process).collect()
+                crate::parallel::run(|| batch.par_iter().map(process).collect())
             };
-            for (key, result, local) in results {
+            for (pending_index, key, result, local) in results {
                 ctx.merge(local);
                 let node = result?;
                 if let Some(progress) = &self.progress
@@ -5001,14 +5109,12 @@ impl DiffEngine {
                 {
                     progress.inc(&format!("{display}: {key}"));
                 }
-                nodes.insert(key, node);
+                nodes[pending_index] = Some(node);
             }
         }
 
-        let entries: Vec<DiffNode> = keys
-            .into_iter()
-            .filter_map(|key| nodes.remove(&key))
-            .collect();
+        let mut entries: Vec<DiffNode> = Vec::with_capacity(nodes.len());
+        entries.extend(nodes.into_iter().flatten());
         let node = DiffNode::new(
             label,
             entries_status(&entries),
@@ -5051,7 +5157,7 @@ impl DiffEngine {
                 let budget = Arc::new(ResourceBudget::new(estimated));
                 let mut left_local = Ctx::child(ctx.excludes.clone(), budget.clone());
                 let mut right_local = Ctx::child(ctx.excludes.clone(), budget.clone());
-                let (left_result, right_result) = rayon::join(
+                let (left_result, right_result) = crate::parallel::join(
                     || self.read_7z_entries(left, label, &mut left_local),
                     || self.read_7z_entries(right, label, &mut right_local),
                 );
@@ -6802,7 +6908,7 @@ impl DiffEngine {
         let (left_result, right_result) = if self.options.jobs > 1 {
             let mut left_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
             let mut right_local = Ctx::child(ctx.excludes.clone(), ctx.budget.clone());
-            let results = rayon::join(
+            let results = crate::parallel::join(
                 || self.open_tar_file_stream(left_file, label, &mut left_local),
                 || self.open_tar_file_stream(right_file, label, &mut right_local),
             );
@@ -6978,10 +7084,10 @@ impl DiffEngine {
             .cloned()
             .collect();
         let renames = detect_archive_renames(&left_only, &right_only, left_entries, right_entries);
-        let renamed_right: BTreeSet<String> = renames.values().cloned().collect();
-        let keys: Vec<String> = merged_keys(left_entries, right_entries)
+        let renamed_right: BTreeSet<&str> = renames.values().map(String::as_str).collect();
+        let keys: Vec<&str> = merged_key_refs(left_entries, right_entries)
             .into_iter()
-            .filter(|key| !renamed_right.contains(key))
+            .filter(|key| !renamed_right.contains(*key))
             .collect();
         let comparison = self.compare_entry_sets(
             label,
@@ -7383,11 +7489,13 @@ impl DiffEngine {
                         let Some(key) = self.relative_key(entry.path(), root, ctx) else {
                             continue;
                         };
-                        walked.dirs.insert(key.clone());
                         // walkdir does not descend into a directory that sits
                         // at the depth limit, so its contents are never seen.
                         if entry.depth() >= self.options.max_depth {
+                            walked.dirs.insert(key.clone(), true);
                             walked.unscanned.push(key);
+                        } else {
+                            walked.dirs.insert(key, true);
                         }
                         continue;
                     }
@@ -7404,7 +7512,7 @@ impl DiffEngine {
                             walked.scan_truncated = true;
                             break;
                         }
-                        walked.files.insert(key, entry.path().to_path_buf());
+                        walked.files.insert(key, entry.into_path());
                     }
                 }
                 Err(err) => {
@@ -7420,7 +7528,7 @@ impl DiffEngine {
         // A directory is empty when no file or subdirectory has it as an
         // ancestor. Unscanned deep directories are unknown, not empty.
         let mut non_empty: BTreeSet<String> = BTreeSet::new();
-        for key in walked.files.keys().chain(walked.dirs.iter()) {
+        for key in walked.files.keys().chain(walked.dirs.keys()) {
             let mut parts = key.split('/').peekable();
             let mut prefix = String::new();
             while let Some(part) = parts.next() {
@@ -7434,14 +7542,9 @@ impl DiffEngine {
                 non_empty.insert(prefix.clone());
             }
         }
-        let empty_dirs = walked
-            .dirs
-            .iter()
-            .filter(|dir| !non_empty.contains(*dir))
-            .filter(|dir| !walked.unscanned.iter().any(|key| key == *dir))
-            .cloned()
-            .collect();
-        walked.empty_dirs = empty_dirs;
+        for (dir, empty) in &mut walked.dirs {
+            *empty = !non_empty.contains(dir) && !walked.unscanned.iter().any(|key| key == dir);
+        }
 
         Ok(walked)
     }
@@ -8095,11 +8198,10 @@ fn parser_for(kind: FileKind) -> Option<&'static dyn FormatParser> {
 #[derive(Default)]
 struct WalkedFiles {
     files: BTreeMap<String, PathBuf>,
-    /// All non-root directories (after exclusions).
-    dirs: BTreeSet<String>,
-    /// Directories with no entries beneath them. Their presence is still a
-    /// difference when one side has the directory and the other does not.
-    empty_dirs: BTreeSet<String>,
+    /// All non-root directories (after exclusions); the value is `true` when
+    /// the directory has no entries beneath it. Empty directories still count
+    /// as a difference when one side has the directory and the other does not.
+    dirs: BTreeMap<String, bool>,
     /// Directories at the depth limit whose contents were not scanned.
     unscanned: Vec<String>,
     /// True when the walk stopped at the directory entry limit before the
@@ -8338,33 +8440,36 @@ fn is_excluded(excludes: &GlobSet, key: &str) -> bool {
     false
 }
 
-fn merged_keys<T>(left: &BTreeMap<String, T>, right: &BTreeMap<String, T>) -> Vec<String> {
+fn merged_key_refs<'a, T, U>(
+    left: &'a BTreeMap<String, T>,
+    right: &'a BTreeMap<String, U>,
+) -> Vec<&'a str> {
     let mut merged = Vec::with_capacity(left.len().saturating_add(right.len()));
-    let mut left_keys = left.keys().peekable();
-    let mut right_keys = right.keys().peekable();
+    let mut left_keys = left.keys().map(String::as_str).peekable();
+    let mut right_keys = right.keys().map(String::as_str).peekable();
     loop {
         match (left_keys.peek(), right_keys.peek()) {
             (Some(left_key), Some(right_key)) => match left_key.cmp(right_key) {
                 std::cmp::Ordering::Less => {
-                    merged.push((*left_key).clone());
+                    merged.push(*left_key);
                     left_keys.next();
                 }
                 std::cmp::Ordering::Greater => {
-                    merged.push((*right_key).clone());
+                    merged.push(*right_key);
                     right_keys.next();
                 }
                 std::cmp::Ordering::Equal => {
-                    merged.push((*left_key).clone());
+                    merged.push(*left_key);
                     left_keys.next();
                     right_keys.next();
                 }
             },
             (Some(left_key), None) => {
-                merged.push((*left_key).clone());
+                merged.push(*left_key);
                 left_keys.next();
             }
             (None, Some(right_key)) => {
-                merged.push((*right_key).clone());
+                merged.push(*right_key);
                 right_keys.next();
             }
             (None, None) => break,
@@ -8492,6 +8597,19 @@ fn read_bounded<R: std::io::Read>(
     into: &mut Vec<u8>,
 ) -> std::io::Result<usize> {
     reader.take(limit.saturating_add(1)).read_to_end(into)
+}
+
+fn read_up_to(file: &mut fs::File, buffer: &mut [u8]) -> Result<usize> {
+    let mut total = 0usize;
+    while total < buffer.len() {
+        match file.read(&mut buffer[total..]) {
+            Ok(0) => break,
+            Ok(read) => total += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(total)
 }
 
 /// Bounded file read: even if the file grows after its metadata was checked,
@@ -8909,12 +9027,15 @@ fn insert_archive_entry<T>(
     label: &str,
     ctx: &mut Ctx,
 ) {
-    if entries.insert(name.clone(), value).is_some() {
+    if entries.contains_key(&name) {
         ctx.warn(format!(
             "{}: duplicate archive entry name {name}; keeping the last one (archive marked incomplete)",
             display_label(label)
         ));
         ctx.omit();
+        entries.insert(name.clone(), value);
+    } else {
+        entries.insert(name, value);
     }
 }
 
@@ -8923,10 +9044,24 @@ fn insert_archive_entry<T>(
 /// created with `./name`, `/name`, or `.\name` match `name` consistently
 /// across readers.
 fn normalize_archive_path(raw: &str) -> String {
-    let mut path = raw.replace('\\', "/");
-    while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix('/')) {
-        let next = rest.to_string();
-        path = next;
+    let mut path = if raw.contains('\\') {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    };
+    let mut trim = 0usize;
+    loop {
+        let rest = &path[trim..];
+        if rest.starts_with("./") {
+            trim += 2;
+        } else if rest.starts_with('/') {
+            trim += 1;
+        } else {
+            break;
+        }
+    }
+    if trim > 0 {
+        path.drain(..trim);
     }
     path
 }

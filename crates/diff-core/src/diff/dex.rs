@@ -87,12 +87,14 @@ pub fn decompile_dex_classes(bytes: &[u8]) -> Result<BTreeMap<String, String>, S
         (descriptor, source)
     };
     let classes: Vec<(String, String)> = if crate::parallel::enabled() {
-        dex.class_defs
-            .par_iter()
-            .enumerate()
-            .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
-            .map(|(_, class_def)| decompile(class_def))
-            .collect()
+        crate::parallel::run(|| {
+            dex.class_defs
+                .par_iter()
+                .enumerate()
+                .filter(|(index, _)| !dex.class_def_is_shadowed(*index))
+                .map(|(_, class_def)| decompile(class_def))
+                .collect()
+        })
     } else {
         dex.class_defs
             .iter()
@@ -716,9 +718,9 @@ fn decompile_indices(dex: &DexFile, bytes: &[u8], indices: &[usize]) -> BTreeMap
         Some((descriptor, source))
     };
     let classes: Vec<(String, String)> = if crate::parallel::enabled() {
-        indices.par_iter().filter_map(decompile).collect()
+        crate::parallel::run(|| indices.par_iter().filter_map(&decompile).collect())
     } else {
-        indices.iter().filter_map(decompile).collect()
+        indices.iter().filter_map(&decompile).collect()
     };
     // Indexed parallel collection preserves input order, so duplicate
     // descriptors resolve deterministically rather than by rayon's reduction
