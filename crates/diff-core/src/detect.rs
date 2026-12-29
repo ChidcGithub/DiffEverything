@@ -33,9 +33,30 @@ pub fn detect_file(path: &Path) -> FileKind {
     let kind = match std::fs::File::open(path) {
         Ok(mut file) => {
             let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-            let mut header =
-                vec![0u8; usize::try_from(len.min(DETECT_HEADER_BYTES as u64)).unwrap_or(0)];
-            let read = read_header(&mut file, &mut header);
+            const INLINE_BYTES: usize = 4096;
+            let mut inline = [0u8; INLINE_BYTES];
+            let inline_read = read_header(&mut file, &mut inline);
+            let header_owned: Vec<u8>;
+            let header: &[u8] = if inline_read < INLINE_BYTES {
+                &inline[..inline_read]
+            } else {
+                let capacity = usize::try_from(len.min(DETECT_HEADER_BYTES as u64))
+                    .unwrap_or(0)
+                    .max(INLINE_BYTES);
+                let mut bytes = Vec::with_capacity(capacity);
+                bytes.extend_from_slice(&inline[..inline_read]);
+                let mut scratch = [0u8; INLINE_BYTES];
+                while bytes.len() < DETECT_HEADER_BYTES {
+                    let want = (DETECT_HEADER_BYTES - bytes.len()).min(scratch.len());
+                    let read = read_header(&mut file, &mut scratch[..want]);
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&scratch[..read]);
+                }
+                header_owned = bytes;
+                &header_owned[..]
+            };
             let mut tail = [0u8; 8];
             let tail_read =
                 if len >= 8 && std::io::Seek::seek(&mut file, std::io::SeekFrom::End(-8)).is_ok() {
@@ -43,10 +64,10 @@ pub fn detect_file(path: &Path) -> FileKind {
                 } else {
                     0
                 };
-            let mut kind = detect_bytes(&name, &header[..read]);
+            let mut kind = detect_bytes(&name, header);
             if tail_read == 8
                 && rocksdb::is_sstable_tail(&tail)
-                && !is_protected_content_magic(detect_bytes("", &header[..read]))
+                && !is_protected_content_magic(detect_bytes("", header))
                 && matches!(
                     kind,
                     FileKind::Unknown

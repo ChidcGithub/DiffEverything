@@ -10,7 +10,7 @@ use quick_xml::{Reader, XmlVersion};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// One open ZIP package per input side. DOCX/PPTX/ODT/ODP parsing and media
 /// hashing share it, so the central directory is scanned once instead of once
@@ -2074,7 +2074,9 @@ fn pdf_base_font_decoder<'a>(
     document: &'a lopdf::Document,
     font: &'a lopdf::Dictionary,
 ) -> Option<PdfFontDecoder<'a>> {
-    if let Ok(encoding) = font.get_font_encoding(document) {
+    if let Ok(encoding) =
+        font.get_font_encoding_with_limit(document, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)
+    {
         return Some(PdfFontDecoder::Lopdf(encoding));
     }
     if let Ok(encoding) = font.get_deref(b"Encoding", document)
@@ -2998,19 +3000,26 @@ fn collect_pdf_fonts_from_resources<'a>(
             && let Some(font_dictionary) = pdf_resolve_dict(document, font_entry)
         {
             for (name, value) in font_dictionary.iter() {
+                let Some(font) = pdf_resolve_dict(document, value) else {
+                    continue;
+                };
+                let stable_id = document
+                    .dereference(value)
+                    .ok()
+                    .and_then(|(id, _)| id)
+                    .filter(|_| pdf_font_has_stable_name(document, font));
+                if let Some(id) = stable_id
+                    && visited_fonts.contains(&id)
+                {
+                    continue;
+                }
                 if *font_count >= PDF_MAX_FONTS {
                     *truncated = true;
                     break;
                 }
-                let Some(font) = pdf_resolve_dict(document, value) else {
-                    continue;
-                };
                 *font_count += 1;
-                if let Ok((Some(id), _)) = document.dereference(value)
-                    && pdf_font_has_stable_name(document, font)
-                    && !visited_fonts.insert(id)
-                {
-                    continue;
+                if let Some(id) = stable_id {
+                    visited_fonts.insert(id);
                 }
                 let resource_name = String::from_utf8_lossy(name);
                 fonts.insert(pdf_font_info(document, font, &resource_name));
@@ -3114,6 +3123,43 @@ fn pdf_font_metadata(
     metadata
 }
 
+const PDF_MAX_PARALLEL_PAGE_EXTRACTIONS: usize = 4;
+
+struct PdfPageExtractionPermit;
+
+static PDF_PAGE_EXTRACTION_ACTIVE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+fn pdf_page_extraction_slots() -> &'static (Mutex<usize>, Condvar) {
+    PDF_PAGE_EXTRACTION_ACTIVE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+impl PdfPageExtractionPermit {
+    fn acquire() -> Self {
+        let (lock, available) = pdf_page_extraction_slots();
+        let mut active = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= PDF_MAX_PARALLEL_PAGE_EXTRACTIONS {
+            active = available
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for PdfPageExtractionPermit {
+    fn drop(&mut self) {
+        let (lock, available) = pdf_page_extraction_slots();
+        let mut active = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        available.notify_one();
+    }
+}
+
 fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     let document = lopdf::Document::load_mem(bytes).map_err(|error| error.to_string())?;
     let page_map = document.get_pages();
@@ -3139,6 +3185,7 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     }
     let page_entries: Vec<(u32, lopdf::ObjectId)> = page_map.into_iter().collect();
     let extract_page = |&(page_number, page_id): &(u32, lopdf::ObjectId)| {
+        let _permit = PdfPageExtractionPermit::acquire();
         // One decoded content-stream pass derives both the page text layer and
         // the positioned text blocks, including font decoding and Form XObjects.
         let extraction = PdfPageWalker::extract(&document, page_number, page_id);

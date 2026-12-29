@@ -2540,7 +2540,6 @@ dependencies = [
  "nom 8.0.0",
  "rand 0.10.4",
  "rangemap",
- "rayon",
  "sha2 0.11.2",
  "stringprep",
  "thiserror 2.0.21",

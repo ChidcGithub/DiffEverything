@@ -15,7 +15,7 @@ CLI flags (`--quiet --jobs 4 --max-entries 20000`). The candidate is the
 all-features working tree built with `cargo build --release --locked -p
 diff-cli --all-features`. Host load varied between runs, so startup-dominated
 Office cases vary by a few milliseconds; times below are best observed across
-repeated alternating warm-cache runs (8 runs per side, 4 for
+repeated alternating warm-cache runs (6 runs per side, 3 for
 `directory-10k`), peak working set is the maximum observed
 `PeakWorkingSetSize` from `GetProcessMemoryInfo`, and read bytes come from
 `GetProcessIoCounters` (`ReadTransferCount`). All 13 JSON reports are identical
@@ -25,19 +25,19 @@ commit/build stamp for the working tree).
 
 | Case | 2.0.2 ms | Optimized ms | Speedup | 2.0.2 peak MB | Optimized peak MB | Read MB (old/new) | Expanded MB (old/new) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `text-prefix` | 23.9 | 21.5 | 1.11x | 8.5 | 8.2 | 9.6 / 9.6 | 0 / 0 |
-| `text-prefix-large` | 57.9 | 56.3 | 1.03x | 8.5 | 8.3 | 93.5 / 93.5 | 0 / 0 |
-| `text-insert` | 23.8 | 20.1 | 1.18x | 12.7 | 12.1 | 4.8 / 4.8 | 0 / 0 |
-| `json-large` | 35.6 | 31.9 | 1.12x | 16.8 | 16.3 | 6.5 / 6.5 | 0 / 0 |
-| `directory-10k` | 412.0 | 402.8 | 1.02x | 20.8 | 21.5 | 0.4 / 0.4 | 0 / 0 |
-| `zip-10k` | 54.8 | 46.6 | 1.18x | 39.5 | 37.5 | 3.6 / 3.6 | 0.13 / 0.13 |
-| `tar-10k` | 101.1 | 91.4 | 1.11x | 28.3 | 26.5 | 107.8 / 107.8 | 0.06 / 0.06 |
-| `pdf-1000` | 37.6 | 28.8 | 1.31x | 21.1 | 21.2 | 0.5 / 0.5 | 0 / 0 |
-| `docx-1000` | 18.2 | 18.0 | 1.01x | 8.9 | 9.0 | 0.0 / 0.0 | 0.13 / 0.13 |
-| `docx-multipart` | 20.6 | 20.8 | 0.99x | 9.6 | 9.6 | 0.2 / 0.2 | 1.12 / 1.12 |
-| `odt-multipart` | 19.9 | 19.3 | 1.03x | 9.1 | 9.1 | 0.1 / 0.1 | 1.41 / 1.41 |
-| `pptx-500` | 19.8 | 18.9 | 1.05x | 9.6 | 9.5 | 0.3 / 0.3 | 0.01 / 0.01 |
-| `xlsx-100` | 75.7 | 38.5 | 1.97x | 15.2 | 12.3 | 0.3 / 0.3 | 3.16 / 3.16 |
+| `text-prefix` | 23.5 | 20.9 | 1.12x | 8.5 | 8.2 | 9.6 / 9.6 | 0 / 0 |
+| `text-prefix-large` | 57.7 | 55.0 | 1.05x | 8.5 | 8.2 | 93.5 / 93.5 | 0 / 0 |
+| `text-insert` | 22.6 | 20.6 | 1.10x | 12.7 | 12.1 | 4.8 / 4.8 | 0 / 0 |
+| `json-large` | 36.7 | 32.8 | 1.12x | 16.8 | 16.2 | 6.5 / 6.5 | 0 / 0 |
+| `directory-10k` | 444.4 | 414.6 | 1.07x | 20.7 | 21.4 | 0.4 / 0.4 | 0 / 0 |
+| `zip-10k` | 54.7 | 46.7 | 1.17x | 39.5 | 37.4 | 3.6 / 3.6 | 0.13 / 0.13 |
+| `tar-10k` | 100.2 | 90.4 | 1.11x | 28.2 | 26.4 | 107.8 / 107.8 | 0.06 / 0.06 |
+| `pdf-1000` | 37.1 | 29.0 | 1.28x | 21.3 | 20.5 | 0.5 / 0.5 | 0 / 0 |
+| `docx-1000` | 17.7 | 18.1 | 0.98x | 8.9 | 8.9 | 0.0 / 0.0 | 0.13 / 0.13 |
+| `docx-multipart` | 21.3 | 20.0 | 1.06x | 9.5 | 9.5 | 0.2 / 0.2 | 1.12 / 1.12 |
+| `odt-multipart` | 20.7 | 19.1 | 1.08x | 9.1 | 9.1 | 0.1 / 0.1 | 1.41 / 1.41 |
+| `pptx-500` | 19.3 | 18.1 | 1.06x | 9.5 | 9.6 | 0.3 / 0.3 | 0.01 / 0.01 |
+| `xlsx-100` | 75.9 | 38.3 | 1.98x | 15.0 | 12.1 | 0.3 / 0.3 | 3.16 / 3.16 |
 
 Allocation volume moves much more than RSS because the executable image and
 runtime startup dominate peak working set on the short cases. The local
@@ -50,15 +50,15 @@ dependencies for both revisions, fast harness profile) reports:
 | `text-prefix-large` | 671 | 523 | -22% | 2.1 | 0.7 | -67% |
 | `text-insert` | 230 | 56 | -76% | 4.7 | 4.7 | +0% |
 | `json-large` | 296 | 128 | -57% | 10.4 | 10.4 | +0% |
-| `directory-10k` | 535,584 | 125,384 | -77% | 54.6 | 37.0 | -32% |
-| `zip-10k` | 213,040 | 141,031 | -34% | 54.0 | 33.8 | -37% |
-| `tar-10k` | 164,426 | 92,419 | -44% | 38.5 | 18.4 | -52% |
-| `pdf-1000` | 204,888 | 164,506 | -20% | 34.4 | 26.9 | -22% |
-| `docx-1000` | 11,260 | 10,233 | -9% | 5.4 | 2.2 | -59% |
-| `docx-multipart` | 66,302 | 62,418 | -6% | 77.6 | 8.7 | -89% |
-| `odt-multipart` | 19,586 | 15,147 | -23% | 60.4 | 5.8 | -90% |
-| `pptx-500` | 46,698 | 35,190 | -25% | 111.9 | 4.4 | -96% |
-| `xlsx-100` | 1,040,456 | 27,750 | -97% | 92.9 | 19.9 | -79% |
+| `directory-10k` | 535,584 | 125,383 | -77% | 54.6 | 37.0 | -32% |
+| `zip-10k` | 213,040 | 141,030 | -34% | 54.0 | 33.8 | -37% |
+| `tar-10k` | 164,426 | 92,418 | -44% | 38.5 | 18.4 | -52% |
+| `pdf-1000` | 204,892 | 163,969 | -20% | 34.4 | 27.0 | -22% |
+| `docx-1000` | 11,260 | 10,232 | -9% | 5.4 | 2.2 | -59% |
+| `docx-multipart` | 66,302 | 62,417 | -6% | 77.6 | 8.7 | -89% |
+| `odt-multipart` | 19,586 | 15,146 | -23% | 60.4 | 5.8 | -90% |
+| `pptx-500` | 46,698 | 35,189 | -25% | 111.9 | 4.4 | -96% |
+| `xlsx-100` | 1,040,456 | 11,751 | -99% | 92.9 | 17.1 | -82% |
 
 What moved the numbers:
 
@@ -91,22 +91,28 @@ What moved the numbers:
   spans, and formulas use a flat grid; per-cell `String`/`Vec` clones are gone.
   Style/formula-free XLSX worksheets parse worksheet XML directly into
   `CellGrid` (shared/inline strings, rich text, numbers and booleans), skipping
-  calamine's dense `Range`; styles, formulas, dates, errors and unknown types
-  fall back to calamine unchanged. Formula XML is parsed only when formulas are
-  compared (or during the rare rename reparse when both sheets are added and
-  removed), equal matched cells are rejected before allocating `CellChange`s,
-  ignored columns become a `BTreeSet<u32>`, cell/column addresses and signature
-  lengths are allocation-light, LCS tables are flat and trim equal prefixes,
-  and XLSX metadata parses cell references from borrowed attribute text and
-  skips conditional-format scans when no rule is present.
+  calamine's dense `Range`; shared-string cells reference one workbook table,
+  and styles, formulas, dates, errors, unknown entities/escapes and unknown
+  types fall back to calamine unchanged. Row/column/fingerprint signatures are
+  compact 128-bit digests with cached shared-string digests instead of
+  materializing full row strings, and direct parsing tracks implicit row/cell
+  positions plus bounded text/cell budgets. Formula XML is parsed only when
+  formulas are compared (or during the rare rename reparse when both sheets are
+  added and removed), equal matched cells are rejected before allocating
+  `CellChange`s, ignored columns become a `BTreeSet<u32>`, cell origins and
+  addresses are preserved, LCS tables are flat and trim equal prefixes, and
+  XLSX metadata parses cell references from borrowed attribute text and skips
+  conditional-format scans when no rule is present.
 - **PDF and document parsing**: page geometry uses a fixed struct instead of a
   per-page `BTreeMap`, stable-ID font metadata is cached, font/XObject maps and
   inherited page chains borrow parser names, space-separated operands use a
   stack array, text blocks reuse their allocation, `normalize_text` trims in
   place, and PDF/DOCX/PPTX alignment uses flat LCS tables with common-prefix
-  trimming. PDF page extraction runs across the scoped worker pool while
-  preserving page/block order and the sequential path for `--jobs 1`/lazy mode.
-  Attribute matching no longer builds `format!(":{local}")`.
+  trimming. PDF page extraction runs across the scoped worker pool with a
+  bounded four-page decompression throttle, preserving page/block order and
+  the sequential path for `--jobs 1`/lazy mode; lopdf's own rayon feature is
+  disabled so `--jobs` remains authoritative. Attribute matching no longer
+  builds `format!(":{local}")`.
 - **Large text streaming**: the 256 KiB scan/suffix/line-count buffers are
   allocated once per comparison and reused across the window scan and
   boundary lookups instead of allocating fresh buffers for each helper.
@@ -122,9 +128,9 @@ Trade-offs and limits:
   volume and report.
 - Multi-part Office cumulative allocation volume falls by up to 96% while
   wall time is startup-dominated (0.99-1.06x). The larger wall-time wins are
-  in XLSX (`1.97x`), PDF (`1.31x`) and ZIP (`1.18x`), where per-cell or
+  in XLSX (`1.98x`), PDF (`1.28x`) and ZIP (`1.17x`), where per-cell or
   per-entry parsing/allocation was a larger share of the run. PDF peak working
-  set is unchanged within sampling noise (21.1 vs 21.2 MB).
+  set varies within sampling noise (21.3 vs 20.5 MB).
 - Reports, warnings, expanded-byte accounting and exit behavior are unchanged;
   the fast ZIP path only handles ordinary Stored/Deflated entries and validates
   exact size and CRC-32 before returning.

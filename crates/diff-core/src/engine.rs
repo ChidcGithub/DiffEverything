@@ -1125,13 +1125,22 @@ impl ResourceBudget {
         if self.is_exhausted() {
             return false;
         }
-        self.expanded_bytes
+        let charged = self
+            .expanded_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if self.is_exhausted() {
+                    return None;
+                }
                 current
                     .checked_add(bytes)
                     .filter(|total| *total <= self.max_expanded_bytes)
             })
-            .is_ok()
+            .is_ok();
+        if charged && self.is_exhausted() {
+            self.release(bytes);
+            return false;
+        }
+        charged
     }
 
     /// Atomically reserves `bytes` of the budget before the caller starts
@@ -1145,11 +1154,18 @@ impl ResourceBudget {
         }
         self.expanded_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if self.is_exhausted() {
+                    return None;
+                }
                 current
                     .checked_add(bytes)
                     .filter(|total| *total <= self.max_expanded_bytes)
             })
             .ok()?;
+        if self.is_exhausted() {
+            self.release(bytes);
+            return None;
+        }
         Some(BudgetReservation {
             budget: self,
             reserved: bytes,
@@ -4583,8 +4599,9 @@ impl DiffEngine {
         ) else {
             return Ok(None);
         };
+        let omitted = local.omitted > 0;
         ctx.merge(local);
-        Ok(Some(node))
+        Ok(Some(complete_unless(node, omitted)))
     }
 
     fn build_zip_stream<'a>(
@@ -5010,13 +5027,14 @@ impl DiffEngine {
                         })
                         .collect()
                 });
+                let actual = batch_budget.expanded_bytes();
+                let settled = batch_reservation.record(actual);
                 for result in results {
                     let (pending_index, key, right_key, left_data, right_data, local) = result?;
                     ctx.merge(local);
                     loaded.push((pending_index, key, right_key, left_data, right_data));
                 }
-                let actual = batch_budget.expanded_bytes();
-                if !batch_reservation.record(actual) {
+                if !settled {
                     ctx.budget_exhausted(&display);
                     ctx.omit();
                     loaded.clear();
@@ -5152,36 +5170,45 @@ impl DiffEngine {
             // scheduling cannot change which side consumes the shared budget.
             // If the reservation does not fit, fall back to sequential reads
             // so tight-budget results stay identical to `jobs == 1`.
-            let estimate = match (
+            let estimates = match (
                 seven_zip_declared_total(left, self.options.max_file_bytes),
                 seven_zip_declared_total(right, self.options.max_file_bytes),
             ) {
-                (Ok(left_total), Ok(right_total)) => Some(left_total.saturating_add(right_total)),
+                (Ok(left_total), Ok(right_total)) => Some((left_total, right_total)),
                 _ => None,
             };
             let shared_budget = ctx.budget.clone();
-            if let Some(estimated) = estimate
-                && let Some(mut reservation) = shared_budget.reserve(estimated)
+            if let Some((left_estimate, right_estimate)) = estimates
+                && let Some(mut reservation) =
+                    shared_budget.reserve(left_estimate.saturating_add(right_estimate))
             {
-                let budget = Arc::new(ResourceBudget::new(estimated));
-                let mut left_local = Ctx::child(ctx.excludes.clone(), budget.clone());
-                let mut right_local = Ctx::child(ctx.excludes.clone(), budget.clone());
+                let left_budget = Arc::new(ResourceBudget::new(left_estimate));
+                let right_budget = Arc::new(ResourceBudget::new(right_estimate));
+                let mut left_local = Ctx::child(ctx.excludes.clone(), left_budget.clone());
+                let mut right_local = Ctx::child(ctx.excludes.clone(), right_budget.clone());
                 let (left_result, right_result) = crate::parallel::join(
                     || self.read_7z_entries(left, label, &mut left_local),
                     || self.read_7z_entries(right, label, &mut right_local),
                 );
-                ctx.merge(left_local);
-                ctx.merge(right_local);
-                let actual = budget.expanded_bytes();
+                let left_actual = left_budget.expanded_bytes();
+                let right_actual = right_budget.expanded_bytes();
+                let actual = if left_result.is_err() {
+                    left_actual
+                } else {
+                    left_actual.saturating_add(right_actual)
+                };
                 if !reservation.record(actual) {
-                    // Unreachable while the private budget cap matches the
+                    // Unreachable while the private budget caps match the
                     // reservation, but charge the actual bytes defensively.
                     drop(reservation);
                     if !ctx.budget.charge(actual) {
                         ctx.budget_exhausted(label);
                     }
                 }
-                (left_result?, right_result?)
+                ctx.merge(left_local);
+                let left_entries = left_result?;
+                ctx.merge(right_local);
+                (left_entries, right_result?)
             } else {
                 (
                     self.read_7z_entries(left, label, ctx)?,
@@ -6942,8 +6969,9 @@ impl DiffEngine {
         ) else {
             return Ok(None);
         };
+        let omitted = local.omitted > 0;
         ctx.merge(local);
-        Ok(Some(node))
+        Ok(Some(complete_unless(node, omitted)))
     }
     fn equal_archive_pair(&self, key: &str, kind: FileKind, ctx: &mut Ctx) -> DiffNode {
         let node = equal_node(key, kind, "contents are byte-identical");

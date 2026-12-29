@@ -35,6 +35,27 @@ struct RawEntry {
 const DEFAULT_PACKAGE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_PACKAGE_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
 
+fn has_aes_extra_field(mut extra: Option<&[u8]>) -> bool {
+    while let Some(bytes) = extra {
+        if bytes.len() < 4 {
+            return false;
+        }
+        let id = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let size = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+        let Some(rest) = bytes.get(4..) else {
+            return false;
+        };
+        if rest.len() < size {
+            return false;
+        }
+        if id == 0x9901 {
+            return true;
+        }
+        extra = rest.get(size..);
+    }
+    false
+}
+
 impl<'a> Package<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> std::result::Result<Self, String> {
         // Fallback text extractors do not receive the engine's file limits.
@@ -66,7 +87,7 @@ impl<'a> Package<'a> {
                     .map_err(|error| error.to_string())?;
                 (
                     entry.name().to_string(),
-                    entry.encrypted(),
+                    entry.encrypted() || has_aes_extra_field(entry.extra_data()),
                     entry.compression(),
                 )
             };
@@ -106,13 +127,14 @@ impl<'a> Package<'a> {
         let mut archive = self.archive.borrow_mut();
         let index = archive.index_for_name(name)?;
         let raw = archive.by_index_raw(index).ok()?;
+        let encrypted = raw.encrypted() || has_aes_extra_field(raw.extra_data());
         Some(RawEntry {
             declared: raw.size(),
             compressed_size: raw.compressed_size(),
             data_start: raw.data_start(),
             crc32: raw.crc32(),
             compression: raw.compression(),
-            encrypted: raw.encrypted(),
+            encrypted,
         })
     }
 

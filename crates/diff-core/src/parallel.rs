@@ -5,13 +5,13 @@
 //! effective `--jobs` setting so `--jobs 1` and lazy mode do not initialize
 //! rayon's global pool just to run a "parallel" join on independent sides.
 //!
-//! Worker pools are created lazily and cached by worker count. A plain
-//! single-file comparison that never reaches a parallel region therefore pays
-//! no thread-pool startup cost, and repeated comparisons reuse the same pool.
+//! Worker pools are created lazily and a single bounded worker pool is cached
+//! for repeated comparisons. A plain single-file comparison that never reaches
+//! a parallel region therefore pays no thread-pool startup cost, while an
+//! unusual large `--jobs` value is not retained indefinitely.
 
 use rayon::ThreadPool;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
@@ -72,22 +72,37 @@ impl Drop for RunGuard {
     }
 }
 
+const MAX_CACHED_WORKER_THREADS: usize = 64;
+
+type PoolCache = Mutex<Option<(usize, Arc<ThreadPool>)>>;
+
 fn worker_pool(jobs: usize) -> Option<Arc<ThreadPool>> {
-    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<ThreadPool>>>> = OnceLock::new();
-    let pools = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut cached = pools.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(pool) = cached.get(&jobs) {
+    static POOL: OnceLock<PoolCache> = OnceLock::new();
+    let cache = POOL.get_or_init(|| Mutex::new(None));
+    if let Some((cached_jobs, pool)) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        && *cached_jobs == jobs
+    {
         return Some(pool.clone());
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs)
-        .start_handler(|_| {
-            IN_POOL.with(|flag| flag.set(true));
-        })
-        .build()
-        .ok()?;
-    let pool = Arc::new(pool);
-    cached.insert(jobs, pool.clone());
+    let builder = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .start_handler(|_| {
+                IN_POOL.with(|flag| flag.set(true));
+            })
+            .build()
+            .ok()
+    };
+    let (pool, requested) = match builder(jobs) {
+        Some(pool) => (Arc::new(pool), true),
+        None => (Arc::new(builder(1)?), false),
+    };
+    if requested && jobs <= MAX_CACHED_WORKER_THREADS {
+        *cache.lock().unwrap_or_else(|error| error.into_inner()) = Some((jobs, pool.clone()));
+    }
     Some(pool)
 }
 

@@ -84,7 +84,7 @@ lofty = "0.24.0"
 lz4_flex.workspace = true
 lzma-rs.workspace = true
 memchr.workspace = true
-lopdf = "0.47.0"
+lopdf = { version = "0.47.0", default-features = false, features = ["chrono-clock"] }
 pdf-extract = { version = "0.12.1", optional = true }
 plist.workspace = true
 printpdf = { version = "0.13.0", default-features = false, features = ["images", "png"], optional = true }

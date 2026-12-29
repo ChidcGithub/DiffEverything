@@ -634,9 +634,12 @@ fn fast_xlsx_parser_matches_calamine_values() {
         metadata.fast_path_ok,
         "simple workbook should use the fast path"
     );
-    let (fast, fast_truncated) = read_xlsx_workbook_fast(&package, &metadata, 100).unwrap();
+    let (fast, fast_truncated) =
+        read_xlsx_workbook_fast(&package, &metadata, 100, 64 * 1024 * 1024)
+            .unwrap()
+            .unwrap();
     let (calamine, calamine_truncated) =
-        read_workbook(&bytes, 100, Some(&metadata), false).unwrap();
+        read_workbook(&bytes, 100, Some(&metadata), false, 64 * 1024 * 1024).unwrap();
     assert_eq!(fast_truncated, calamine_truncated);
     assert_eq!(fast.names(), calamine.names());
     let fast_sheet = fast.sheet("Sheet1").unwrap();
@@ -666,7 +669,7 @@ fn fast_xlsx_parser_matches_calamine_values() {
 
 #[test]
 fn fast_xlsx_parser_falls_back_for_formulas_and_styles() {
-    let shared = FastStringTable::default();
+    let shared = std::sync::Arc::new(FastStringTable::default());
     let base = |cell: &str| {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{cell}</row></sheetData></worksheet>"#
@@ -676,13 +679,147 @@ fn fast_xlsx_parser_falls_back_for_formulas_and_styles() {
         parse_xlsx_sheet_xml(
             &base(r#"<c r="A1"><f>1+2</f><v>3</v></c>"#),
             &shared,
+            1_000_000,
             1_000_000
         )
         .is_none()
     );
     assert!(
-        parse_xlsx_sheet_xml(&base(r#"<c r="A1" s="1"><v>3</v></c>"#), &shared, 1_000_000)
-            .is_none()
+        parse_xlsx_sheet_xml(
+            &base(r#"<c r="A1" s="1"><v>3</v></c>"#),
+            &shared,
+            1_000_000,
+            1_000_000
+        )
+        .is_none()
     );
-    assert!(parse_xlsx_sheet_xml(&base(r#"<c r="A1"><v>3</v></c>"#), &shared, 1_000_000).is_some());
+    assert!(
+        parse_xlsx_sheet_xml(
+            &base(r#"<c r="A1"><v>3</v></c>"#),
+            &shared,
+            1_000_000,
+            1_000_000
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn fast_xlsx_parser_handles_empty_elements_and_limits() {
+    let shared = std::sync::Arc::new(FastStringTable::default());
+    let wrap = |body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{body}</sheetData></worksheet>"#
+        )
+    };
+
+    let parsed = parse_xlsx_sheet_xml(
+        &wrap(r#"<row r="1"/><row><c><v>1</v></c><c/><c><v>2</v></c></row>"#),
+        &shared,
+        1_000_000,
+        1_000_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((parsed.0, parsed.1), (1, 3));
+    assert_eq!(parsed.4.get(0), Some("1"));
+    assert_eq!(parsed.4.get(1), None);
+    assert_eq!(parsed.4.get(2), Some("2"));
+
+    let parsed = parse_xlsx_sheet_xml(
+        &wrap(r#"<row r="1"><c r="A1" t="inlineStr"><is/></c><c r="B2"><v>5</v></c></row>"#),
+        &shared,
+        1_000_000,
+        1_000_000,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!((parsed.0, parsed.1), (2, 2));
+    assert_eq!(parsed.4.get(0), None);
+    assert_eq!(parsed.4.get(3), Some("5"));
+
+    assert!(
+        parse_xlsx_sheet_xml(
+            &wrap(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a&bogus;b</t></is></c></row>"#),
+            &shared,
+            1_000_000,
+            1_000_000,
+        )
+        .is_none()
+    );
+    assert!(
+        parse_xlsx_sheet_xml(
+            &wrap(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a_x000D_b</t></is></c></row>"#),
+            &shared,
+            1_000_000,
+            1_000_000,
+        )
+        .is_none()
+    );
+    assert!(
+        parse_xlsx_sheet_xml(
+            &wrap(r#"<row r="1"><c r="A1" t="s"><v>+1</v></c></row>"#),
+            &shared,
+            1_000_000,
+            1_000_000,
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        parse_xlsx_sheet_xml(
+            &wrap(r#"<row r="1"><c r="A1"><v>12345</v></c></row>"#),
+            &shared,
+            1_000_000,
+            2,
+        ),
+        Some(Err(()))
+    ));
+}
+
+#[test]
+fn xlsx_metadata_tracks_implicit_cell_positions() {
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c><v>1</v></c></row><row r="5"><c><v>2</v></c><c><v>3</v></c></row></sheetData></worksheet>"#;
+    let bytes = xlsx_bytes(sheet, None);
+    let package = Package::new(&bytes).unwrap();
+    let metadata = read_xlsx_metadata(&package).unwrap();
+    assert_eq!(
+        metadata.sheets.get("Sheet1").unwrap().used_range,
+        Some((0, 4, 0, 1))
+    );
+}
+
+#[test]
+fn workbook_compares_absolute_origins_and_offset_formulas() {
+    let sheet = |cell: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="2">{cell}</row></sheetData></worksheet>"#
+        )
+    };
+    let left = xlsx_bytes(&sheet(r#"<c r="B2"><v>1</v></c>"#), None);
+    let right = xlsx_bytes(&sheet(r#"<c r="C2"><v>1</v></c>"#), None);
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    assert!(
+        diff.sheets[0]
+            .cells
+            .iter()
+            .any(|cell| cell.column == "B2" || cell.column == "C2"),
+        "{:?}",
+        diff.sheets[0].cells
+    );
+
+    let right = xlsx_bytes(&sheet(r#"<c r="B2"><v>2</v></c>"#), None);
+    let diff = compare_workbooks(&left, &right, "xlsx", 100, false, &[]).unwrap();
+    assert_eq!(diff.sheets[0].cells.len(), 1);
+    assert_eq!(diff.sheets[0].cells[0].column, "B2");
+
+    let left_formula = xlsx_bytes(&sheet(r#"<c r="B2"><f>1+2</f><v>3</v></c>"#), None);
+    let right_formula = xlsx_bytes(&sheet(r#"<c r="B2"><f>2+2</f><v>3</v></c>"#), None);
+    let diff = compare_workbooks(&left_formula, &right_formula, "xlsx", 100, true, &[]).unwrap();
+    assert_eq!(diff.sheets[0].cells.len(), 1);
+    assert_eq!(diff.sheets[0].cells[0].column, "B2");
+    assert_eq!(diff.sheets[0].cells[0].left_formula.as_deref(), Some("1+2"));
+    assert_eq!(
+        diff.sheets[0].cells[0].right_formula.as_deref(),
+        Some("2+2")
+    );
 }

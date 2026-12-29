@@ -81,14 +81,14 @@ Verification (Windows x86_64, Rust 1.100.1, normal release profile):
 cargo fmt --all -- --check                                                   passed
 cargo clippy --release --locked --workspace --all-targets --all-features -- -D warnings passed
 cargo clippy --release --locked --workspace --all-targets --no-default-features -- -D warnings passed
-cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1322 tests
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1325 tests
 cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 113 tests
-cargo test --release --locked --workspace                                   passed: 1421 tests
-cargo test --release --locked --workspace --no-default-features             passed: 1380 tests
+cargo test --release --locked --workspace                                   passed: 1424 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1383 tests
 python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
 ```
 
-All-features total: 1450 tests (1322 other workspace targets + 113 release
+All-features total: 1453 tests (1325 other workspace targets + 113 release
 CLI integration tests + 15 `diff-cli` unit tests below). Kaspersky's
 real-time scanner classified the freshly linked release `diff-cli` unit-test
 artifact as `VHO:Trojan.Win64.Agent.gen` (the same test-only false-positive
@@ -106,10 +106,71 @@ Benchmark/behavior checks against `.private/bench/baseline-2.0.2.exe`:
   removing `elapsed_ms`, including warnings and `expanded_bytes`.
 - `--help` output matched verbatim; `--version` matched except for the
   expected working-tree commit/build stamp.
-- Counting allocator harness measured 6-97% fewer allocations and up to 96%
+- Counting allocator harness measured 6-99% fewer allocations and up to 96%
   lower cumulative allocated MB across the corpus; latency improved in
-  repeated alternating runs (1.01-1.97x, startup-dominated Office cases at
-  parity/noise, one `docx-multipart` run at 0.99x).
+  repeated alternating runs (1.05-1.98x, startup-dominated Office cases at
+  parity/noise, one `docx-1000` run at 0.98x).
+
+## Post-2.0.2 Stability and Bugfix Hardening Pass (working tree)
+
+Parallel audits reviewed the optimization diff and surrounding code; all
+verified correctness, resource-limit and error-handling findings were fixed:
+
+- **XLSX/XML parser hardening**: unknown XML entities and Excel `_xHHHH_`
+  escapes now fall back to calamine, self-closing elements (`<c/>`, `<row/>`,
+  `<is/>`, `<si/>`, `<v/>`) follow calamine's expanded-event semantics, shared
+  string indices reject leading `+` instead of diverging, and row/cell
+  references validate digits and overflow safely. Metadata preflight now
+  tracks implicit row/cell positions for r-less cells and rejects dense ranges
+  before allocation. Budget/limit errors from metadata/style/chart/relationship
+  and fast-path reads propagate instead of falling back unbudgeted; package
+  open fails closed for malformed/encrypted packages.
+- **XLSX memory/limits**: shared-string cells reference one workbook table
+  instead of copying strings per cell; fast parsing caps generated text
+  (64 MiB / `max_file_bytes`), checks dense bounds incrementally, caps cell
+  counts, and marks oversized/overflowing sheets truncated. The calamine
+  fallback uses borrowed `DataRef` rows and the same text cap. Row/column/
+  fingerprint signatures are compact 128-bit digests with cached shared-string
+  digests, avoiding full-row string amplification.
+- **Workbook correctness**: preserved used-range origins in cell addresses and
+  added remove/add cell reporting for pure sheet translations; formula lookups
+  now offset by the value range origin; formula-sensitive rename fingerprints
+  and existing display-only/truncation semantics are preserved.
+- **Archive/package correctness**: AES extra field `0x9901` entries are treated
+  as encrypted (preserving open-time rejection), fast ZIP reads still validate
+  exact size/CRC-32, top-level file-backed ZIP/TAR streams now propagate
+  omitted/duplicate completeness, parallel stream batches settle reservations
+  before propagating worker errors, 7z parallel errors settle/merge in
+  sequential order, and `ResourceBudget` exhaustion latches are checked across
+  the charge/reserve update.
+- **PDF robustness**: font fallback encoding uses bounded decompression;
+  font metadata deduplicates stable font IDs before the occurrence cap; page
+  extraction is throttled to four concurrent page decompressions; lopdf's own
+  rayon feature is disabled so `--jobs 1`/lazy never escape to rayon's global
+  pool and `--jobs N` bounds worker threads.
+- **Engine/detection**: worker pool cache is bounded to a single pool (max 64
+  threads) with a one-thread build fallback, `--jobs` scope restoration is
+  intact, and `detect_file` reads content even when metadata length is zero
+  (FIFO/procfs/device/concurrently growing files) while still using a stack
+  path for tiny files. `.NET` extension matching remains case-insensitive.
+- **Regression tests added**: fast parser empty-element/entity/escape/`+N`/
+  text-cap fallbacks, r-less metadata used-range tracking, absolute cell
+  origin/translation/offset-formula comparison, shared-string reference
+  behavior, and the full micro/macro test matrix.
+
+Extreme-condition validation against the saved 2.0.2 baseline (all compared for
+exit status and normalized reports unless noted):
+
+```text
+13 official corpus reports (ignore elapsed_ms/path)        identical
+19 malformed/edge XLSX + PDF cases                         matched baseline behavior
+28 tight budget/cell/entry limit option combinations       matched exit + report
+20 jobs 1/2/4/16 + max-inflight-bytes 1 stress combinations matched exit + report
+9 ZIP bombs / LZMA fallback / CRC corruption cases         matched exit + report
+r-less dense-grid bypass (10 MB+ virtual area)             truncated in ~0.06 s
+100k x 64 KiB shared-string amplification                 completed in ~0.3 s
+jobs=1 vs jobs=4 repeated determinism (PDF/XLSX/DIR/ZIP)   identical reports
+```
 
 ## Hash-Only Comparison Flags (post-2.0.1 working tree)
 
