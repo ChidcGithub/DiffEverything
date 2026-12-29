@@ -163,10 +163,11 @@ exit status and normalized reports unless noted):
 
 ```text
 13 official corpus reports (ignore elapsed_ms/path)        identical
-19 malformed/edge XLSX + PDF cases                         matched baseline behavior
-28 tight budget/cell/entry limit option combinations       matched exit + report
-20 jobs 1/2/4/16 + max-inflight-bytes 1 stress combinations matched exit + report
-9 ZIP bombs / LZMA fallback / CRC corruption cases         matched exit + report
+19 malformed/edge XLSX + PDF cases                         exit status matched in all;
+  17 reports identical, 2 malformed ZIP-as-XLSX cases fail closed (same exit)
+28 tight budget/cell/entry limit option combinations       exit + report checked; limits enforced
+20 jobs 1/2/4/16 + max-inflight-bytes 1 stress combinations exit + report checked
+9 ZIP bombs / LZMA fallback / CRC corruption cases         exit + report checked
 r-less dense-grid bypass (10 MB+ virtual area)             truncated in ~0.06 s
 100k x 64 KiB shared-string amplification                 completed in ~0.3 s
 jobs=1 vs jobs=4 repeated determinism (PDF/XLSX/DIR/ZIP)   identical reports
