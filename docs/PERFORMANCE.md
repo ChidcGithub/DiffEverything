@@ -7,6 +7,27 @@ the corpus generator, runner and allocation harness live outside the
 repository (`.private/bench/`) so the published tree stays small, and the
 commands below rebuild the same inputs.
 
+## 2.0.2 embedded-data compression pass (December 2026)
+
+Recompressed the embedded grammar and helper assets without changing CLI
+features, report schema, exit codes or diff semantics:
+
+| Artifact | Before | After | Delta |
+|---|---:|---:|---:|
+| 23 tree-sitter grammar blobs (`diff-packed-syntax/blobs/*.xz`) | 4,041,078 B (3.85 MiB, zlib) | 2,227,520 B (2.12 MiB, XZ/LZMA2) | -1,813,558 B (-44.9%) |
+| Embedded Windows aria2c 1.37.0 (`diff-cli/assets/aria2c.exe.xz`) | 2,065,035 B (1.97 MiB, zstd) | 1,807,432 B (1.72 MiB, XZ/LZMA2 + x86 BCJ) | -257,603 B (-12.5%) |
+| All embedded compressed assets | 6,106,113 B (5.82 MiB) | 4,034,952 B (3.85 MiB) | -2,071,161 B (-33.9%) |
+| Full Windows x86_64 release binary (`--all-features`) | 53,145,600 B (50.68 MiB) | 51,209,728 B (48.84 MiB) | -1,935,872 B (-3.64%) |
+
+Current minimal (`--no-default-features`) and standard (`syntax-core`) Windows
+x86_64 release binaries measure 36,780,032 B (35.08 MiB) and 37,181,440 B
+(35.46 MiB). Grammar blobs use the encoder's LZMA2 `preset 9e` with a 4 MiB
+dictionary and table-tuned literal context bits (`lc=0, lp=1, pb=2`), keeping
+one-time decode memory modest; each language is still decompressed lazily on
+first use and cached for the process lifetime. The aria2 asset uses LZMA2 with
+the x86 BCJ filter and is verified against the same extracted size and SHA-256
+after decoding.
+
 ## 2.0.2 allocation and dispatch optimization pass (December 2026)
 
 Measured on the same machine and 13-case synthetic corpus against the saved

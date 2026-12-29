@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 #[cfg(all(windows, feature = "linked-input"))]
-const ARIA2_ZST: &[u8] = include_bytes!("../assets/aria2c.exe.zst");
+const ARIA2_XZ: &[u8] = include_bytes!("../assets/aria2c.exe.xz");
 #[cfg(all(windows, feature = "linked-input"))]
 const ARIA2_SIZE: u64 = 5_649_408;
 #[cfg(all(windows, feature = "linked-input"))]
@@ -478,7 +478,9 @@ fn aria2_executable(explicit: Option<&Path>) -> Result<Option<Aria2Executable>> 
             .tempdir()
             .context("failed to create aria2 temporary directory")?;
         let path = directory.path().join("aria2c.exe");
-        let bytes = zstd::stream::decode_all(ARIA2_ZST)
+        let mut bytes = Vec::with_capacity(ARIA2_SIZE as usize);
+        liblzma::read::XzDecoder::new(ARIA2_XZ)
+            .read_to_end(&mut bytes)
             .context("failed to decompress the embedded aria2 binary")?;
         if bytes.len() as u64 != ARIA2_SIZE {
             anyhow::bail!(

@@ -132,11 +132,11 @@ The 2.0 tree splits heavy optional subsystems behind Cargo features. GitHub rele
 
 | Variant | Cargo features | Included | Local Windows x86_64 binary |
 |---|---|---|---:|
-| `minimal` | `--no-default-features` | Local comparisons and all non-optional formats; no Tree-sitter grammars, no HTTP(S)/remote inputs, no PDF fallback or PDF report export | 34.1 MiB |
-| `standard` (default) | `syntax-core` | `minimal` plus Tree-sitter token/tree/graph modes for Rust, Python, JavaScript, C, Go, Java and Lua | 34.5 MiB |
-| `full` | `--all-features` (`full`) | `standard` plus Tree-sitter for Bash, C++, C#, Ruby, Swift, TypeScript/TSX, Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell and Zig; HTTP(S) linked inputs with embedded Windows aria2; WebDAV/SFTP/SMB remote inputs; `pdf-extract` fallback; `report.pdf`/`report-overlay.pdf` export | 50.4 MiB |
+| `minimal` | `--no-default-features` | Local comparisons and all non-optional formats; no Tree-sitter grammars, no HTTP(S)/remote inputs, no PDF fallback or PDF report export | 35.1 MiB |
+| `standard` (default) | `syntax-core` | `minimal` plus Tree-sitter token/tree/graph modes for Rust, Python, JavaScript, C, Go, Java and Lua | 35.5 MiB |
+| `full` | `--all-features` (`full`) | `standard` plus Tree-sitter for Bash, C++, C#, Ruby, Swift, TypeScript/TSX, Kotlin, PHP, SQL, PowerShell, Scala, Dart, Elixir, Haskell and Zig; HTTP(S) linked inputs with embedded Windows aria2; WebDAV/SFTP/SMB remote inputs; `pdf-extract` fallback; `report.pdf`/`report-overlay.pdf` export | 48.8 MiB |
 
-Tree-sitter grammar tables are not linked as raw static arrays: the bundled lexer/scanner code is linked normally, while parser tables are stored as zlib-compressed feature-gated blobs and lazily decompressed into memory the first time a language is used. This reduces the full Windows x86_64 binary from 96.6 MiB to 50.4 MiB; only enabled language features contribute compressed blobs to the binary.
+Tree-sitter grammar tables are not linked as raw static arrays: the bundled lexer/scanner code is linked normally, while parser tables are stored as XZ/LZMA2-compressed feature-gated blobs and lazily decompressed into memory the first time a language is used. This reduces the full Windows x86_64 binary from 96.6 MiB to 48.8 MiB (the embedded grammar data shrank from 3.85 MiB to 2.12 MiB); only enabled language features contribute compressed blobs to the binary. The embedded aria2 helper is likewise stored as an XZ/LZMA2+x86-BCJ asset.
 
 Feature names:
 

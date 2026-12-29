@@ -28,7 +28,7 @@
     feature = "lang-typescript",
     feature = "lang-zig"
 ))]
-use flate2::read::ZlibDecoder;
+use liblzma::read::XzDecoder;
 #[cfg(any(
     feature = "lang-bash",
     feature = "lang-c",
@@ -189,7 +189,7 @@ fn load_language(
     get_fn: unsafe extern "C" fn() -> *const (),
 ) -> Option<Language> {
     let mut raw = Vec::new();
-    ZlibDecoder::new(blob)
+    XzDecoder::new(blob)
         .take(MAX_DECOMPRESSED_BLOB_BYTES + 1)
         .read_to_end(&mut raw)
         .ok()?;
@@ -216,7 +216,7 @@ mod bash_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/bash.zlib"),
+                    include_bytes!("../blobs/bash.xz"),
                     de_init_bash,
                     de_language_fn_bash,
                 )
@@ -240,11 +240,7 @@ mod c_lang {
     pub fn language() -> Option<Language> {
         CACHE
             .get_or_init(|| {
-                load_language(
-                    include_bytes!("../blobs/c.zlib"),
-                    de_init_c,
-                    de_language_fn_c,
-                )
+                load_language(include_bytes!("../blobs/c.xz"), de_init_c, de_language_fn_c)
             })
             .clone()
     }
@@ -266,7 +262,7 @@ mod c_sharp_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/c-sharp.zlib"),
+                    include_bytes!("../blobs/c-sharp.xz"),
                     de_init_c_sharp,
                     de_language_fn_c_sharp,
                 )
@@ -291,7 +287,7 @@ mod cpp_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/cpp.zlib"),
+                    include_bytes!("../blobs/cpp.xz"),
                     de_init_cpp,
                     de_language_fn_cpp,
                 )
@@ -316,7 +312,7 @@ mod dart_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/dart.zlib"),
+                    include_bytes!("../blobs/dart.xz"),
                     de_init_dart,
                     de_language_fn_dart,
                 )
@@ -341,7 +337,7 @@ mod elixir_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/elixir.zlib"),
+                    include_bytes!("../blobs/elixir.xz"),
                     de_init_elixir,
                     de_language_fn_elixir,
                 )
@@ -366,7 +362,7 @@ mod go_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/go.zlib"),
+                    include_bytes!("../blobs/go.xz"),
                     de_init_go,
                     de_language_fn_go,
                 )
@@ -391,7 +387,7 @@ mod haskell_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/haskell.zlib"),
+                    include_bytes!("../blobs/haskell.xz"),
                     de_init_haskell,
                     de_language_fn_haskell,
                 )
@@ -416,7 +412,7 @@ mod java_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/java.zlib"),
+                    include_bytes!("../blobs/java.xz"),
                     de_init_java,
                     de_language_fn_java,
                 )
@@ -441,7 +437,7 @@ mod javascript_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/javascript.zlib"),
+                    include_bytes!("../blobs/javascript.xz"),
                     de_init_javascript,
                     de_language_fn_javascript,
                 )
@@ -466,7 +462,7 @@ mod kotlin_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/kotlin.zlib"),
+                    include_bytes!("../blobs/kotlin.xz"),
                     de_init_kotlin,
                     de_language_fn_kotlin,
                 )
@@ -491,7 +487,7 @@ mod lua_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/lua.zlib"),
+                    include_bytes!("../blobs/lua.xz"),
                     de_init_lua,
                     de_language_fn_lua,
                 )
@@ -516,7 +512,7 @@ mod php_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/php.zlib"),
+                    include_bytes!("../blobs/php.xz"),
                     de_init_php,
                     de_language_fn_php,
                 )
@@ -541,7 +537,7 @@ mod powershell_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/powershell.zlib"),
+                    include_bytes!("../blobs/powershell.xz"),
                     de_init_powershell,
                     de_language_fn_powershell,
                 )
@@ -566,7 +562,7 @@ mod python_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/python.zlib"),
+                    include_bytes!("../blobs/python.xz"),
                     de_init_python,
                     de_language_fn_python,
                 )
@@ -591,7 +587,7 @@ mod ruby_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/ruby.zlib"),
+                    include_bytes!("../blobs/ruby.xz"),
                     de_init_ruby,
                     de_language_fn_ruby,
                 )
@@ -616,7 +612,7 @@ mod rust_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/rust.zlib"),
+                    include_bytes!("../blobs/rust.xz"),
                     de_init_rust,
                     de_language_fn_rust,
                 )
@@ -641,7 +637,7 @@ mod scala_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/scala.zlib"),
+                    include_bytes!("../blobs/scala.xz"),
                     de_init_scala,
                     de_language_fn_scala,
                 )
@@ -666,7 +662,7 @@ mod sql_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/sql.zlib"),
+                    include_bytes!("../blobs/sql.xz"),
                     de_init_sql,
                     de_language_fn_sql,
                 )
@@ -691,7 +687,7 @@ mod swift_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/swift.zlib"),
+                    include_bytes!("../blobs/swift.xz"),
                     de_init_swift,
                     de_language_fn_swift,
                 )
@@ -716,7 +712,7 @@ mod typescript_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/typescript.zlib"),
+                    include_bytes!("../blobs/typescript.xz"),
                     de_init_typescript,
                     de_language_fn_typescript,
                 )
@@ -741,7 +737,7 @@ mod tsx_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/tsx.zlib"),
+                    include_bytes!("../blobs/tsx.xz"),
                     de_init_tsx,
                     de_language_fn_tsx,
                 )
@@ -766,7 +762,7 @@ mod zig_lang {
         CACHE
             .get_or_init(|| {
                 load_language(
-                    include_bytes!("../blobs/zig.zlib"),
+                    include_bytes!("../blobs/zig.xz"),
                     de_init_zig,
                     de_language_fn_zig,
                 )

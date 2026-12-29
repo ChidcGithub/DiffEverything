@@ -227,7 +227,7 @@ Registry export `.reg` files are compared as text; OCR is implemented for images
 
 ## Bundled Tools
 
-The Windows build bundles aria2 1.37.0 (`crates/diff-cli/assets/aria2c.exe`) for linked HTTP(S) downloads. It is the unmodified official 64-bit build from https://github.com/aria2/aria2/releases/tag/release-1.37.0, is invoked as a separate process, and is distributed under GPL-2.0-or-later. The GPL text, OpenSSL notice and authors file are next to the executable and reproduced in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md#bundled-binaries).
+The Windows build bundles aria2 1.37.0 (XZ/LZMA2-compressed asset `crates/diff-cli/assets/aria2c.exe.xz`) for linked HTTP(S) downloads. It is the unmodified official 64-bit build from https://github.com/aria2/aria2/releases/tag/release-1.37.0, is invoked as a separate process, and is distributed under GPL-2.0-or-later. The GPL text, OpenSSL notice and authors file are next to the executable and reproduced in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md#bundled-binaries).
 
 ## Test Comparison
 

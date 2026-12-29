@@ -173,6 +173,52 @@ r-less dense-grid bypass (10 MB+ virtual area)             truncated in ~0.06 s
 jobs=1 vs jobs=4 repeated determinism (PDF/XLSX/DIR/ZIP)   identical reports
 ```
 
+## Post-2.0.2 Strong Embedded-Data Compression Pass (working tree)
+
+Recompressed the embedded grammar and helper assets without changing runtime
+features, CLI behavior, report schema, exit codes or diff semantics:
+
+- **Grammar blobs**: all 23 feature-gated tree-sitter blobs switched from zlib
+  level 9 to XZ/LZMA2 (`preset 9e`, 4 MiB dictionary, table-tuned
+  `lc=0, lp=1, pb=2`). Total compressed grammar payload fell from
+  **4,041,078 bytes (3.85 MiB)** to **2,227,520 bytes (2.12 MiB)**, a
+  **-1,813,558-byte (-44.9%)** reduction (23.7x smaller than the 52,856,041-byte
+  raw tables). `diff-packed-syntax` now decodes with the workspace's existing
+  `liblzma` crate instead of `flate2`; blobs stay per-language feature-gated,
+  lazily decompressed on first use, cached for the process lifetime, and bounded
+  by the existing 64 MiB decode cap. Largest blob (SQL) dropped from 890,240 to
+  390,992 bytes.
+- **Embedded Windows aria2**: `aria2c.exe.zst` replaced by
+  `crates/diff-cli/assets/aria2c.exe.xz` using LZMA2 with the x86 BCJ filter;
+  payload fell from **2,065,035 bytes (1.97 MiB)** to **1,807,432 bytes
+  (1.72 MiB)** (**-12.5%**). Extraction still verifies the exact 5,649,408-byte
+  size and SHA-256 before execution.
+- **Combined embedded assets**: **6,106,113 -> 4,034,952 bytes (-33.9%)**.
+  Full Windows x86_64 all-features release binary fell from
+  **53,145,600 bytes (50.68 MiB)** to **51,209,728 bytes (48.84 MiB)**
+  (**-1,935,872 bytes, -3.64%**). Minimal and standard release binaries now
+  measure 36,780,032 bytes (35.08 MiB) and 37,181,440 bytes (35.46 MiB).
+
+Verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings passed
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1325 tests
+cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 113 tests
+cargo test --locked -p diff-cli --all-features --bin diff-everything        passed: 15 tests (debug profile)
+cargo test --release --locked --workspace                                   passed: 1424 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1383 tests
+python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
+```
+
+All 23 enabled tree-sitter languages loaded and were accepted by
+`tree_sitter::Parser` in `diff-packed-syntax` tests; the embedded aria2
+extraction/size/SHA-256 test passed; the 13 official corpus JSON reports remain
+identical to the saved 2.0.2 baseline (ignoring elapsed time/output paths), and
+`--help` output is byte-identical.
+
 ## Hash-Only Comparison Flags (post-2.0.1 working tree)
 
 Added independent `--sha256` and `--sha128` hash-only comparison flags:

@@ -277,7 +277,7 @@ For a new leaf format (for example OCR text), reuse `TextDiff` / `StructuredDiff
 ## Remote and Linked Input
 
 - Plain `http(s)://` file URLs use the linked-input path in `diff-cli/src/link.rs`: HEAD is used to read `Content-Length`, aria2 performs the download when available, and a built-in streaming HTTP client is the fallback.
-- Windows releases embed aria2 1.37.0 as a zstd-compressed asset (`crates/diff-cli/assets/aria2c.exe.zst`), decompress it on first use, and extract it to `%TEMP%\diff-everything-tools` with a per-process filename. `--aria2 <FILE>` overrides it; other platforms use `aria2c` from PATH.
+- Windows releases embed aria2 1.37.0 as an XZ/LZMA2 (x86 BCJ) asset (`crates/diff-cli/assets/aria2c.exe.xz`), decompress it on first use, and extract it to `%TEMP%\diff-everything-tools` with a per-process filename. `--aria2 <FILE>` overrides it; other platforms use `aria2c` from PATH.
 - Downloads above 100 MiB require confirmation. `-y` accepts the prompt; non-interactive runs without `-y` fail before writing the file. `--download-timeout` bounds downloads and clones.
 - `--git-history` treats both inputs as Git repositories. Remote URLs are cloned as bare mirrors with `--filter=blob:none`, then retried as a full mirror. The report compares refs, HEAD, commit count and commit metadata for the most recent 2,000 commits per side.
 - `webdav://` / `webdavs://` map to HTTP(S) and use the WebDAV listing path; `sftp://` reads through ssh2 and `smb://` through smb2.
@@ -376,15 +376,19 @@ To avoid linking tens of megabytes of raw parser tables in syntax-enabled builds
 `crates/diff-packed-syntax` replaces the upstream tree-sitter grammar crates:
 
 - Each enabled language links only generated lexer/scanner C code (compiled by
-  `cc` in `build.rs`) plus a small zlib-compressed blob under `blobs/`. Blobs are
-  included through feature-gated `include_bytes!`, so `minimal` contributes no
-  grammar data and `standard` only includes its seven syntax-core languages.
+  `cc` in `build.rs`) plus a small XZ/LZMA2-compressed blob under `blobs/`.
+  Blobs are included through feature-gated `include_bytes!`, so `minimal`
+  contributes no grammar data and `standard` only includes its seven
+  syntax-core languages.
 - On first use, `diff-core::diff::tokens::language_for_name` calls the packed
   API; the blob is decompressed in memory, a `TSLanguage` and its arrays are
   reconstructed by the C runtime in `c/runtime.c`, and the resulting
   `tree_sitter::Language` is cached in a `OnceLock` for the process lifetime.
   Only the language actually used is decompressed; all 23 language blobs total
-  about 3.85 MiB compressed and at most about 12.7 MiB raw for SQL.
+  about 2.12 MiB compressed (2,227,520 bytes, roughly 24x smaller than the
+  50.41 MiB raw tables) and at most about 12.7 MiB raw for SQL. The blobs use a
+  4 MiB LZMA2 dictionary tuned for parser tables (`lc=0, lp=1, pb=2`) so
+  one-time language load keeps bounded memory while maximizing compression.
 - Parser ABI versions 14 and 15 are preserved (including ABI14 4-byte lex-mode
   entries and keyword-capture token fields); raw array layouts, symbol/field
   name tables, supertype maps, reserved words and external scanner callbacks are

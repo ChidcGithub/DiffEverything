@@ -64,7 +64,7 @@ lang-typescript = ["diff-core/lang-typescript"]
 lang-zig = ["diff-core/lang-zig"]
 pdf-report = ["diff-core/pdf-report"]
 pdf-fallback = ["diff-core/pdf-fallback"]
-linked-input = ["dep:ureq", "dep:zstd"]
+linked-input = ["dep:ureq", "dep:liblzma"]
 remote = [
     "linked-input",
     "dep:quick-xml",
@@ -93,7 +93,7 @@ url = "2"
 walkdir.workspace = true
 smb2 = { version = "0.35", optional = true }
 zip.workspace = true
-zstd = { workspace = true, optional = true }
+liblzma = { workspace = true, optional = true }
 
 [dev-dependencies]
 image.workspace = true
