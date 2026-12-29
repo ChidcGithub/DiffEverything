@@ -173,6 +173,67 @@ r-less dense-grid bypass (10 MB+ virtual area)             truncated in ~0.06 s
 jobs=1 vs jobs=4 repeated determinism (PDF/XLSX/DIR/ZIP)   identical reports
 ```
 
+## Post-2.0.2 Chunk Greedy Anchor and Allocation Pass (working tree)
+
+Audited `diff-engine`'s content-defined chunked mode (byte and token) without
+changing CLI flags, report schema, exit codes, public strategies or text-diff
+semantics. Findings and fixes:
+
+- **Greedy anchor assignment**: choosing the earliest duplicate chunk could
+  anchor a new chunk to a distant tail partial chunk (or drift through repeated
+  content), skipping most of a valid alignment. Anchor matching now evaluates a
+  bounded candidate set near the local diagonal and proportional position,
+  scores consecutive hash/length runs, prefers exact-diagonal matches, rejects
+  isolated far runs, allows a diagonal change only after an alignment grace
+  window, and verifies full chunk content before emitting every anchor.
+  Repeated token chunks on periodic data dropped from `edit=10,588,
+  truncated=true` to exact `edit=198, truncated=false`.
+- **Zero-anchor recursion / completeness**: when a level found no anchors the
+  gap was immediately replaced. Gaps now descend to finer chunk levels before
+  replacing, gated by cheap overlap probes (fixed-width chunk-start prefixes for
+  bytes, sampled token membership for tokens) so unrelated dense inputs do not
+  rescan every level. Edits denser than a chunk boundary (bytes every 65
+  bytes) now diff completely (`truncated=false`, exact edit cost 2,018 instead
+  of `truncated=true` at 131,042).
+- **Allocation bounds**: the byte splitter keeps whole-input 8-lane candidate
+  lists only up to 1 MiB and uses bounded 64 KiB blocks above that; candidates
+  are streamed into the chunk builder with mask-derived capacities. Token
+  splitting chooses a shared short-window mask per pair (fast O(1)-state scan)
+  with an adaptively smaller mask and a fixed-size stack ring/deque local-min
+  fallback for repetitive/constant content, instead of materializing a
+  whole-input rolling-hash vector. `ChunkLocations` gained an inline two-slot
+  variant to avoid a `Vec` allocation for duplicate pairs.
+- **Token chunking stability**: removed whole-input hash storage and the tiny
+  local-min-only boundary grid; periodic repeated tokens now produce stable
+  content-defined boundaries and minimal edit scripts, while dense/constant
+  runs still make progress through the fallback.
+- **Tests added**: block-boundary byte split equality against the sequential
+  reference (up to >1 MiB), byte edits denser than chunk boundaries, token
+  periodic minimal edits, token dense every-17 edits, and constant-run
+  insertion with one replacement; the engine benchmark now also reports the
+  four token chunked cases.
+
+The chunk pass adds four `diff-engine` tests (one unit + three integration),
+raising the totals from 1,325/113/15/1,424/1,383 to
+1,329/113/15/1,428/1,387.
+
+Verification (Windows x86_64, Rust 1.100.1):
+
+```text
+cargo fmt --all -- --check                                                   passed
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings passed
+cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings passed
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1329 tests
+cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 113 tests
+cargo test --locked -p diff-cli --all-features --bin diff-everything        passed: 15 tests (debug profile)
+cargo test --release --locked --workspace                                   passed: 1428 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1387 tests
+python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
+```
+
+The 13 official corpus reports remain identical to the saved 2.0.2 baseline
+(ignoring elapsed time/output paths), and `--help` output is byte-identical.
+
 ## Post-2.0.2 Strong Embedded-Data Compression Pass (working tree)
 
 Recompressed the embedded grammar and helper assets without changing runtime

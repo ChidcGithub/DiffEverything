@@ -9,6 +9,11 @@ pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 pub(crate) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const MAX_CANDIDATES_PER_CHUNK: usize = 8;
 const MAX_CHUNK_DEPTH: usize = 2;
+const ANCHOR_LOOKAHEAD_CHUNKS: usize = 8;
+const MIN_ANCHOR_RUN_CHUNKS: usize = 2;
+const SPLIT_BLOCK_BYTES: usize = 64 * 1024;
+const SPLIT_LANES: usize = 8;
+const SPLIT_LANE_THRESHOLD: usize = 512;
 
 #[derive(Debug, Clone, Copy)]
 struct ChunkParams {
@@ -90,6 +95,7 @@ impl Hasher for U64Hasher {
 
 pub(crate) enum ChunkLocations {
     One(usize),
+    Two(usize, usize),
     Many(Vec<usize>),
 }
 
@@ -99,7 +105,11 @@ impl ChunkLocations {
         match self {
             Self::One(first) => {
                 let first = *first;
-                *self = Self::Many(vec![first, index]);
+                *self = Self::Two(first, index);
+            }
+            Self::Two(first, second) => {
+                let (first, second) = (*first, *second);
+                *self = Self::Many(vec![first, second, index]);
             }
             Self::Many(indices) => indices.push(index),
         }
@@ -136,16 +146,16 @@ fn hash_chunk(bytes: &[u8]) -> u64 {
     hash
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Chunk {
-    start: usize,
-    end: usize,
-    hash: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chunk {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) hash: u64,
 }
 
 impl Chunk {
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.end - self.start
     }
 }
@@ -167,7 +177,89 @@ fn gear_step(gear: u8, byte: u8) -> u8 {
     (gear << 1).wrapping_add(GEAR_BYTE[byte as usize])
 }
 
-fn split_chunks(bytes: &[u8], params: ChunkParams) -> Vec<Chunk> {
+#[inline]
+fn gear_before(bytes: &[u8], position: usize) -> u8 {
+    debug_assert!(position >= 8);
+    let mut gear = 0u8;
+    for &byte in &bytes[position - 8..position] {
+        gear = gear_step(gear, byte);
+    }
+    gear
+}
+
+struct ChunkBuilder<'a> {
+    bytes: &'a [u8],
+    params: ChunkParams,
+    chunks: Vec<Chunk>,
+    start: usize,
+}
+
+impl<'a> ChunkBuilder<'a> {
+    fn new(bytes: &'a [u8], params: ChunkParams) -> Self {
+        let capacity = bytes.len() / (params.min_bytes * 2) + 2;
+        Self {
+            bytes,
+            params,
+            chunks: Vec::with_capacity(capacity),
+            start: 0,
+        }
+    }
+
+    #[inline]
+    fn emit(&mut self, end: usize) {
+        let start = self.start;
+        self.chunks.push(Chunk {
+            start,
+            end,
+            hash: hash_chunk(&self.bytes[start..end]),
+        });
+        self.start = end;
+    }
+
+    #[inline]
+    fn candidate(&mut self, position: usize) {
+        let len = self.bytes.len();
+        let min_bytes = self.params.min_bytes;
+        let max_bytes = self.params.max_bytes;
+        loop {
+            if self.start >= len {
+                return;
+            }
+            let min_end = self.start + min_bytes;
+            if min_end > len {
+                return;
+            }
+            let max_end = (self.start + max_bytes).min(len);
+            if position > max_end {
+                self.emit(max_end);
+                continue;
+            }
+            if position < min_end {
+                return;
+            }
+            self.emit(position);
+            return;
+        }
+    }
+
+    fn finish(mut self) -> Vec<Chunk> {
+        let len = self.bytes.len();
+        let min_bytes = self.params.min_bytes;
+        let max_bytes = self.params.max_bytes;
+        while self.start < len {
+            let min_end = self.start + min_bytes;
+            if min_end > len {
+                self.emit(len);
+                break;
+            }
+            let max_end = (self.start + max_bytes).min(len);
+            self.emit(max_end);
+        }
+        self.chunks
+    }
+}
+
+fn split_chunks_whole(bytes: &[u8], params: ChunkParams) -> Vec<Chunk> {
     if bytes.is_empty() {
         return Vec::new();
     }
@@ -316,6 +408,381 @@ fn split_chunks(bytes: &[u8], params: ChunkParams) -> Vec<Chunk> {
     chunks
 }
 
+fn split_chunks(bytes: &[u8], params: ChunkParams) -> Vec<Chunk> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    // Small and medium inputs use the whole-input lane pass directly; its
+    // candidate buffer is tiny relative to the input. Large inputs switch to
+    // bounded 64 KiB blocks so candidate memory stays constant regardless of
+    // input size and recursion depth.
+    if bytes.len() <= 1024 * 1024 {
+        return split_chunks_whole(bytes, params);
+    }
+    let mut builder = ChunkBuilder::new(bytes, params);
+    let mask = params.mask;
+    let spacing = usize::from(mask) + 1;
+
+    // Scan in bounded blocks so candidate offsets never occupy memory for the
+    // whole input. Within each block eight independent gear chains preserve
+    // the exact sequential candidate stream while exposing instruction-level
+    // parallelism; candidates are fed to the monotone chunk builder in order.
+    let mut block_start = 0usize;
+    let mut lane_candidates: [Vec<usize>; SPLIT_LANES] = std::array::from_fn(|_| Vec::new());
+    for block in bytes.chunks(SPLIT_BLOCK_BYTES) {
+        let block_len = block.len();
+        if block_len < SPLIT_LANE_THRESHOLD {
+            let mut gear = if block_start == 0 {
+                0
+            } else {
+                gear_before(bytes, block_start)
+            };
+            for (index, &byte) in block.iter().enumerate() {
+                gear = gear_step(gear, byte);
+                if (gear & mask) == 0 {
+                    builder.candidate(block_start + index + 1);
+                }
+            }
+        } else {
+            let seg_len = block_len / SPLIT_LANES;
+            let l0 = &block[0..seg_len];
+            let l1 = &block[seg_len..2 * seg_len];
+            let l2 = &block[2 * seg_len..3 * seg_len];
+            let l3 = &block[3 * seg_len..4 * seg_len];
+            let l4 = &block[4 * seg_len..5 * seg_len];
+            let l5 = &block[5 * seg_len..6 * seg_len];
+            let l6 = &block[6 * seg_len..7 * seg_len];
+            let l7 = &block[7 * seg_len..];
+            let lane_capacity = seg_len / spacing + 8;
+            for lane in &mut lane_candidates {
+                lane.clear();
+                if lane.capacity() < lane_capacity {
+                    lane.reserve(lane_capacity - lane.capacity());
+                }
+            }
+            let [c0, c1, c2, c3, c4, c5, c6, c7] = &mut lane_candidates;
+            let mut g0 = if block_start == 0 {
+                0
+            } else {
+                gear_before(bytes, block_start)
+            };
+            let mut g1 = gear_before(bytes, block_start + seg_len);
+            let mut g2 = gear_before(bytes, block_start + 2 * seg_len);
+            let mut g3 = gear_before(bytes, block_start + 3 * seg_len);
+            let mut g4 = gear_before(bytes, block_start + 4 * seg_len);
+            let mut g5 = gear_before(bytes, block_start + 5 * seg_len);
+            let mut g6 = gear_before(bytes, block_start + 6 * seg_len);
+            let mut g7 = gear_before(bytes, block_start + 7 * seg_len);
+            for i in 0..seg_len {
+                g0 = gear_step(g0, l0[i]);
+                g1 = gear_step(g1, l1[i]);
+                g2 = gear_step(g2, l2[i]);
+                g3 = gear_step(g3, l3[i]);
+                g4 = gear_step(g4, l4[i]);
+                g5 = gear_step(g5, l5[i]);
+                g6 = gear_step(g6, l6[i]);
+                g7 = gear_step(g7, l7[i]);
+                let h0 = (g0 & mask) == 0;
+                let h1 = (g1 & mask) == 0;
+                let h2 = (g2 & mask) == 0;
+                let h3 = (g3 & mask) == 0;
+                let h4 = (g4 & mask) == 0;
+                let h5 = (g5 & mask) == 0;
+                let h6 = (g6 & mask) == 0;
+                let h7 = (g7 & mask) == 0;
+                if h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 {
+                    if h0 {
+                        c0.push(block_start + i + 1);
+                    }
+                    if h1 {
+                        c1.push(block_start + seg_len + i + 1);
+                    }
+                    if h2 {
+                        c2.push(block_start + 2 * seg_len + i + 1);
+                    }
+                    if h3 {
+                        c3.push(block_start + 3 * seg_len + i + 1);
+                    }
+                    if h4 {
+                        c4.push(block_start + 4 * seg_len + i + 1);
+                    }
+                    if h5 {
+                        c5.push(block_start + 5 * seg_len + i + 1);
+                    }
+                    if h6 {
+                        c6.push(block_start + 6 * seg_len + i + 1);
+                    }
+                    if h7 {
+                        c7.push(block_start + 7 * seg_len + i + 1);
+                    }
+                }
+            }
+            for (index, &byte) in l7.iter().enumerate().skip(seg_len) {
+                g7 = gear_step(g7, byte);
+                if (g7 & mask) == 0 {
+                    c7.push(block_start + 7 * seg_len + index + 1);
+                }
+            }
+            for lane in [&*c0, &*c1, &*c2, &*c3, &*c4, &*c5, &*c6, &*c7] {
+                for &position in lane {
+                    builder.candidate(position);
+                }
+            }
+        }
+        block_start += block_len;
+    }
+    builder.finish()
+}
+
+#[inline]
+fn sample_hash(mut value: u64) -> u64 {
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    value ^= value >> 33;
+    value
+}
+
+/// Cheap overlap probe used only before descending into finer chunk levels
+/// when the current level found no anchors. Chunk boundaries are content
+/// defined, so shared regions generally leave matching fixed-width prefixes at
+/// chunk starts even when the chunks themselves contain edited bytes. This
+/// avoids rescanning unrelated inputs at every depth.
+fn likely_shared_bytes(old_chunks: &[Chunk], new_chunks: &[Chunk], old: &[u8], new: &[u8]) -> bool {
+    const SAMPLE_BYTES: usize = 8;
+    if old.len() < 16 || new.len() < 16 {
+        return true;
+    }
+    let collect = |chunks: &[Chunk], bytes: &[u8]| -> Vec<u64> {
+        let mut samples = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if chunk.len() >= SAMPLE_BYTES && chunk.start + SAMPLE_BYTES <= bytes.len() {
+                let word = u64::from_le_bytes([
+                    bytes[chunk.start],
+                    bytes[chunk.start + 1],
+                    bytes[chunk.start + 2],
+                    bytes[chunk.start + 3],
+                    bytes[chunk.start + 4],
+                    bytes[chunk.start + 5],
+                    bytes[chunk.start + 6],
+                    bytes[chunk.start + 7],
+                ]);
+                samples.push(sample_hash(word));
+            }
+        }
+        samples
+    };
+    let mut old_samples = collect(old_chunks, old);
+    if old_samples.is_empty() {
+        return true;
+    }
+    old_samples.sort_unstable();
+    for chunk in new_chunks {
+        if chunk.len() < SAMPLE_BYTES || chunk.start + SAMPLE_BYTES > new.len() {
+            continue;
+        }
+        let word = u64::from_le_bytes([
+            new[chunk.start],
+            new[chunk.start + 1],
+            new[chunk.start + 2],
+            new[chunk.start + 3],
+            new[chunk.start + 4],
+            new[chunk.start + 5],
+            new[chunk.start + 6],
+            new[chunk.start + 7],
+        ]);
+        if old_samples.binary_search(&sample_hash(word)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn chunk_run_len(
+    old_chunks: &[Chunk],
+    new_chunks: &[Chunk],
+    old_index: usize,
+    new_index: usize,
+) -> usize {
+    let limit = ANCHOR_LOOKAHEAD_CHUNKS
+        .min(old_chunks.len() - old_index)
+        .min(new_chunks.len() - new_index);
+    let mut run = 0usize;
+    while run < limit {
+        let old_chunk = old_chunks[old_index + run];
+        let new_chunk = new_chunks[new_index + run];
+        if old_chunk.hash != new_chunk.hash || old_chunk.len() != new_chunk.len() {
+            break;
+        }
+        run += 1;
+    }
+    run
+}
+
+/// Match chunk runs monotonically between both sides.
+///
+/// Repeated chunk contents can occur many times in one side. Choosing the
+/// earliest occurrence blindly can jump to a distant partial chunk and discard
+/// most of a valid alignment, so a bounded candidate set near both the local
+/// diagonal and the proportional position is scored by consecutive
+/// hash/length agreement. Exact-diagonal candidates are preferred, isolated
+/// short runs far from the current alignment are rejected, and an ambiguous
+/// diagonal change is only accepted after a grace window so small edits stay
+/// inside exact gap diffs. Full chunk content is verified before every anchor
+/// is emitted; candidate and lookahead work is bounded linearly per chunk.
+pub(crate) fn match_chunks<T: Eq>(
+    old: &[T],
+    new: &[T],
+    old_chunks: &[Chunk],
+    new_chunks: &[Chunk],
+    alignment_grace: usize,
+) -> Vec<(usize, usize)> {
+    let mut old_map: ChunkMap =
+        ChunkMap::with_capacity_and_hasher(old_chunks.len(), BuildHasherDefault::default());
+    for (index, chunk) in old_chunks.iter().enumerate() {
+        old_map
+            .entry(chunk.hash)
+            .and_modify(|locations| locations.push(index))
+            .or_insert(ChunkLocations::One(index));
+    }
+
+    let mut anchors = Vec::new();
+    let mut old_cursor = 0usize;
+    let mut new_index = 0usize;
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut have_anchor = false;
+    let old_total = old.len();
+    let new_total = new.len().max(1);
+    let proportional = |start: usize| -> usize {
+        if old_total == new_total {
+            return start;
+        }
+        if let Some(product) = start.checked_mul(old_total) {
+            return product / new_total;
+        }
+        ((start as u128 * old_total as u128) / new_total as u128) as usize
+    };
+    while new_index < new_chunks.len() {
+        let new_chunk = new_chunks[new_index];
+        let Some(locations) = old_map.get(&new_chunk.hash) else {
+            new_index += 1;
+            continue;
+        };
+        let local = if have_anchor {
+            old_pos.saturating_add(new_chunk.start.saturating_sub(new_pos))
+        } else {
+            proportional(new_chunk.start)
+        };
+        let mut candidates = [usize::MAX; MAX_CANDIDATES_PER_CHUNK];
+        let mut count = 0usize;
+        let mut push_candidate = |index: usize| {
+            if index >= old_cursor
+                && count < MAX_CANDIDATES_PER_CHUNK
+                && !candidates[..count].contains(&index)
+            {
+                candidates[count] = index;
+                count += 1;
+            }
+        };
+        match locations {
+            ChunkLocations::One(index) => push_candidate(*index),
+            ChunkLocations::Two(first, second) => {
+                push_candidate(*first);
+                push_candidate(*second);
+            }
+            ChunkLocations::Many(indices) => {
+                let start = indices.partition_point(|&index| index < old_cursor);
+                if start >= indices.len() {
+                    new_index += 1;
+                    continue;
+                }
+                push_candidate(indices[start]);
+                let proportional_target = if have_anchor {
+                    proportional(new_chunk.start)
+                } else {
+                    local
+                };
+                for target in [local, proportional_target] {
+                    let relative =
+                        indices[start..].partition_point(|&index| old_chunks[index].start < target);
+                    let position = start + relative;
+                    if position < indices.len() {
+                        push_candidate(indices[position]);
+                    }
+                    if position > start {
+                        push_candidate(indices[position - 1]);
+                    }
+                }
+            }
+        }
+        let mut best_exact: Option<(usize, usize)> = None;
+        let mut best_alternate: Option<(usize, usize)> = None;
+        for &old_index in &candidates[..count] {
+            let old_chunk = old_chunks[old_index];
+            if old_chunk.len() != new_chunk.len()
+                || old[old_chunk.start..old_chunk.end] != new[new_chunk.start..new_chunk.end]
+            {
+                continue;
+            }
+            let distance = old_chunk.start.abs_diff(local);
+            let run = chunk_run_len(old_chunks, new_chunks, old_index, new_index);
+            if run < MIN_ANCHOR_RUN_CHUNKS && distance != 0 {
+                continue;
+            }
+            if distance > alignment_grace && run < ANCHOR_LOOKAHEAD_CHUNKS {
+                continue;
+            }
+            let slot = if distance == 0 {
+                &mut best_exact
+            } else {
+                &mut best_alternate
+            };
+            if slot.is_none_or(|(best_old, best_run)| {
+                run > best_run
+                    || (run == best_run
+                        && (distance < old_chunks[best_old].start.abs_diff(local)
+                            || (distance == old_chunks[best_old].start.abs_diff(local)
+                                && old_index < best_old)))
+            }) {
+                *slot = Some((old_index, run));
+            }
+        }
+        let chosen = if best_exact.is_some() {
+            best_exact
+        } else if have_anchor && new_chunk.start.saturating_sub(new_pos) <= alignment_grace {
+            None
+        } else {
+            best_alternate
+        };
+        let Some((old_index, run)) = chosen else {
+            new_index += 1;
+            continue;
+        };
+        let mut committed = 0usize;
+        for offset in 0..run {
+            let candidate_old = old_index + offset;
+            let candidate_new = new_index + offset;
+            let old_chunk = old_chunks[candidate_old];
+            let new_chunk = new_chunks[candidate_new];
+            if offset != 0
+                && (old_chunk.len() != new_chunk.len()
+                    || old[old_chunk.start..old_chunk.end] != new[new_chunk.start..new_chunk.end])
+            {
+                break;
+            }
+            anchors.push((candidate_old, candidate_new));
+            old_cursor = candidate_old + 1;
+            old_pos = old_chunk.end;
+            new_pos = new_chunk.end;
+            have_anchor = true;
+            committed += 1;
+        }
+        new_index += committed.max(1);
+    }
+    anchors
+}
+
 fn replace_gap(
     ops: &mut Vec<EditOp>,
     old: &[u8],
@@ -400,51 +867,26 @@ fn chunked_diff(
     let (old_chunks, new_chunks) = (split_chunks(old, params), split_chunks(new, params));
     stats.chunks += old_chunks.len().saturating_add(new_chunks.len());
 
-    let mut old_map: ChunkMap =
-        ChunkMap::with_capacity_and_hasher(old_chunks.len(), BuildHasherDefault::default());
-    for (index, chunk) in old_chunks.iter().enumerate() {
-        old_map
-            .entry(chunk.hash)
-            .and_modify(|locations| locations.push(index))
-            .or_insert(ChunkLocations::One(index));
-    }
-
-    // Match chunks monotonically by their content hash and verify the bytes so
-    // hash collisions can never corrupt the resulting edit script.
-    let mut anchors: Vec<(usize, usize)> = Vec::new();
-    let mut old_cursor = 0usize;
-    for (new_index, new_chunk) in new_chunks.iter().enumerate() {
-        let Some(locations) = old_map.get(&new_chunk.hash) else {
-            continue;
-        };
-        let new_slice = &new[new_chunk.start..new_chunk.end];
-        let matches = |old_index: usize| {
-            let old_chunk = old_chunks[old_index];
-            old_chunk.len() == new_chunk.len() && old[old_chunk.start..old_chunk.end] == *new_slice
-        };
-        match locations {
-            ChunkLocations::One(old_index) => {
-                if *old_index >= old_cursor && matches(*old_index) {
-                    anchors.push((*old_index, new_index));
-                    old_cursor = *old_index + 1;
-                }
-            }
-            ChunkLocations::Many(indices) => {
-                let start = indices.partition_point(|&index| index < old_cursor);
-                for &old_index in indices[start..].iter().take(MAX_CANDIDATES_PER_CHUNK) {
-                    if matches(old_index) {
-                        anchors.push((old_index, new_index));
-                        old_cursor = old_index + 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let anchors = match_chunks(old, new, &old_chunks, &new_chunks, params.max_bytes * 2);
     stats.anchors += anchors.len();
 
     if anchors.is_empty() {
-        replace_gap(ops, old, new, old_base, new_base, truncated);
+        if depth < MAX_CHUNK_DEPTH && likely_shared_bytes(&old_chunks, &new_chunks, old, new) {
+            chunked_diff(
+                old,
+                new,
+                old_base,
+                new_base,
+                exact,
+                config,
+                depth + 1,
+                ops,
+                truncated,
+                stats,
+            );
+        } else {
+            replace_gap(ops, old, new, old_base, new_base, truncated);
+        }
         return;
     }
 
@@ -569,6 +1011,34 @@ mod tests {
                     .map(|chunk| (chunk.start, chunk.end, chunk.hash))
                     .collect();
                 assert_eq!(fast, reference, "case={case} depth={depth} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_split_matches_sequential_reference_across_blocks() {
+        let mut state = 0x1319_8a2e_0370_7344u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [
+            511usize, 512, 65_535, 65_536, 65_537, 70_001, 131_073, 262_145,
+        ] {
+            let bytes: Vec<u8> = (0..len).map(|_| (next() >> 24) as u8).collect();
+            for depth in 0..=2 {
+                let params = chunk_params(depth);
+                let fast: Vec<(usize, usize, u64)> = split_chunks(&bytes, params)
+                    .into_iter()
+                    .map(|chunk| (chunk.start, chunk.end, chunk.hash))
+                    .collect();
+                let reference: Vec<(usize, usize, u64)> = split_chunks_reference(&bytes, params)
+                    .into_iter()
+                    .map(|chunk| (chunk.start, chunk.end, chunk.hash))
+                    .collect();
+                assert_eq!(fast, reference, "len={len} depth={depth}");
             }
         }
     }

@@ -686,3 +686,91 @@ fn auto_engine_random_chunked_reconstructs_losslessly() {
         assert_script_is_well_formed(&first.diff, &base, &new);
     }
 }
+
+#[test]
+fn auto_engine_chunked_recovers_edits_between_chunk_boundaries() {
+    let old = pseudo_random_bytes(24 * 1024, 0x6a09_e667_f3bc_c908);
+    let mut new = old.clone();
+    for index in (0..new.len()).step_by(65) {
+        new[index] ^= 0xff;
+    }
+    let changes = (0..new.len()).step_by(65).count();
+    let auto = auto_diff(&old, &new);
+    assert!(
+        matches!(
+            auto.strategy,
+            DiffStrategy::Chunked { anchors, .. } if anchors > 0
+        ),
+        "strategy={:?}",
+        auto.strategy
+    );
+    assert!(!auto.diff.truncated);
+    assert_script_is_well_formed(&auto.diff, &old, &new);
+    assert_eq!(auto.diff.edit_cost(), changes * 2);
+}
+
+#[test]
+fn auto_token_engine_chunked_periodic_preserves_minimal_edits() {
+    let old: Vec<u64> = (0..12_000).map(|index| (index % 7) as u64).collect();
+    let mut new = old.clone();
+    let mut changes = 0usize;
+    for index in (0..=11_000).step_by(1000) {
+        new[index] = 99;
+        changes += 1;
+    }
+    let engine = AutoDiffEngine::new().with_token_exact_work_budget(0);
+    let first = engine.diff_tokens(&old, &new);
+    let second = engine.diff_tokens(&old, &new);
+    assert_eq!(first, second);
+    assert!(
+        matches!(
+            first.strategy,
+            DiffStrategy::Chunked { anchors, .. } if anchors > 0
+        ),
+        "strategy={:?}",
+        first.strategy
+    );
+    assert!(!first.diff.truncated);
+    assert_token_script_is_well_formed(&first.diff, &old, &new);
+    assert_eq!(first.diff.edit_cost(), changes * 2);
+}
+
+#[test]
+fn auto_token_engine_chunked_recovers_dense_edits_and_constant_runs() {
+    let mut state = 0x243f_6a88_85a3_08d3u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let old: Vec<u64> = (0..6_000).map(|_| next()).collect();
+    let mut new = old.clone();
+    let mut changes = 0usize;
+    for index in (0..old.len()).step_by(17) {
+        new[index] = next();
+        changes += 1;
+    }
+    let engine = AutoDiffEngine::new().with_token_exact_work_budget(0);
+    let result = engine.diff_tokens(&old, &new);
+    assert!(
+        matches!(
+            result.strategy,
+            DiffStrategy::Chunked { anchors, .. } if anchors > 0
+        ),
+        "strategy={:?}",
+        result.strategy
+    );
+    assert!(!result.diff.truncated);
+    assert_token_script_is_well_formed(&result.diff, &old, &new);
+    assert_eq!(result.diff.edit_cost(), changes * 2);
+
+    let constant = vec![7u64; 5_000];
+    let mut changed = constant.clone();
+    changed.splice(2_000..2_000, (0..100u64).map(|index| 1_000 + index));
+    changed[500] = 99;
+    let result = engine.diff_tokens(&constant, &changed);
+    assert!(!result.diff.truncated);
+    assert_token_script_is_well_formed(&result.diff, &constant, &changed);
+    assert_eq!(result.diff.edit_cost(), 102);
+}

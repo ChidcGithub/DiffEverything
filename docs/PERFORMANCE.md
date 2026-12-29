@@ -7,6 +7,41 @@ the corpus generator, runner and allocation harness live outside the
 repository (`.private/bench/`) so the published tree stays small, and the
 commands below rebuild the same inputs.
 
+## 2.0.2 chunk greedy anchor and allocation pass (December 2026)
+
+Reworked `diff-engine`'s content-defined chunking after auditing its greedy
+anchor assignment and candidate allocation. Byte and token splitting now use
+bounded candidate storage, run-verified monotone anchor selection with diagonal
+consistency, and gated recursive descent on zero-anchor gaps. The baseline was
+recreated from commit `8ada4a0` and run through the same `diff-engine-bench`
+binary (`cargo run --release --locked -p diff-engine --bin diff-engine-bench`)
+on the same host:
+
+| Case | Before | After | Result |
+|---|---:|---:|---|
+| byte sparse 512 KiB (`auto`) | 526.44 us | 523.47 us | parity / 1.01x |
+| byte dense 64 KiB (`auto`) | 41.64 us | 45.10 us | +3.5 us after overlap gate (within run noise) |
+| token periodic 100k (exact budget off) | 2,455.21 us, edit=10,588, truncated | 999.73 us, edit=198, complete | 2.46x faster, minimal edits |
+| token sparse 100k (edits every 1k) | 3,317.25 us, edit=200 | 319.24 us, edit=200 | 10.39x faster |
+| token dense 100k (unrelated) | 2,661.04 us, edit=200,000 | 406.55 us, edit=200,000 | 6.55x faster |
+| token every-17 edits 100k | 3,862.18 us, edit=11,766 | 1,686.50 us, edit=11,766 | 2.29x faster |
+
+Completeness fixes verified separately: 64 KiB random bytes edited every 65
+bytes changed from `truncated=true`, edit cost 131,042 to `truncated=false`,
+exact edit cost 2,018 (`1,009` byte changes); repeated-token periodic inputs no
+longer emit a far-tail single-chunk anchor that discards the rest of the
+alignment; inserting 300 tokens into a 50k constant run plus one replacement
+now yields the exact edit cost 302; and dense edits finer than chunk boundaries
+are recovered through the zero-anchor recursion path.
+
+Allocation changes: the byte splitter uses its whole-input lane pass only up to
+1 MiB and switches to bounded 64 KiB blocks above that, so candidate memory no
+longer scales with input size; token splitting no longer builds a whole-input
+hash vector and uses fixed stack rings/deques for its fallback; duplicate
+chunk-hash locations use an inline two-location variant before spilling to a
+`Vec`; recursive descent only runs after a cheap chunk-prefix/token overlap
+probe (or for small slices), so unrelated dense inputs stop at depth zero.
+
 ## 2.0.2 embedded-data compression pass (December 2026)
 
 Recompressed the embedded grammar and helper assets without changing CLI

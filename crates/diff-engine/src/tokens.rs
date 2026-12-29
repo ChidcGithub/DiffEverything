@@ -1,95 +1,221 @@
+use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 
-use crate::chunked::{ChunkLocations, ChunkMap, FNV_OFFSET, FNV_PRIME, U64Hasher};
+use crate::chunked::{Chunk, FNV_OFFSET, FNV_PRIME, U64Hasher, match_chunks};
 use crate::myers::{MyersOutcome, myers_diff_limited};
 use crate::{AutoDiffEngine, AutoTokenDiff, DiffStrategy, MiddleOp, TokenDiff, TokenEditOp};
 
-const MAX_TOKEN_CANDIDATES: usize = 8;
 const MAX_TOKEN_DEPTH: usize = 2;
 
 #[derive(Debug, Clone, Copy)]
 struct TokenChunkParams {
+    window: usize,
     max_tokens: usize,
 }
 
 fn token_chunk_params(depth: usize) -> TokenChunkParams {
     match depth {
-        0 => TokenChunkParams { max_tokens: 64 },
-        1 => TokenChunkParams { max_tokens: 32 },
-        _ => TokenChunkParams { max_tokens: 16 },
+        0 => TokenChunkParams {
+            window: 16,
+            max_tokens: 64,
+        },
+        1 => TokenChunkParams {
+            window: 8,
+            max_tokens: 32,
+        },
+        _ => TokenChunkParams {
+            window: 4,
+            max_tokens: 16,
+        },
     }
-}
-
-#[inline]
-fn mix_token(token: u64) -> u64 {
-    let mut value = token.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
 }
 
 #[inline]
 fn hash_tokens(tokens: &[u64]) -> u64 {
     let mut hash = FNV_OFFSET ^ (tokens.len() as u64);
     for &token in tokens {
-        hash = (hash ^ mix_token(token)).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ token).wrapping_mul(FNV_PRIME);
     }
     hash
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TokenChunk {
+#[inline]
+fn rolling_step(gear: u8, token: u64) -> u8 {
+    (gear << 1).wrapping_add(token.wrapping_mul(0x9e37_79b9_7f4a_7c15) as u8)
+}
+
+struct TokenChunkBuilder<'a> {
+    tokens: &'a [u64],
+    params: TokenChunkParams,
+    chunks: Vec<Chunk>,
     start: usize,
-    end: usize,
-    hash: u64,
 }
 
-impl TokenChunk {
-    #[inline]
-    fn len(&self) -> usize {
-        self.end - self.start
-    }
-}
-
-fn rolling_token_hashes(tokens: &[u64]) -> Vec<u64> {
-    let mut hashes = Vec::with_capacity(tokens.len());
-    let mut hash = 0u64;
-    for &token in tokens {
-        hash = (hash << 1).wrapping_add(mix_token(token));
-        hashes.push(hash);
-    }
-    hashes
-}
-
-fn split_token_chunks(tokens: &[u64], params: TokenChunkParams) -> Vec<TokenChunk> {
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    let hashes = rolling_token_hashes(tokens);
-    let mut chunks = Vec::with_capacity(tokens.len() / 8 + 2);
-    let mut start = 0usize;
-    for index in 0..tokens.len() {
-        let is_local_minimum = index > 0
-            && hashes[index] < hashes[index - 1]
-            && (index + 1 == tokens.len() || hashes[index] <= hashes[index + 1]);
-        let end = index + 1;
-        if is_local_minimum || end - start >= params.max_tokens {
-            chunks.push(TokenChunk {
-                start,
-                end,
-                hash: hash_tokens(&tokens[start..end]),
-            });
-            start = end;
+impl<'a> TokenChunkBuilder<'a> {
+    fn new(tokens: &'a [u64], params: TokenChunkParams) -> Self {
+        let capacity = tokens.len() / (params.window * 2 + 1) + 4;
+        Self {
+            tokens,
+            params,
+            chunks: Vec::with_capacity(capacity),
+            start: 0,
         }
     }
-    if start < tokens.len() {
-        chunks.push(TokenChunk {
+
+    #[inline]
+    fn emit(&mut self, end: usize) {
+        let start = self.start;
+        self.chunks.push(Chunk {
             start,
-            end: tokens.len(),
-            hash: hash_tokens(&tokens[start..]),
+            end,
+            hash: hash_tokens(&self.tokens[start..end]),
         });
+        self.start = end;
     }
-    chunks
+
+    #[inline]
+    fn candidate(&mut self, position: usize) {
+        let len = self.tokens.len();
+        let max_tokens = self.params.max_tokens;
+        loop {
+            if self.start >= len {
+                return;
+            }
+            let max_end = (self.start + max_tokens).min(len);
+            if position > max_end {
+                self.emit(max_end);
+                continue;
+            }
+            if position > self.start {
+                self.emit(position);
+            }
+            return;
+        }
+    }
+
+    fn finish(mut self) -> Vec<Chunk> {
+        let len = self.tokens.len();
+        let max_tokens = self.params.max_tokens;
+        while self.start < len {
+            let end = (self.start + max_tokens).min(len);
+            self.emit(end);
+        }
+        self.chunks
+    }
+}
+
+fn split_token_chunks_with_mask(
+    tokens: &[u64],
+    params: TokenChunkParams,
+    mask: u8,
+) -> (Vec<Chunk>, usize) {
+    let mut builder = TokenChunkBuilder::new(tokens, params);
+    let mut rolling = 0u8;
+    let mut count = 0usize;
+    for (index, &token) in tokens.iter().enumerate() {
+        rolling = rolling_step(rolling, token);
+        if (rolling & mask) == 0 {
+            count += 1;
+            builder.candidate(index + 1);
+        }
+    }
+    (builder.finish(), count)
+}
+
+fn split_token_chunks_local_min(tokens: &[u64], params: TokenChunkParams) -> Vec<Chunk> {
+    const MAX_TOKEN_WINDOW: usize = 16;
+    const RING_CAP: usize = MAX_TOKEN_WINDOW * 4;
+    const RING_MASK: usize = RING_CAP - 1;
+    let window = params.window;
+    let window_len = window * 2 + 1;
+    let mut builder = TokenChunkBuilder::new(tokens, params);
+    let mut hash_ring = [0u8; RING_CAP];
+    let mut deque_indices = [0usize; RING_CAP];
+    let mut deque_hashes = [0u8; RING_CAP];
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    let mut rolling = 0u8;
+    for (index, &token) in tokens.iter().enumerate() {
+        rolling = rolling_step(rolling, token);
+        hash_ring[index & RING_MASK] = rolling;
+        let oldest = index.saturating_sub(window_len - 1);
+        while head < tail && deque_indices[head & RING_MASK] < oldest {
+            head += 1;
+        }
+        while tail > head && deque_hashes[(tail - 1) & RING_MASK] > rolling {
+            tail -= 1;
+        }
+        deque_indices[tail & RING_MASK] = index;
+        deque_hashes[tail & RING_MASK] = rolling;
+        tail += 1;
+        if index < window * 2 {
+            continue;
+        }
+        let candidate_index = index - window;
+        let candidate_hash = hash_ring[candidate_index & RING_MASK];
+        let previous_hash = hash_ring[(candidate_index - 1) & RING_MASK];
+        if deque_hashes[head & RING_MASK] == candidate_hash && candidate_hash < previous_hash {
+            builder.candidate(candidate_index + 1);
+        }
+    }
+    builder.finish()
+}
+
+fn acceptable_token_mask(len: usize, params: TokenChunkParams, count: usize) -> bool {
+    let min_candidates = len / (params.max_tokens * 4).max(1) + 1;
+    count >= min_candidates && !(len >= 8 && count > len / 4)
+}
+
+/// Split both token sides with the same candidate mode.
+///
+/// The fast path checks low bits of a short-window (8-token) gear stream,
+/// choosing the sparsest mask that produces enough boundaries on both sides.
+/// Repetitive or constant streams that defeat every mask fall back to a
+/// fixed-size sliding-window local-minimum scan; keeping the same mode on both
+/// sides is required for content-defined boundaries to resynchronise.
+fn split_token_chunks_pair(
+    old: &[u64],
+    new: &[u64],
+    params: TokenChunkParams,
+) -> (Vec<Chunk>, Vec<Chunk>) {
+    for mask in [0x1f, 0x0f, 0x07, 0x03, 0x01] {
+        let (old_chunks, old_count) = if old.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            split_token_chunks_with_mask(old, params, mask)
+        };
+        let (new_chunks, new_count) = if new.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            split_token_chunks_with_mask(new, params, mask)
+        };
+        if acceptable_token_mask(old.len(), params, old_count)
+            && acceptable_token_mask(new.len(), params, new_count)
+        {
+            return (old_chunks, new_chunks);
+        }
+    }
+    (
+        split_token_chunks_local_min(old, params),
+        split_token_chunks_local_min(new, params),
+    )
+}
+
+fn likely_shared_tokens(old: &[u64], new: &[u64]) -> bool {
+    if old.is_empty() || new.is_empty() {
+        return true;
+    }
+    let sample_count = old.len().min(2048);
+    let step = old.len().div_ceil(sample_count).max(1);
+    let mut samples: HashSet<u64, BuildHasherDefault<U64Hasher>> =
+        HashSet::with_capacity_and_hasher(sample_count, BuildHasherDefault::default());
+    for token in old.iter().step_by(step) {
+        samples.insert(*token);
+    }
+    if samples.is_empty() {
+        return true;
+    }
+    new.iter().any(|token| samples.contains(token))
 }
 
 #[inline]
@@ -390,55 +516,34 @@ fn chunked_diff(
     stats: &mut TokenChunkStats,
 ) {
     let params = token_chunk_params(depth);
-    let old_chunks = split_token_chunks(old, params);
-    let new_chunks = split_token_chunks(new, params);
+    let (old_chunks, new_chunks) = split_token_chunks_pair(old, new, params);
     stats.chunks += old_chunks.len().saturating_add(new_chunks.len());
 
-    let mut old_map: ChunkMap = ChunkMap::with_capacity_and_hasher(
-        old_chunks.len(),
-        BuildHasherDefault::<U64Hasher>::default(),
+    let anchors = match_chunks(
+        old,
+        new,
+        &old_chunks,
+        &new_chunks,
+        params.max_tokens * 2 + 64,
     );
-    for (index, chunk) in old_chunks.iter().enumerate() {
-        old_map
-            .entry(chunk.hash)
-            .and_modify(|locations| locations.push(index))
-            .or_insert(ChunkLocations::One(index));
-    }
-
-    let mut anchors: Vec<(usize, usize)> = Vec::new();
-    let mut old_cursor = 0usize;
-    for (new_index, new_chunk) in new_chunks.iter().enumerate() {
-        let Some(locations) = old_map.get(&new_chunk.hash) else {
-            continue;
-        };
-        let new_slice = &new[new_chunk.start..new_chunk.end];
-        let matches = |old_index: usize| {
-            let old_chunk = old_chunks[old_index];
-            old_chunk.len() == new_chunk.len() && old[old_chunk.start..old_chunk.end] == *new_slice
-        };
-        match locations {
-            ChunkLocations::One(old_index) => {
-                if *old_index >= old_cursor && matches(*old_index) {
-                    anchors.push((*old_index, new_index));
-                    old_cursor = *old_index + 1;
-                }
-            }
-            ChunkLocations::Many(indices) => {
-                let start = indices.partition_point(|&index| index < old_cursor);
-                for &old_index in indices[start..].iter().take(MAX_TOKEN_CANDIDATES) {
-                    if matches(old_index) {
-                        anchors.push((old_index, new_index));
-                        old_cursor = old_index + 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
     stats.anchors += anchors.len();
 
     if anchors.is_empty() {
-        replace_gap(ops, old, new, old_base, new_base, truncated);
+        if depth < MAX_TOKEN_DEPTH && likely_shared_tokens(old, new) {
+            chunked_diff(
+                old,
+                new,
+                old_base,
+                new_base,
+                config,
+                depth + 1,
+                ops,
+                truncated,
+                stats,
+            );
+        } else {
+            replace_gap(ops, old, new, old_base, new_base, truncated);
+        }
         return;
     }
 

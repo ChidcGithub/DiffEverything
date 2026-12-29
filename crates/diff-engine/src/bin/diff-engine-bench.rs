@@ -42,6 +42,18 @@ fn pseudo_random(length: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+fn pseudo_random_tokens(length: usize, seed: u64) -> Vec<u64> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(length);
+    for _ in 0..length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(state);
+    }
+    out
+}
+
 fn main() {
     let text_64: Vec<u8> = (0..64).map(|index| (index as u8).wrapping_mul(7)).collect();
     let mut text_64_changed = text_64.clone();
@@ -168,4 +180,42 @@ fn main() {
         dense_auto / 1e3,
         dense_exact / dense_auto.max(1.0)
     );
+
+    let token_engine = AutoDiffEngine::new().with_token_exact_work_budget(0);
+    let periodic_old: Vec<u64> = (0..100_000).map(|index| (index % 7) as u64).collect();
+    let mut periodic_new = periodic_old.clone();
+    for index in (0..99_000).step_by(1_000) {
+        periodic_new[index] = 99;
+    }
+    let token_old = pseudo_random_tokens(100_000, 0x1234_5678_9abc_def0);
+    let mut token_sparse = token_old.clone();
+    for (index, slot) in token_sparse.iter_mut().enumerate() {
+        if index % 1_000 == 0 {
+            *slot ^= 0x5a5a_5a5a_5a5a_5a5a;
+        }
+    }
+    let mut token_dense_edits = token_old.clone();
+    for (index, slot) in token_dense_edits.iter_mut().enumerate() {
+        if index % 17 == 0 {
+            *slot ^= 0x5a5a_5a5a_5a5a_5a5a;
+        }
+    }
+    let token_dense_new = pseudo_random_tokens(100_000, 0xfeed_face_cafe_babe);
+    let token_cases: Vec<(&str, &[u64], &[u64])> = vec![
+        ("periodic 100k tokens", &periodic_old, &periodic_new),
+        ("sparse   100k tokens", &token_old, &token_sparse),
+        ("dense    100k tokens", &token_old, &token_dense_new),
+        ("every-17 100k tokens", &token_old, &token_dense_edits),
+    ];
+    println!("\ntoken chunked dispatch (exact work budget disabled)");
+    for (name, old, new) in token_cases {
+        let us = measure(|| token_engine.diff_tokens(black_box(old), black_box(new)));
+        let result = token_engine.diff_tokens(old, new);
+        println!(
+            "{name:<22} {:>10.2} us  edit={:<6} {:?}",
+            us / 1e3,
+            result.diff.edit_cost(),
+            result.strategy
+        );
+    }
 }
