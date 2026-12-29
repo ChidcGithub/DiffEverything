@@ -7,6 +7,7 @@ use crate::model::{
 };
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -3130,15 +3131,17 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
     let mut page_geometry = Vec::new();
     let mut page_numbers = Vec::new();
 
-    for (page_number, page_id) in page_map {
-        page_numbers.push(page_number);
-
+    struct ExtractedPdfPage {
+        page_number: u32,
+        text: String,
+        blocks: Vec<ParsedBlock>,
+        geometry: PdfPageGeometry,
+    }
+    let page_entries: Vec<(u32, lopdf::ObjectId)> = page_map.into_iter().collect();
+    let extract_page = |&(page_number, page_id): &(u32, lopdf::ObjectId)| {
         // One decoded content-stream pass derives both the page text layer and
         // the positioned text blocks, including font decoding and Form XObjects.
         let extraction = PdfPageWalker::extract(&document, page_number, page_id);
-        pages.push(normalize_text(extraction.text));
-        blocks.extend(extraction.blocks);
-
         let mut geometry = PdfPageGeometry::default();
         let media_box = pdf_page_box(&document, page_id, b"MediaBox")
             .or_else(|| pdf_page_box(&document, page_id, b"CropBox"));
@@ -3159,12 +3162,35 @@ fn parse_pdf(bytes: &[u8]) -> std::result::Result<PdfParsed, String> {
         if rotation != 0 {
             geometry.rotation = Some(rotation.to_string());
         }
+        ExtractedPdfPage {
+            page_number,
+            text: normalize_text(extraction.text),
+            blocks: extraction.blocks,
+            geometry,
+        }
+    };
+    let page_results: Vec<ExtractedPdfPage> = if crate::parallel::enabled() {
+        crate::parallel::run(|| {
+            page_entries
+                .par_iter()
+                .map(extract_page)
+                .collect::<Vec<_>>()
+        })
+    } else {
+        page_entries.iter().map(extract_page).collect()
+    };
+
+    for page in page_results {
+        let page_number = page.page_number;
+        page_numbers.push(page_number);
+        pages.push(page.text);
+        blocks.extend(page.blocks);
         for key in ["crop-box", "rotation", "size"] {
-            if let Some(value) = geometry.get(key) {
+            if let Some(value) = page.geometry.get(key) {
                 metadata.insert(format!("page[{page_number}]/{key}"), value.to_string());
             }
         }
-        page_geometry.push(geometry);
+        page_geometry.push(page.geometry);
     }
 
     if page_numbers.is_empty() {

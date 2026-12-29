@@ -39,8 +39,14 @@ pub fn compare_workbooks_with_budget(
         } else {
             None
         };
-        let (book, input_truncated) =
-            read_workbook(bytes, max_cells, meta.as_ref(), compare_formulas)?;
+        let (book, input_truncated) = if format == "xlsx"
+            && let (Some(package), Some(metadata)) = (package.as_ref(), meta.as_ref())
+            && let Some(result) = read_xlsx_workbook_fast(package, metadata, max_cells)
+        {
+            result
+        } else {
+            read_workbook(bytes, max_cells, meta.as_ref(), compare_formulas)?
+        };
         Ok((book, meta, input_truncated))
     };
     let (left_side, right_side) = crate::parallel::join(|| parse_side(left), || parse_side(right));
@@ -852,10 +858,28 @@ struct SheetMeta {
     conditional_formats: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone)]
+struct XlsxSheetPart {
+    name: String,
+    part: String,
+    hidden: bool,
+}
+
 #[derive(Debug, Default)]
 struct XlsxMetadata {
     defined_names: BTreeMap<String, String>,
     sheets: BTreeMap<String, SheetMeta>,
+    sheet_order: Vec<XlsxSheetPart>,
+    /// True when the metadata scan saw every workbook sheet in order with a
+    /// resolvable part and a recognized visibility state.
+    fast_path_ok: bool,
+}
+
+struct SheetRef {
+    name: String,
+    relationship: String,
+    hidden: bool,
+    state_valid: bool,
 }
 
 struct ParsedDefinedName {
@@ -864,15 +888,36 @@ struct ParsedDefinedName {
     value: String,
 }
 
-fn record_sheet_ref(
-    event: &quick_xml::events::BytesStart<'_>,
-    sheet_refs: &mut Vec<(String, String)>,
-) {
+fn record_sheet_ref(event: &quick_xml::events::BytesStart<'_>, sheet_refs: &mut Vec<SheetRef>) {
     let name = attribute_value(event, "name").unwrap_or_default();
     let relationship = attribute_value(event, "id").unwrap_or_default();
     if !name.is_empty() && !relationship.is_empty() {
-        sheet_refs.push((name, relationship));
+        let state = attribute_value_strict(event, "state");
+        let (hidden, state_valid) = match state.as_deref() {
+            None | Some("visible") => (false, true),
+            Some("hidden") | Some("veryHidden") => (true, true),
+            Some(_) => (false, false),
+        };
+        sheet_refs.push(SheetRef {
+            name,
+            relationship,
+            hidden,
+            state_valid,
+        });
     }
+}
+
+fn attribute_value_strict(event: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    for attribute in event.attributes().with_checks(false).flatten() {
+        let attribute_key: &str = attribute.key.as_ref();
+        if attribute_key == key {
+            return attribute
+                .normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|value| value.into_owned());
+        }
+    }
+    None
 }
 
 fn xml_reference_text(reference: &quick_xml::events::BytesRef<'_>) -> String {
@@ -892,7 +937,8 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
     }
     let workbook_xml = package.read_text("xl/workbook.xml")?;
     let mut metadata = XlsxMetadata::default();
-    let mut sheet_refs: Vec<(String, String)> = Vec::new();
+    let mut sheet_refs: Vec<SheetRef> = Vec::new();
+    let mut sheet_element_count = 0usize;
     let mut parsed_defined_names: Vec<ParsedDefinedName> = Vec::new();
     let mut reader = XmlReader::from_str(&workbook_xml);
     reader.config_mut().trim_text(false);
@@ -900,7 +946,10 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => match event.local_name().as_ref() {
-                "sheet" => record_sheet_ref(&event, &mut sheet_refs),
+                "sheet" => {
+                    sheet_element_count += 1;
+                    record_sheet_ref(&event, &mut sheet_refs);
+                }
                 "definedName" => {
                     if let Some(name) = attribute_value(&event, "name") {
                         current_defined_name = Some(ParsedDefinedName {
@@ -914,7 +963,10 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
                 _ => {}
             },
             Ok(Event::Empty(event)) => match event.local_name().as_ref() {
-                "sheet" => record_sheet_ref(&event, &mut sheet_refs),
+                "sheet" => {
+                    sheet_element_count += 1;
+                    record_sheet_ref(&event, &mut sheet_refs);
+                }
                 "definedName" => {
                     if let Some(name) = attribute_value(&event, "name") {
                         parsed_defined_names.push(ParsedDefinedName {
@@ -962,7 +1014,7 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
     for parsed in parsed_defined_names {
         let key = match parsed.local_sheet_id {
             Some(index) => match sheet_refs.get(index as usize) {
-                Some((sheet_name, _)) => format!("{sheet_name}!{}", parsed.name),
+                Some(sheet) => format!("{}!{}", sheet.name, parsed.name),
                 None => format!("{}!{}", parsed.name, index),
             },
             None => parsed.name,
@@ -997,7 +1049,18 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
     }
 
     let dxfs = read_dxfs(package);
-    for (sheet_name, relationship) in sheet_refs {
+    let raw_sheet_count = sheet_refs.len();
+    let mut fast_sheet_state_valid = true;
+    for sheet_ref in sheet_refs {
+        let SheetRef {
+            name: sheet_name,
+            relationship,
+            hidden,
+            state_valid,
+        } = sheet_ref;
+        if !state_valid {
+            fast_sheet_state_valid = false;
+        }
         let Some(part) = rels.get(&relationship) else {
             continue;
         };
@@ -1032,9 +1095,10 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
                             }
                         }
                         "row" => {
-                            if let Some(r) = attribute_value(&event, "r")
-                                && xml_bool_attribute(&event, "hidden")
-                                && let Ok(row) = r.trim().parse::<u32>()
+                            if xml_bool_attribute(&event, "hidden")
+                                && let Some(Some(row)) = attribute_text(&event, "r", |value| {
+                                    value.trim().parse::<u32>().ok()
+                                })
                                 && row >= 1
                             {
                                 sheet.hidden_rows.insert(row);
@@ -1091,8 +1155,18 @@ fn read_xlsx_metadata(package: &Package<'_>) -> std::result::Result<XlsxMetadata
         if min_row != u32::MAX {
             sheet.used_range = Some((min_row, max_row, min_column, max_column));
         }
-        metadata.sheets.insert(sheet_name, sheet);
+        metadata.sheets.insert(sheet_name.clone(), sheet);
+        metadata.sheet_order.push(XlsxSheetPart {
+            name: sheet_name,
+            part: part.clone(),
+            hidden,
+        });
     }
+    metadata.fast_path_ok = raw_sheet_count > 0
+        && sheet_element_count == raw_sheet_count
+        && metadata.sheet_order.len() == raw_sheet_count
+        && metadata.sheets.len() == raw_sheet_count
+        && fast_sheet_state_valid;
     Ok(metadata)
 }
 
@@ -1172,6 +1246,9 @@ fn dxf_token(local: &str, event: &quick_xml::events::BytesStart<'_>) -> String {
 }
 
 fn read_conditional_formats(xml: &str, dxfs: &[String]) -> BTreeSet<String> {
+    if !xml.contains("conditionalFormatting") {
+        return BTreeSet::new();
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum TextTarget {
         Formula,
@@ -1731,6 +1808,483 @@ impl Workbook {
             .iter()
             .find_map(|(sheet_name, sheet)| (sheet_name == name).then_some(sheet))
     }
+}
+
+#[derive(Default)]
+struct FastStringTable {
+    text: String,
+    spans: Vec<Option<(usize, usize)>>,
+}
+
+impl FastStringTable {
+    fn get(&self, index: usize) -> Option<&str> {
+        let span = self.spans.get(index)?;
+        Some(match span {
+            Some((start, end)) => self.text.get(*start..*end).unwrap_or(""),
+            None => "",
+        })
+    }
+}
+
+struct FastCell {
+    row: u32,
+    col: u32,
+    span: Option<(usize, usize)>,
+}
+
+fn parse_row_number(value: &str) -> Option<u32> {
+    let row = value.parse::<u32>().ok()?;
+    row.checked_sub(1)
+}
+
+fn read_fast_v_element(reader: &mut XmlReader<&[u8]>, output: &mut String) -> Option<()> {
+    loop {
+        match reader.read_event() {
+            Ok(Event::Text(event)) => {
+                output.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+            }
+            Ok(Event::End(event)) if event.local_name().as_ref() == "v" => return Some(()),
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(_) => return None,
+        }
+    }
+}
+
+/// Parses an inline string, shared-string item, or other OOXML rich-text
+/// element until `closing`, matching calamine's per-`<t>` whitespace handling.
+fn read_fast_xml_string(
+    reader: &mut XmlReader<&[u8]>,
+    closing: &str,
+    output: &mut String,
+    t_scratch: &mut String,
+) -> Option<()> {
+    let mut in_phonetic = false;
+    let mut in_t = false;
+    let mut preserve_space = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => match event.local_name().as_ref() {
+                "rPh" => in_phonetic = true,
+                "t" if !in_phonetic => {
+                    if in_t {
+                        return None;
+                    }
+                    in_t = true;
+                    preserve_space = attribute_text(&event, "space", |value| value == "preserve")
+                        .unwrap_or(false);
+                    t_scratch.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(_)) => {}
+            Ok(Event::End(event)) => {
+                let local = event.local_name();
+                let name = local.as_ref();
+                if name == closing {
+                    if in_t || in_phonetic {
+                        return None;
+                    }
+                    return Some(());
+                }
+                match name {
+                    "t" if in_t => {
+                        in_t = false;
+                        let value = if preserve_space {
+                            t_scratch.as_str()
+                        } else {
+                            t_scratch.trim_matches([' ', '\t', '\r', '\n'])
+                        };
+                        output.push_str(value);
+                    }
+                    "rPh" => in_phonetic = false,
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(event)) => {
+                if in_t {
+                    t_scratch.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                }
+            }
+            Ok(Event::CData(event)) => {
+                if in_t {
+                    t_scratch.push_str(&event.xml_content(XmlVersion::Implicit1_0));
+                }
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if in_t {
+                    t_scratch.push_str(&xml_reference_text(&event));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn parse_shared_strings_xml(xml: &str) -> Option<FastStringTable> {
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut table = FastStringTable::default();
+    let mut scratch = String::new();
+    let mut t_scratch = String::new();
+    let mut seen_root = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local = event.local_name();
+                let name = local.as_ref();
+                if !seen_root {
+                    if name != "sst" {
+                        return None;
+                    }
+                    seen_root = true;
+                } else if name == "si" {
+                    scratch.clear();
+                    read_fast_xml_string(&mut reader, "si", &mut scratch, &mut t_scratch)?;
+                    let start = table.text.len();
+                    if scratch.is_empty() {
+                        table.spans.push(None);
+                    } else {
+                        table.text.push_str(&scratch);
+                        table.spans.push(Some((start, table.text.len())));
+                    }
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local = event.local_name();
+                let name = local.as_ref();
+                if !seen_root {
+                    if name != "sst" {
+                        return None;
+                    }
+                    seen_root = true;
+                } else if name == "si" {
+                    return None;
+                }
+            }
+            Ok(Event::Eof) => {
+                if !seen_root {
+                    return None;
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(table)
+}
+
+fn parse_xlsx_sheet_xml(
+    xml: &str,
+    shared: &FastStringTable,
+    safety_limit: u64,
+) -> Option<(u32, u32, CellGrid)> {
+    #[derive(Clone, Copy)]
+    enum CellType {
+        Numeric,
+        Shared,
+        InlineStr,
+        Bool,
+        Unsupported,
+    }
+    enum CellValue {
+        Empty,
+        Number(f64),
+        Bool(bool),
+        Shared(usize),
+        String,
+    }
+
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut root_seen = false;
+    let mut sheet_data_seen = false;
+    let mut row_index = 0u32;
+    let mut col_index = 0u32;
+    let mut arena = String::new();
+    let mut cells: Vec<FastCell> = Vec::new();
+    let mut value_scratch = String::new();
+    let mut v_scratch = String::new();
+    let mut t_scratch = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let local = event.local_name();
+                let name = local.as_ref();
+                if !root_seen {
+                    if name != "worksheet" {
+                        return None;
+                    }
+                    root_seen = true;
+                    continue;
+                }
+                if !sheet_data_seen {
+                    if name == "sheetData" {
+                        sheet_data_seen = true;
+                    }
+                    continue;
+                }
+                match name {
+                    "row" => match attribute_text(&event, "r", parse_row_number) {
+                        None => {}
+                        Some(Some(row)) => row_index = row,
+                        Some(None) => return None,
+                    },
+                    "c" => {
+                        if attribute_text(&event, "s", |_| ()).is_some() {
+                            return None;
+                        }
+                        let cell_type = match attribute_text(&event, "t", |value| match value {
+                            "n" => CellType::Numeric,
+                            "s" => CellType::Shared,
+                            "inlineStr" => CellType::InlineStr,
+                            "b" => CellType::Bool,
+                            _ => CellType::Unsupported,
+                        }) {
+                            None => CellType::Numeric,
+                            Some(CellType::Unsupported) => return None,
+                            Some(cell_type) => cell_type,
+                        };
+                        let position = match attribute_text(&event, "r", parse_cell_reference) {
+                            None => (row_index, col_index),
+                            Some(Some(position)) => {
+                                col_index = position.1;
+                                position
+                            }
+                            Some(None) => return None,
+                        };
+                        let mut pending = CellValue::Empty;
+                        loop {
+                            match reader.read_event() {
+                                Ok(Event::Start(child)) => match child.local_name().as_ref() {
+                                    "f" => return None,
+                                    "v" => {
+                                        v_scratch.clear();
+                                        read_fast_v_element(&mut reader, &mut v_scratch)?;
+                                        pending = match cell_type {
+                                            CellType::Numeric => {
+                                                if v_scratch.is_empty() {
+                                                    CellValue::Empty
+                                                } else {
+                                                    let value = v_scratch.parse::<f64>().ok()?;
+                                                    CellValue::Number(value)
+                                                }
+                                            }
+                                            CellType::Shared => {
+                                                if v_scratch.is_empty() {
+                                                    CellValue::Empty
+                                                } else {
+                                                    let index = v_scratch.parse::<usize>().ok()?;
+                                                    CellValue::Shared(index)
+                                                }
+                                            }
+                                            CellType::Bool => {
+                                                let trimmed = v_scratch.trim();
+                                                if trimmed.is_empty() {
+                                                    CellValue::Empty
+                                                } else if trimmed == "0"
+                                                    || trimmed.eq_ignore_ascii_case("false")
+                                                {
+                                                    CellValue::Bool(false)
+                                                } else if trimmed == "1"
+                                                    || trimmed.eq_ignore_ascii_case("true")
+                                                {
+                                                    CellValue::Bool(true)
+                                                } else {
+                                                    return None;
+                                                }
+                                            }
+                                            CellType::InlineStr => CellValue::Empty,
+                                            CellType::Unsupported => return None,
+                                        };
+                                    }
+                                    "is" => {
+                                        value_scratch.clear();
+                                        read_fast_xml_string(
+                                            &mut reader,
+                                            "is",
+                                            &mut value_scratch,
+                                            &mut t_scratch,
+                                        )?;
+                                        pending = CellValue::String;
+                                    }
+                                    _ => return None,
+                                },
+                                Ok(Event::Empty(child)) => {
+                                    if child.local_name().as_ref() == "f" {
+                                        return None;
+                                    }
+                                }
+                                Ok(Event::End(end)) => {
+                                    if end.local_name().as_ref() == "c" {
+                                        break;
+                                    }
+                                }
+                                Ok(Event::Eof) | Err(_) => return None,
+                                Ok(_) => {}
+                            }
+                        }
+                        let (present, span) = match pending {
+                            CellValue::Empty => (false, None),
+                            CellValue::Number(value) => {
+                                let start = arena.len();
+                                use std::fmt::Write as _;
+                                if value.fract() == 0.0 {
+                                    let _ = write!(&mut arena, "{value:.0}");
+                                } else {
+                                    let _ = write!(&mut arena, "{value}");
+                                }
+                                (true, (arena.len() > start).then_some((start, arena.len())))
+                            }
+                            CellValue::Bool(value) => {
+                                let start = arena.len();
+                                use std::fmt::Write as _;
+                                let _ = write!(&mut arena, "{value}");
+                                (true, (arena.len() > start).then_some((start, arena.len())))
+                            }
+                            CellValue::Shared(index) => {
+                                let text = shared.get(index)?;
+                                let start = arena.len();
+                                arena.push_str(text);
+                                (true, (arena.len() > start).then_some((start, arena.len())))
+                            }
+                            CellValue::String => {
+                                let start = arena.len();
+                                arena.push_str(&value_scratch);
+                                (true, (arena.len() > start).then_some((start, arena.len())))
+                            }
+                        };
+                        if present {
+                            cells.push(FastCell {
+                                row: position.0,
+                                col: position.1,
+                                span,
+                            });
+                        }
+                        col_index = col_index.checked_add(1)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let local = event.local_name();
+                let name = local.as_ref();
+                if !root_seen && name != "worksheet" {
+                    return None;
+                }
+            }
+            Ok(Event::End(event)) => {
+                if sheet_data_seen {
+                    match event.local_name().as_ref() {
+                        "row" => {
+                            row_index = row_index.checked_add(1)?;
+                            col_index = 0;
+                        }
+                        "sheetData" => break,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Eof) => return None,
+            Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+    if !root_seen || !sheet_data_seen {
+        return None;
+    }
+    if cells.is_empty() {
+        return Some((0, 0, CellGrid::default()));
+    }
+    let mut min_row = u32::MAX;
+    let mut max_row = 0u32;
+    let mut min_col = u32::MAX;
+    let mut max_col = 0u32;
+    for cell in &cells {
+        min_row = min_row.min(cell.row);
+        max_row = max_row.max(cell.row);
+        min_col = min_col.min(cell.col);
+        max_col = max_col.max(cell.col);
+    }
+    let rows = max_row.checked_sub(min_row)?.checked_add(1)?;
+    let columns = max_col.checked_sub(min_col)?.checked_add(1)?;
+    let dense_len = u64::from(rows).checked_mul(u64::from(columns))?;
+    if dense_len > safety_limit {
+        return None;
+    }
+    let dense_len = usize::try_from(dense_len).ok()?;
+    let mut spans = vec![None; dense_len];
+    let column_count = columns as usize;
+    for cell in cells {
+        let row = (cell.row - min_row) as usize;
+        let col = (cell.col - min_col) as usize;
+        let index = row.checked_mul(column_count)?.checked_add(col)?;
+        if let Some(slot) = spans.get_mut(index) {
+            *slot = cell.span;
+        }
+    }
+    Some((rows, columns, CellGrid { spans, text: arena }))
+}
+
+fn read_xlsx_workbook_fast(
+    package: &Package<'_>,
+    metadata: &XlsxMetadata,
+    max_cells: usize,
+) -> Option<(Workbook, bool)> {
+    if !metadata.fast_path_ok {
+        return None;
+    }
+    let shared = if package.contains("xl/sharedStrings.xml") {
+        let xml = package.read_text_unbudgeted("xl/sharedStrings.xml").ok()?;
+        parse_shared_strings_xml(&xml)?
+    } else {
+        FastStringTable::default()
+    };
+    let safety_limit =
+        u64::try_from(max_cells.saturating_mul(64).max(1_000_000)).unwrap_or(u64::MAX);
+    let mut sheets = Vec::with_capacity(metadata.sheet_order.len());
+    let mut input_truncated = false;
+    for part in &metadata.sheet_order {
+        let oversized_range = metadata
+            .sheets
+            .get(&part.name)
+            .and_then(|sheet| sheet.used_range)
+            .map(|(min_row, max_row, min_column, max_column)| {
+                let rows = u64::from(max_row - min_row) + 1;
+                let columns = u64::from(max_column - min_column) + 1;
+                rows.saturating_mul(columns) > safety_limit
+            })
+            .unwrap_or(false);
+        if oversized_range {
+            input_truncated = true;
+            sheets.push((
+                part.name.clone(),
+                Sheet {
+                    rows: 0,
+                    columns: 0,
+                    cells: CellGrid::default(),
+                    formulas: Vec::new(),
+                    hidden: part.hidden,
+                },
+            ));
+            continue;
+        }
+        let xml = package.read_text_unbudgeted(&part.part).ok()?;
+        let (rows, columns, cells) = parse_xlsx_sheet_xml(&xml, &shared, safety_limit)?;
+        sheets.push((
+            part.name.clone(),
+            Sheet {
+                rows,
+                columns,
+                cells,
+                formulas: Vec::new(),
+                hidden: part.hidden,
+            },
+        ));
+    }
+    Some((Workbook { sheets }, input_truncated))
 }
 
 fn read_workbook(

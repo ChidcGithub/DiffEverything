@@ -166,6 +166,14 @@ impl<'a> Package<'a> {
     }
 
     pub(crate) fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+        self.read_internal(name, true)
+    }
+
+    fn read_internal(
+        &self,
+        name: &str,
+        charge_budget: bool,
+    ) -> std::result::Result<Vec<u8>, String> {
         let raw = self.raw_entry(name);
         let declared = if let Some(meta) = raw {
             meta.declared
@@ -186,19 +194,24 @@ impl<'a> Package<'a> {
         let probe_limit = declared
             .checked_add(1)
             .ok_or_else(|| format!("{name}: archive entry is too large"))?;
-        let (mut reservation, limit) = match &self.budget {
-            Some(budget) => match budget.reserve(probe_limit) {
-                Some(reservation) => (Some(reservation), probe_limit),
-                None => match budget.reserve(declared) {
-                    Some(reservation) => (Some(reservation), declared),
-                    None => {
-                        return Err(
-                            "expanded-bytes budget exhausted while reading document parts".into(),
-                        );
-                    }
+        let (mut reservation, limit) = if charge_budget {
+            match &self.budget {
+                Some(budget) => match budget.reserve(probe_limit) {
+                    Some(reservation) => (Some(reservation), probe_limit),
+                    None => match budget.reserve(declared) {
+                        Some(reservation) => (Some(reservation), declared),
+                        None => {
+                            return Err(
+                                "expanded-bytes budget exhausted while reading document parts"
+                                    .into(),
+                            );
+                        }
+                    },
                 },
-            },
-            None => (None, probe_limit),
+                None => (None, probe_limit),
+            }
+        } else {
+            (None, probe_limit)
         };
         let capacity =
             usize::try_from(limit).map_err(|_| format!("{name}: archive entry is too large"))?;
@@ -276,6 +289,14 @@ impl<'a> Package<'a> {
 
     pub(crate) fn read_text(&self, name: &str) -> std::result::Result<String, String> {
         let data = self.read(name)?;
+        String::from_utf8(data).map_err(|error| error.to_string())
+    }
+
+    /// Read a package part after its size was already charged to the shared
+    /// budget (XLSX metadata / shared-strings precharge), without charging the
+    /// expanded-bytes budget a second time.
+    pub(crate) fn read_text_unbudgeted(&self, name: &str) -> std::result::Result<String, String> {
+        let data = self.read_internal(name, false)?;
         String::from_utf8(data).map_err(|error| error.to_string())
     }
 

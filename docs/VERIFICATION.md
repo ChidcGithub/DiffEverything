@@ -63,13 +63,17 @@ Highlights:
   CRC-32 validation, falling back to the `zip` reader otherwise.
 - Workbook `CellGrid` string arena and flat formula grid, conditional formula
   parsing, early equal-cell rejection, ignored-column index set, allocation-
-  light addresses/signatures, flat prefix-trimmed LCS tables, and borrowed
-  XLSX metadata parsing.
+  light addresses/signatures, flat prefix-trimmed LCS tables, borrowed XLSX
+  metadata parsing, and a direct OOXML worksheet fast path for style/formula-
+  free sheets (shared/inline/rich strings, numbers, booleans) with calamine
+  fallback for styles, formulas, dates, errors and unknown types.
 - Fixed PDF page geometry, stable-ID font metadata cache, borrowed font/XObject
   names and inherited page chains, stack operand prefixes, in-place text
-  normalization, plus flat prefix-trimmed LCS tables for PDF/DOCX/PPTX blocks,
-  tables and page alignment.
-- Reused 256 KiB large-text streaming scan/suffix/line-count buffers.
+  normalization, page-level parallel extraction within the scoped worker pool,
+  plus flat prefix-trimmed LCS tables for PDF/DOCX/PPTX blocks, tables and
+  page alignment.
+- Reused 256 KiB large-text streaming scan/suffix/line-count buffers and
+  single-detection byte-identical small-file comparisons.
 
 Verification (Windows x86_64, Rust 1.100.1, normal release profile):
 
@@ -77,14 +81,14 @@ Verification (Windows x86_64, Rust 1.100.1, normal release profile):
 cargo fmt --all -- --check                                                   passed
 cargo clippy --release --locked --workspace --all-targets --all-features -- -D warnings passed
 cargo clippy --release --locked --workspace --all-targets --no-default-features -- -D warnings passed
-cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1320 tests
+cargo test --release --locked --workspace --all-features --exclude diff-cli  passed: 1322 tests
 cargo test --release --locked -p diff-cli --all-features --test cli_tests   passed: 113 tests
-cargo test --release --locked --workspace                                   passed: 1419 tests
-cargo test --release --locked --workspace --no-default-features             passed: 1378 tests
+cargo test --release --locked --workspace                                   passed: 1421 tests
+cargo test --release --locked --workspace --no-default-features             passed: 1380 tests
 python tools/bump-version.py --check                                         passed: 2.0.2 (Cyprus)
 ```
 
-All-features total: 1448 tests (1320 other workspace targets + 113 release
+All-features total: 1450 tests (1322 other workspace targets + 113 release
 CLI integration tests + 15 `diff-cli` unit tests below). Kaspersky's
 real-time scanner classified the freshly linked release `diff-cli` unit-test
 artifact as `VHO:Trojan.Win64.Agent.gen` (the same test-only false-positive
@@ -100,11 +104,12 @@ Benchmark/behavior checks against `.private/bench/baseline-2.0.2.exe`:
 
 - All 13 official corpus JSON reports matched the 2.0.2 baseline after
   removing `elapsed_ms`, including warnings and `expanded_bytes`.
-- `--help` and `--version` output matched verbatim.
-- Counting allocator harness measured 6-85% fewer allocations and up to 96%
-  lower cumulative allocated MB across the corpus; latency improved on all
-  cases in repeated alternating runs (1.01-1.74x, startup-dominated Office
-  cases at parity/noise).
+- `--help` output matched verbatim; `--version` matched except for the
+  expected working-tree commit/build stamp.
+- Counting allocator harness measured 6-97% fewer allocations and up to 96%
+  lower cumulative allocated MB across the corpus; latency improved in
+  repeated alternating runs (1.01-1.97x, startup-dominated Office cases at
+  parity/noise, one `docx-multipart` run at 0.99x).
 
 ## Hash-Only Comparison Flags (post-2.0.1 working tree)
 

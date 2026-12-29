@@ -584,3 +584,105 @@ fn formula_normalization_preserves_string_literals() {
         normalize_formula(" = \"a\"\"b\" ")
     );
 }
+
+fn xlsx_bytes(sheet_xml: &str, shared_xml: Option<&str>) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default();
+        let mut add = |name: &str, data: &str| {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(data.as_bytes()).unwrap();
+        };
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
+        add("[Content_Types].xml", content_types);
+        add(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        );
+        add(
+            "xl/workbook.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        );
+        let shared_rel = if shared_xml.is_some() {
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#
+        } else {
+            ""
+        };
+        let rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>{shared_rel}</Relationships>"#
+        );
+        add("xl/_rels/workbook.xml.rels", &rels);
+        if let Some(shared_xml) = shared_xml {
+            add("xl/sharedStrings.xml", shared_xml);
+        }
+        add("xl/worksheets/sheet1.xml", sheet_xml);
+        writer.finish().unwrap();
+    }
+    buffer.into_inner()
+}
+
+#[test]
+fn fast_xlsx_parser_matches_calamine_values() {
+    let shared = r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>hello</t></si><si><t>A &amp; B &lt; C &gt; D</t></si><si><r><t>rich one</t></r><r><t xml:space="preserve"> rich two</t></r></si><si><t></t></si></sst>"#;
+    let sheet = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="inlineStr"><is><t>A &amp; B</t></is></c><c r="E1" t="inlineStr"><is><r><t>in</t></r><r><t>line</t></r></is></c><c r="F1"><v>2.5</v></c><c r="G1"><v>3</v></c><c r="H1" t="b"><v>1</v></c><c r="I1" t="b"><v>0</v></c><c r="J1" t="s"><v>3</v></c></row></sheetData></worksheet>"#;
+    let bytes = xlsx_bytes(sheet, Some(shared));
+    let package = Package::new(&bytes).unwrap();
+    let metadata = read_xlsx_metadata(&package).unwrap();
+    assert!(
+        metadata.fast_path_ok,
+        "simple workbook should use the fast path"
+    );
+    let (fast, fast_truncated) = read_xlsx_workbook_fast(&package, &metadata, 100).unwrap();
+    let (calamine, calamine_truncated) =
+        read_workbook(&bytes, 100, Some(&metadata), false).unwrap();
+    assert_eq!(fast_truncated, calamine_truncated);
+    assert_eq!(fast.names(), calamine.names());
+    let fast_sheet = fast.sheet("Sheet1").unwrap();
+    let calamine_sheet = calamine.sheet("Sheet1").unwrap();
+    assert_eq!((fast_sheet.rows, fast_sheet.columns), (1, 10));
+    assert_eq!(
+        (fast_sheet.rows, fast_sheet.columns),
+        (calamine_sheet.rows, calamine_sheet.columns)
+    );
+    for row in 0..fast_sheet.rows {
+        for column in 0..fast_sheet.columns {
+            assert_eq!(
+                fast_sheet.value_ref(row, column),
+                calamine_sheet.value_ref(row, column),
+                "cell ({row}, {column})"
+            );
+        }
+    }
+    assert_eq!(fast_sheet.value_ref(0, 1), Some("A & B < C > D"));
+    assert_eq!(fast_sheet.value_ref(0, 2), Some("rich one rich two"));
+    assert_eq!(fast_sheet.value_ref(0, 3), Some("A & B"));
+    assert_eq!(fast_sheet.value_ref(0, 5), Some("2.5"));
+    assert_eq!(fast_sheet.value_ref(0, 6), Some("3"));
+    assert_eq!(fast_sheet.value_ref(0, 7), Some("true"));
+    assert_eq!(fast_sheet.value_ref(0, 9), None);
+}
+
+#[test]
+fn fast_xlsx_parser_falls_back_for_formulas_and_styles() {
+    let shared = FastStringTable::default();
+    let base = |cell: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{cell}</row></sheetData></worksheet>"#
+        )
+    };
+    assert!(
+        parse_xlsx_sheet_xml(
+            &base(r#"<c r="A1"><f>1+2</f><v>3</v></c>"#),
+            &shared,
+            1_000_000
+        )
+        .is_none()
+    );
+    assert!(
+        parse_xlsx_sheet_xml(&base(r#"<c r="A1" s="1"><v>3</v></c>"#), &shared, 1_000_000)
+            .is_none()
+    );
+    assert!(parse_xlsx_sheet_xml(&base(r#"<c r="A1"><v>3</v></c>"#), &shared, 1_000_000).is_some());
+}

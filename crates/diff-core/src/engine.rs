@@ -1715,10 +1715,19 @@ impl DiffEngine {
             .file_name()
             .map(|name| name.to_string_lossy())
             .unwrap_or_else(|| Cow::Borrowed(""));
-        let left_kind = detect_header_bytes(&hint, left_bytes);
-        let right_kind = detect_header_bytes(&right_name, right_bytes);
+        let (left_kind, right_kind) = if left_bytes == right_bytes && hint == right_name {
+            let kind = detect_header_bytes(&hint, left_bytes);
+            (kind, kind)
+        } else {
+            (
+                detect_header_bytes(&hint, left_bytes),
+                detect_header_bytes(&right_name, right_bytes),
+            )
+        };
         let kind = effective_kind(left_kind, right_kind);
-        warn_type_mismatch(label, left_kind, right_kind, ctx);
+        if left_kind != right_kind {
+            warn_type_mismatch(label, left_kind, right_kind, ctx);
+        }
         if let Some(node) =
             self.compare_special_file_node(left, right, label, left_kind, right_kind, ctx)
         {
